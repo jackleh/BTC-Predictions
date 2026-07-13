@@ -9,8 +9,17 @@ series_ticker = "KXBTC15M"
 # reaches -max_daily_loss_cents, the on-book ledger freezes exactly where a
 # live account would have stopped, and trading continues OFF-BOOK (trades
 # marked on_book=0; excluded from bankroll/Track B, kept for model
-# evaluation) until 00:00 UTC. In live mode the same cap hard-stops real
-# orders. KILLSWITCH (touch the file) hard-stops in every mode.
+# evaluation) until 00:00 UTC.
+# CORRECTED 2026-07-13 (was stale -- said live "hard-stops real orders" as
+# if the whole daemon stopped; live-verified via the Task 8 demo cap-trip
+# test that this is NOT what happens): in live mode the same cap
+# cancel-and-continues too -- `quote_iteration` cancels every REAL resting
+# order via the Kalshi API (that part IS a hard stop, but only of REAL
+# money flow) and then falls through to the exact same off-book
+# continuation paper mode uses (a paper order/trade with on_book=0), so the
+# daemon keeps testing the model non-stop in every mode. The only true
+# hard-STOP-the-tick behavior (no continuation at all) is KILLSWITCH
+# (touch the file) -- it returns immediately in every mode, live or paper.
 # Value is in CENTS: 5000 = $50/day.
 # Related knobs (same units/mechanics, defaults shown; uncomment to change):
 #   max_consecutive_losses = 6    # halt after N losing settlements in a row

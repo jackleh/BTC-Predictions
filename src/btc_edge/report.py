@@ -28,6 +28,75 @@ def paper_summary(conn) -> dict:
 def _gaps(conn) -> int:
     return conn.execute("SELECT COUNT(*) c FROM gaps").fetchone()["c"]
 
+def fill_quality(conn) -> dict:
+    """Maker-order fill-quality diagnostics from the `paper_orders` table.
+
+    `filled_pnl_cents` sums settled trades whose originating prediction was a
+    maker rest decision (`predictions.decided LIKE 'rest_%'`), i.e. excludes
+    taker-fallback trades so this stays a pure maker-fill measure.
+    `avg_fill_vs_mid_cents` compares each filled order's price against the
+    quotes-table mid nearest its fill time (positive = we paid below mid =
+    good execution vs. the prevailing market at fill time).
+    """
+    rows = conn.execute("SELECT status FROM paper_orders").fetchall()
+    placed = len(rows)
+    filled = sum(1 for r in rows if r["status"] == "filled")
+    cancelled = sum(1 for r in rows if r["status"] == "cancelled")
+    open_ = sum(1 for r in rows if r["status"] == "open")
+    fill_rate = (filled / placed) if placed else None
+
+    pnl_rows = conn.execute(
+        """SELECT t.pnl_cents FROM trades t JOIN predictions p ON p.id = t.prediction_id
+           WHERE t.status='settled' AND t.mode='paper' AND p.decided LIKE 'rest_%'""").fetchall()
+    filled_pnl_cents = sum(r["pnl_cents"] for r in pnl_rows)
+
+    diffs = []
+    for o in conn.execute("SELECT * FROM paper_orders WHERE status='filled'").fetchall():
+        if o["closed_ts"] is None:
+            continue
+        q = conn.execute(
+            """SELECT yes_bid, yes_ask, no_bid, no_ask FROM quotes WHERE ticker=?
+               ORDER BY ABS(ts - ?) LIMIT 1""", (o["ticker"], o["closed_ts"])).fetchone()
+        if q is None:
+            continue
+        mid = ((q["yes_bid"] + q["yes_ask"]) / 2 if o["side"] == "yes"
+               else (q["no_bid"] + q["no_ask"]) / 2)
+        diffs.append(mid - o["price_cents"])
+    avg_fill_vs_mid_cents = (sum(diffs) / len(diffs)) if diffs else None
+
+    return {"placed": placed, "filled": filled, "cancelled": cancelled, "open": open_,
+            "fill_rate": fill_rate, "filled_pnl_cents": filled_pnl_cents,
+            "avg_fill_vs_mid_cents": avg_fill_vs_mid_cents}
+
+def minute_brier(conn) -> dict | None:
+    """Per-traded-minute Brier of settled paper trades vs their prediction's p_up.
+
+    Same side-adjusted Brier as `paper_summary`'s `brier_model` (probability
+    assigned to the side actually taken vs. the realized outcome), but also
+    bucketed by minute = (t.ts - p.mark_ts) // 60 -- minutes elapsed between
+    the prediction row backing the trade (placed_ts-anchored for maker rest
+    decisions) and the trade's settlement timestamp. Reporting only; does not
+    feed the formal go/no-go gate criteria.
+    """
+    rows = conn.execute(
+        """SELECT t.*, p.p_up, p.mark_ts FROM trades t
+           JOIN predictions p ON p.id = t.prediction_id
+           WHERE t.status='settled' AND t.mode='paper'""").fetchall()
+    if not rows:
+        return None
+    sq_total = 0.0
+    by_minute: dict[int, list[float]] = {}
+    for t in rows:
+        won = 1.0 if t["result"] == t["side"] else 0.0
+        p_model = t["p_up"] if t["side"] == "yes" else 1 - t["p_up"]
+        sq = (p_model - won) ** 2
+        sq_total += sq
+        minute = (t["ts"] - t["mark_ts"]) // 60
+        by_minute.setdefault(minute, []).append(sq)
+    return {"overall": sq_total / len(rows),
+            "by_minute": {m: {"n": len(v), "brier": sum(v) / len(v)}
+                         for m, v in by_minute.items()}}
+
 def render(s: dict) -> str:
     lines = [
         "BTC-Edge paper trading report",
@@ -39,6 +108,24 @@ def render(s: dict) -> str:
     ]
     for d in s["daily"][-14:]:
         lines.append(f"    {d['day']}  {d['pnl_cents'] / 100:+9.2f}")
+    fq = s.get("fill_quality")
+    if fq:
+        fr = fq["fill_rate"]
+        avg = fq["avg_fill_vs_mid_cents"]
+        lines.append("  fill quality (maker orders):")
+        lines.append(f"    placed: {fq['placed']}   filled: {fq['filled']}   "
+                     f"cancelled: {fq['cancelled']}   open: {fq['open']}")
+        lines.append(f"    fill rate: {fr if fr is None else round(fr, 4)}")
+        lines.append(f"    filled P&L: {fq['filled_pnl_cents'] / 100:+.2f} USD")
+        lines.append(f"    avg fill vs mid: "
+                     f"{avg if avg is None else round(avg, 3)}c "
+                     f"(positive = paid below mid = good)")
+        mb = s.get("minute_brier")
+        if mb:
+            lines.append(f"    minute Brier (overall): {round(mb['overall'], 5)}")
+            for m in sorted(mb["by_minute"]):
+                b = mb["by_minute"][m]
+                lines.append(f"      minute {m}: n={b['n']}  brier={round(b['brier'], 5)}")
     return "\n".join(lines)
 
 def evaluate_gate(paper: dict, replay_result) -> dict:

@@ -35,8 +35,13 @@ def main(argv=None):
     sub.add_parser("report")
     gp = sub.add_parser("gate")
     gp.add_argument("--models-dir",
-                    help="model artifacts dir (default: models/gate if present, else cfg.models_dir)")
+                    help="model artifacts dir (default: models/gate if present, else cfg.models_dir; "
+                         "with --v2, default: cfg.models_v2_dir)")
     gp.add_argument("--price-source", default="binance", help="candles source (default: binance)")
+    gp.add_argument("--v2", action="store_true",
+                    help="evaluate the v2 maker strategy: Track A via run_maker_replay "
+                         "against the v2 (market-anchored) model instead of v1's taker replay; "
+                         "Track B (paper_summary) is unchanged")
     sub.add_parser("run")
     args = ap.parse_args(argv)
     if args.cmd == "discover":
@@ -157,20 +162,34 @@ def main(argv=None):
         cfg = load_config()
         conn = store.connect(cfg.db_path)
         summary = report.paper_summary(conn)
+        if conn.execute("SELECT 1 FROM paper_orders LIMIT 1").fetchone():
+            summary["fill_quality"] = report.fill_quality(conn)
+            summary["minute_brier"] = report.minute_brier(conn)
         print(report.render(summary))
     elif args.cmd == "gate":
         import os
         from . import model as model_mod, report, replay, store
         cfg = load_config()
         conn = store.connect(cfg.db_path)
-        # Default: models/gate if present, else cfg.models_dir; overridable via --models-dir
-        models_dir = args.models_dir or (
-            "models/gate" if os.path.exists("models/gate") else cfg.models_dir)
-        m = model_mod.load(models_dir)
         paper = report.paper_summary(conn)
-        result = replay.run_replay(conn, m, cfg, price_source=args.price_source)
+        if args.v2:
+            from . import movestats, replay_v2
+            # v2 Track A: maker replay (run_maker_replay) against the market-anchored
+            # model. No "models/gate"-style held-out convention exists yet for v2;
+            # cfg.models_v2_dir is the only trained v2 artifact directory today.
+            models_dir = args.models_dir or cfg.models_v2_dir
+            m = model_mod.load(models_dir)
+            stats = movestats.load_stats("models/move_stats.json")
+            result = replay_v2.run_maker_replay(conn, m, stats, cfg, price_source=args.price_source)
+        else:
+            # Default: models/gate if present, else cfg.models_dir; overridable via --models-dir
+            models_dir = args.models_dir or (
+                "models/gate" if os.path.exists("models/gate") else cfg.models_dir)
+            m = model_mod.load(models_dir)
+            result = replay.run_replay(conn, m, cfg, price_source=args.price_source)
         gate_eval = report.evaluate_gate(paper, result)
-        print(f"gate model: {m.version} (dir={models_dir}, train_end_ts={m.train_end_ts})")
+        print(f"gate model: {m.version} (dir={models_dir}, train_end_ts={m.train_end_ts}, "
+              f"v2={args.v2})")
         print(json.dumps({
             "track_a_pass": gate_eval["track_a_pass"],
             "track_a_strong": gate_eval["track_a_strong"],

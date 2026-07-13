@@ -39,3 +39,12 @@ def test_position_cancels_everything():
     acts = desired_orders(0.55, Q, existing, True, CFG)
     assert sorted(a.order_id for a in acts) == [7, 8]
     assert {a.op for a in acts} == {"cancel"}
+
+def test_size_for_degenerate_cost_returns_zero():
+    from btc_edge.decision import size_for
+    # Flat sizing would return flat_contracts (10) without the cost guard.
+    flat_cfg = dataclasses.replace(Config(), kelly_sizing=False, flat_contracts=10)
+    assert size_for(0.55, 0, flat_cfg) == 0
+    assert size_for(0.55, -5, flat_cfg) == 0
+    # Kelly path is also guarded.
+    assert size_for(0.55, 0, Config()) == 0

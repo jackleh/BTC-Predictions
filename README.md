@@ -318,7 +318,11 @@ before proceeding. The real checkpoint run (`task-9-v2-report.md`) came back
 **mixed**: combined replay P&L was **+$4,412.95 over 1,049 maker trades**
 (win rate 56.6%), but `brier_model` (0.23676) was **not** better than
 `brier_market` (0.23125) — a formal **NO-GO** on the letter of the
-criterion.
+criterion. (Historical note: these figures were computed under the
+pre-final-review replay fill boundary; the boundary was tightened
+afterward — fills now cut at `close_ts − 120` to match what the live loop
+can observe — so a rerun of `replay-v2` today produces slightly fewer
+fills than the recorded checkpoint numbers.)
 
 Digging into *why* the fill rate was so high (99.8%, essentially zero
 counterfactual P&L left on the table by unfilled orders) showed this isn't

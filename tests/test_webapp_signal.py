@@ -124,7 +124,7 @@ def test_signal_no_data_is_stale_and_does_not_crash(tmp_path):
 def test_signal_reports_gate_and_mode(tmp_path):
     c = _fresh_app(tmp_path).test_client()
     body = c.get("/api/signal?bankroll=1000&fraction=0.25&flat=50").get_json()
-    assert body["gate"] == {"passed": False, "mode": "paper"}
+    assert body["gate"] == {"passed": False, "mode": "paper", "env": "prod"}
 
 
 def test_signal_stale_when_market_interval_already_closed(tmp_path):

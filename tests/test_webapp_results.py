@@ -221,6 +221,44 @@ def test_api_trades_book_param_filters_off_book_only(tmp_path):
     assert data["trades"][0]["on_book"] == 0
 
 
+def test_api_records_lists_open_live_orders(tmp_path):
+    import dataclasses
+    from btc_edge import store, webapp
+    from btc_edge.config import Config
+    db = str(tmp_path / "t.db")
+    conn = store.connect(db)
+    store.insert_live_order(conn, kalshi_order_id="k1", client_order_id="be-1",
+        prediction_id=1, ticker="M1", env="demo", side="yes", price_cents=47,
+        contracts=5, placed_ts=100)
+    conn.close()
+    app = webapp.create_app(dataclasses.replace(Config(), db_path=db))
+    app.testing = True
+    data = app.test_client().get("/api/records").get_json()
+    assert data["live_orders"][0]["kalshi_order_id"] == "k1"
+    assert data["gate"]["env"] == "prod"
+
+
+def test_api_records_omits_closed_live_orders_and_includes_env_per_row(tmp_path):
+    import dataclasses
+    from btc_edge import store, webapp
+    from btc_edge.config import Config
+    db = str(tmp_path / "t.db")
+    conn = store.connect(db)
+    store.insert_live_order(conn, kalshi_order_id="k1", client_order_id="be-1",
+        prediction_id=1, ticker="M1", env="demo", side="yes", price_cents=47,
+        contracts=5, placed_ts=100)
+    store.insert_live_order(conn, kalshi_order_id="k2", client_order_id="be-2",
+        prediction_id=2, ticker="M2", env="prod", side="no", price_cents=52,
+        contracts=3, placed_ts=200)
+    store.close_live_order(conn, 2, "cancelled", 250)  # k2 no longer open
+    conn.close()
+    app = webapp.create_app(dataclasses.replace(Config(), db_path=db))
+    app.testing = True
+    data = app.test_client().get("/api/records").get_json()
+    assert len(data["live_orders"]) == 1
+    assert data["live_orders"][0]["env"] == "demo"
+
+
 def test_api_trades_book_param_default_and_all_returns_both(tmp_path):
     app, db = _make_app(tmp_path)
     conn = store.connect(db)

@@ -511,3 +511,87 @@ def test_balance_guard_blocks_below_80pct_of_bankroll():
     assert scheduler._balance_guard_ok(cfg, BalanceKC(79_999)) is False
     assert scheduler._balance_guard_ok(cfg, BalanceKC(80_000)) is True    # exactly at floor
     assert scheduler._balance_guard_ok(cfg, BalanceKC(100_000)) is True
+
+# --- Task 7: notify hooks (live mode only). ---
+
+def test_live_order_placed_and_fill_recorded_notify(tmp_path, monkeypatch):
+    deps, market, conn = _deps(tmp_path, 0.51)     # desired yes@48x30
+    import dataclasses
+    deps.cfg = dataclasses.replace(Config(), env="demo", mode="live")
+    from helpers import FakeKC as EngineKC
+    from btc_edge.live_engine import LiveOrderEngine
+    ekc = EngineKC()
+    deps.engine = LiveOrderEngine(conn, ekc, deps.cfg)
+    calls = []
+    monkeypatch.setattr(scheduler.notify, "notify",
+                        lambda t, b: calls.append((t, b)) or True)
+
+    scheduler.quote_iteration(deps, market, MARK + 90)
+    assert len(ekc.created) == 1                            # real order placed
+    assert any("order placed" in t for t, _ in calls)
+    assert all(cfg_env_tag in t for t, _ in calls for cfg_env_tag in ["[demo/live]"])
+
+    calls.clear()
+    ekc.fills = [{"order_id": "k101", "trade_id": "f1", "ticker": "M1", "side": "yes",
+                 "count": "5", "yes_price_dollars": "0.48", "created_time": MARK + 100,
+                 "is_taker": False}]
+    scheduler.quote_iteration(deps, market, MARK + 120)
+    assert any("fill recorded" in t for t, _ in calls)
+
+def test_paper_mode_quote_iteration_never_notifies(tmp_path, monkeypatch):
+    # ONLY cfg.mode == "live" may notify -- the default paper daemon (which
+    # is what's actually deployed today) must stay completely silent.
+    deps, market, conn = _deps(tmp_path, 0.51)
+    calls = []
+    monkeypatch.setattr(scheduler.notify, "notify",
+                        lambda t, b: calls.append((t, b)) or True)
+    scheduler.quote_iteration(deps, market, MARK + 90)
+    assert calls == []
+
+def test_live_money_halt_notifies_once(tmp_path, monkeypatch):
+    deps, market, conn = _deps(tmp_path, 0.51)
+    import dataclasses
+    deps.cfg = dataclasses.replace(Config(), env="demo", mode="live")
+    from helpers import FakeKC as EngineKC
+    from btc_edge.live_engine import LiveOrderEngine
+    ekc = EngineKC()
+    deps.engine = LiveOrderEngine(conn, ekc, deps.cfg)
+    pid = store.insert_prediction(conn, mark_ts=MARK - 900, ticker="OTHER", p_up=.5,
+        baseline_p=.5, strike=100.0, typical_move_bps=8.0, features_json="{}",
+        model_version="x", decided="buy_yes", reason="")
+    tid = store.insert_trade(conn, prediction_id=pid, ticker="OTHER", mode="live",
+        side="yes", contracts=10, price_cents=60, fee_cents=0, ts=MARK - 600)
+    store.settle_trade(conn, tid, "no", -1200)
+    deps.cfg = dataclasses.replace(deps.cfg, max_daily_loss_cents=1000)
+    calls = []
+    monkeypatch.setattr(scheduler.notify, "notify",
+                        lambda t, b: calls.append((t, b)) or True)
+
+    scheduler.quote_iteration(deps, market, MARK + 90)
+    assert len(calls) == 1 and "MONEY HALT" in calls[0][0]
+
+    # Same halt persists into the next tick -- the notify-once latch (already
+    # covering the log.error) must also suppress a second notification.
+    scheduler.quote_iteration(deps, market, MARK + 120)
+    assert len(calls) == 1
+
+def test_live_startup_sweep_notifies_lost_order(tmp_path, monkeypatch):
+    import dataclasses
+    from btc_edge.live_engine import LiveOrderEngine
+    from helpers import FakeKC
+    conn = store.connect(str(tmp_path / "t.db"))
+    kc = FakeKC()
+    cfg = dataclasses.replace(Config(), env="demo", mode="live")
+    store.insert_live_order(conn, kalshi_order_id="k1", client_order_id="be-1",
+        prediction_id=1, ticker="M1", env="demo", side="yes", price_cents=47,
+        contracts=5, placed_ts=100)
+    kc.resting = []  # API no longer resting it and it never filled -> 'lost'
+    eng = LiveOrderEngine(conn, kc, cfg)
+    calls = []
+    monkeypatch.setattr(scheduler.notify, "notify",
+                        lambda t, b: calls.append((t, b)) or True)
+    scheduler.live_startup_sweep(eng, conn, now_ts=200)
+    row = conn.execute("SELECT status FROM live_orders WHERE client_order_id='be-1'").fetchone()
+    assert row["status"] == "lost"
+    assert len(calls) == 1 and "order lost" in calls[0][0]
+    assert "live_id=" in calls[0][1] and "kalshi_order_id=k1" in calls[0][1]

@@ -8,7 +8,7 @@ import time
 from typing import Callable
 from . import broker as broker_mod
 from . import decision as decision_mod
-from . import features, fills, kalshi, movestats, quoter, store
+from . import features, fills, kalshi, movestats, notify, quoter, store
 from .backfill import to_epoch
 from .live_engine import LiveOrderEngine
 
@@ -261,7 +261,10 @@ def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
             # money that actually moved counts, regardless of this tick's
             # halt status (a halt cancels FUTURE placement, not a fill that
             # already landed).
-            deps.engine.poll_fills(ticker, now_ts, on_book=1)
+            filled_trade_ids = deps.engine.poll_fills(ticker, now_ts, on_book=1)
+            if filled_trade_ids:
+                notify.notify(f"[{cfg.env}/live] fill recorded",
+                              f"{ticker}: {len(filled_trade_ids)} fill(s)")
         else:
             _poll_prints(deps, ticker, mark_ts)
             _process_fills(deps, ticker, now_ts)
@@ -304,6 +307,8 @@ def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
                             else "consec_loss_halt")
                     log.error("LIVE MONEY HALT: %s -- real orders cancelled for %s, "
                              "continuing paper off-book", halt, ticker)
+                    notify.notify(f"[{cfg.env}/live] MONEY HALT: {halt}",
+                                 f"{ticker}: real orders cancelled, continuing paper off-book")
                     store.set_state(conn, notify_key, "1")
             # Open on-book orders flip off-book: the money ledger treats them
             # as cancelled (live would have cancelled them); they keep working
@@ -425,7 +430,11 @@ def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
                     decided=f"rest_{act.side}", reason="")
 
             deps.engine.apply(capped_acts, ticker, _pid_for_place, now_ts)
-            if not placed:
+            if placed:
+                desc = ", ".join(f"{a.side} {a.contracts}@{a.price_cents}c"
+                                 for a in capped_acts if a.op == "place")
+                notify.notify(f"[{cfg.env}/live] order placed", f"{ticker}: {desc}")
+            else:
                 record_view("resting" if deps.engine.open_as_resting(ticker) else "no_edge")
         else:
             placed = False
@@ -578,6 +587,20 @@ def live_startup_sweep(engine, conn, now_ts: int) -> None:
     for ticker in tickers:
         engine.reconcile(ticker, now_ts)
         engine.age_out_phantom_orders(ticker, now_ts)
+        # Notify hook: engine.reconcile/age_out_phantom_orders close a row
+        # 'lost' (and log.error it) internally with closed_ts=now_ts -- this
+        # sweep is the only caller of either, always with a single shared
+        # now_ts per ticker, so a status='lost' row stamped with exactly this
+        # now_ts was flagged by THIS pass. live_startup_sweep is itself only
+        # ever invoked from run_daemon's `if cfg.mode == "live":` block, so
+        # no extra mode check is needed here.
+        for row in conn.execute(
+                "SELECT id, kalshi_order_id FROM live_orders "
+                "WHERE ticker=? AND env=? AND status='lost' AND closed_ts=?",
+                (ticker, engine.cfg.env, now_ts)).fetchall():
+            notify.notify(f"[{engine.cfg.env}/live] order lost",
+                          f"{ticker}: live_id={row['id']} "
+                          f"kalshi_order_id={row['kalshi_order_id']}")
     engine.cancel_all(now_ts=now_ts)
 
 def run_daemon(cfg) -> None:
@@ -624,6 +647,8 @@ def run_daemon(cfg) -> None:
                 kraken_close=lambda: prices.fetch_kraken_last_close(kraken_client),
                 now=lambda: int(time.time()), model_v2=model_v2, engine=engine)
     log.info("btc-edge daemon starting: mode=%s model=%s", cfg.mode, m.version)
+    if cfg.mode == "live":
+        notify.notify(f"[{cfg.env}/{cfg.mode}] daemon started", f"model={m.version}")
 
     async def main():
         loops = [_collector_loop(deps), _mark_loop(deps), _reconcile_loop(deps)]

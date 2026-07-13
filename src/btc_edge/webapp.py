@@ -118,6 +118,12 @@ def create_app(cfg, now_fn=time.time):
     app = flask.Flask(__name__, template_folder="../../templates")
     app.config["BTC_CFG"] = cfg
 
+    @app.context_processor
+    def _inject_cfg():
+        """Make `cfg` available to every template (base.html's nav env badge:
+        DEMO/LIVE, or hidden for prod+paper)."""
+        return {"cfg": cfg}
+
     def _db():
         """Get a read-only database connection, cached in flask.g for the request."""
         if "db" not in flask.g:
@@ -215,8 +221,14 @@ def create_app(cfg, now_fn=time.time):
             "fill_quality": report.fill_quality(db),
             "calibration": report.paper_calibration(db),
             "minute_brier": report.minute_brier(db),  # None when no settled trades
-            "gate": {"passed": cfg.gate_passed, "mode": cfg.mode},
+            "gate": {"passed": cfg.gate_passed, "mode": cfg.mode, "env": cfg.env},
             "risk": _risk_status(db, cfg, now_fn()),
+            # Open live (real-money) orders across ALL envs, each row tagged with
+            # its own "env" -- NOT filtered to cfg.env -- so the money page can
+            # show a demo daemon's resting orders alongside a prod one if both
+            # ever share this DB (see task-7 brief: "gains live_orders ... with
+            # env").
+            "live_orders": [dict(r) for r in store.open_live_orders(db)],
         })
 
     @app.route("/api/trades")
@@ -383,7 +395,7 @@ def _risk_status(db, cfg, now) -> dict:
 
 def _build_signal(db, cfg, now) -> dict:
     risk = _risk_status(db, cfg, now)
-    gate = {"passed": cfg.gate_passed, "mode": cfg.mode}
+    gate = {"passed": cfg.gate_passed, "mode": cfg.mode, "env": cfg.env}
     pred = db.execute(_PREDICTION_SQL, (*_DECIDED_VALUES, *_REASON_VALUES)).fetchone()
     if pred is None:
         return {"stale": True, "age_s": None, "risk": risk, "gate": gate}

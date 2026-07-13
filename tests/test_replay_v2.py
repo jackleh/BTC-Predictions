@@ -1,0 +1,51 @@
+import math
+from btc_edge import replay_v2, store
+from btc_edge.config import Config
+
+STATS = {"horizon_min": 15, "buckets": {"_all": {"n": 1000, "mean_bps": 0.0,
+         "std_bps": 20.0, "mean_abs_bps": 15.0, "p_up": 0.5}}}
+MARK = 1783868400
+
+class M2:
+    version = "vstub"; train_end_ts = 0
+    def __init__(self, p): self.p = p
+    def predict_p_up(self, f): return self.p
+
+def _seed(tmp_path, result="yes", low2=46, high2=58):
+    conn = store.connect(str(tmp_path / "t.db"))
+    rows = [store.Candle("binance", MARK - 3600 + i * 60, 100, 100, 100,
+                         100.0, 1) for i in range(80)]
+    store.insert_candles(conn, rows)
+    store.upsert_kalshi_market(conn, ticker="M1", series="S", open_ts=MARK,
+        close_ts=MARK + 900, strike=100.0, result=result, raw_json="{}")
+    cnd = []
+    for m in range(1, 14):
+        lo, hi = (low2, high2) if m == 2 else (50, 50)
+        cnd.append(("M1", MARK + m * 60, 47, 48, 50, 200, lo, hi))
+    store.insert_kalshi_candles(conn, cnd)
+    return conn
+
+def test_maker_replay_fill_and_win(tmp_path):
+    conn = _seed(tmp_path, result="yes", low2=46)
+    r = replay_v2.run_maker_replay(conn, M2(0.55), STATS, Config())
+    # minute1: p̂=.55 → rest yes @48 (improve on bid 47). minute2 candle low 46 ≤ 48 → fill
+    # size: kelly p=.55 @48, fee1=0 → cost 48, b=52/48; f*=(.55*b-.45)/b=.55-.45*48/52
+    #      = .13462; stake=.13462*.25*100000=3365.4; //48 = 70; cap 5%: 5000//48=104 → 70
+    # fill qty min(70, max(1, 200*.10)=20) = 20 filled, partial
+    assert r.orders_placed >= 1 and r.orders_filled == 1
+    assert r.trades == 1 and r.wins == 1
+    # pnl = 20*100 - 20*48 - 0 = 1040
+    assert r.pnl_cents == 1040
+    assert r.brier_model is not None and r.brier_market is not None
+
+def test_maker_replay_no_fill_counterfactual(tmp_path):
+    conn = _seed(tmp_path, result="yes", low2=49, high2=51)  # low never reaches 48
+    r = replay_v2.run_maker_replay(conn, M2(0.55), STATS, Config())
+    assert r.trades == 0 and r.orders_filled == 0
+    assert r.unfilled_counterfactual_cents > 0  # yes would have won → missed profit
+
+def test_maker_replay_leak_boundary(tmp_path):
+    conn = _seed(tmp_path)
+    m = M2(0.55); m.train_end_ts = MARK  # close_ts == train_end+900 → excluded
+    r = replay_v2.run_maker_replay(conn, m, STATS, Config())
+    assert r.trades == 0 and r.orders_placed == 0

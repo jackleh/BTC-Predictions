@@ -29,6 +29,9 @@ def main(argv=None):
     rp = sub.add_parser("replay")
     rp.add_argument("--models-dir", help="model artifacts dir (default: cfg.models_dir)")
     rp.add_argument("--price-source", default="binance", help="candles source (default: binance)")
+    rv2 = sub.add_parser("replay-v2")
+    rv2.add_argument("--models-dir", help="v2 model artifacts dir (default: cfg.models_v2_dir)")
+    rv2.add_argument("--price-source", default="binance", help="candles source (default: binance)")
     sub.add_parser("report")
     gp = sub.add_parser("gate")
     gp.add_argument("--models-dir",
@@ -132,6 +135,20 @@ def main(argv=None):
         result = replay.run_replay(conn, m, cfg, price_source=args.price_source)
         print(f"model={m.version} train_end_ts={m.train_end_ts} price_source={args.price_source}")
         print(json.dumps(dataclasses.asdict(result), indent=2))
+        print("monthly P&L (cents):")
+        for month, pnl in sorted(result.monthly_pnl.items()):
+            print(f"  {month}: {pnl}")
+    elif args.cmd == "replay-v2":
+        from . import model as model_mod, movestats, replay_v2, store
+        cfg = load_config()
+        conn = store.connect(cfg.db_path)
+        m = model_mod.load(args.models_dir or cfg.models_v2_dir)
+        stats = movestats.load_stats("models/move_stats.json")
+        result = replay_v2.run_maker_replay(conn, m, stats, cfg, price_source=args.price_source)
+        print(f"model={m.version} train_end_ts={m.train_end_ts} price_source={args.price_source}")
+        print(json.dumps(dataclasses.asdict(result), indent=2))
+        fill_rate = (result.orders_filled / result.orders_placed) if result.orders_placed else 0.0
+        print(f"fill_rate: {fill_rate:.4f} ({result.orders_filled}/{result.orders_placed})")
         print("monthly P&L (cents):")
         for month, pnl in sorted(result.monthly_pnl.items()):
             print(f"  {month}: {pnl}")

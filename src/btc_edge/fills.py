@@ -23,13 +23,16 @@ def print_fill(order: RestingOrder, prints: list, already_filled: int) -> int:
     eligible_total = 0
 
     for print_row in prints:
+        # Bracket access works for both dicts and sqlite3.Row (which has no
+        # .get()). Schema columns are NOT NULL except taker_side, so a missing
+        # key is a real bug and should raise.
         # Ignore prints with unknown taker_side (pessimistic)
-        taker_side = print_row.get("taker_side")
+        taker_side = print_row["taker_side"]
         if taker_side not in ("yes", "no"):
             continue
 
-        yes_price = print_row.get("yes_price")
-        count = print_row.get("count", 0)
+        yes_price = print_row["yes_price"]
+        count = print_row["count"]
 
         if order.side == "yes":
             # BUY-YES at order.price_cents: fills on aggressive NO buyers

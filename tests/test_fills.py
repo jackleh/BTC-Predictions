@@ -1,3 +1,5 @@
+import sqlite3
+
 from btc_edge.fills import candle_fill, print_fill
 from btc_edge.quoter import RestingOrder
 
@@ -20,6 +22,28 @@ def test_print_fill_no_side_and_cap():
 
 def test_print_fill_ignores_unknown_taker():
     assert print_fill(Y, [_p(40, 5, None)], 0) == 0
+
+def test_print_fill_accepts_sqlite_rows():
+    # store.prints_since returns sqlite3.Row objects (no .get method) —
+    # print_fill must work on them, not just dicts.
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        "CREATE TABLE trade_prints("
+        "trade_id TEXT PRIMARY KEY, ticker TEXT NOT NULL, ts INTEGER NOT NULL, "
+        "yes_price INTEGER NOT NULL, count INTEGER NOT NULL, taker_side TEXT)"
+    )
+    conn.executemany(
+        "INSERT INTO trade_prints VALUES(?,?,?,?,?,?)",
+        [
+            ("t1", "M", 0, 47, 4, "no"),
+            ("t2", "M", 0, 46, 3, "no"),
+            ("t3", "M", 0, 48, 9, "no"),
+            ("t4", "M", 0, 47, 5, "yes"),
+        ],
+    )
+    rows = conn.execute("SELECT * FROM trade_prints ORDER BY ts").fetchall()
+    assert print_fill(Y, rows, 0) == 7   # same as the dict-based test
 
 def test_candle_fill_rules():
     assert candle_fill(Y, 46, 58, 200, 0.10) == 10   # low ≤ 47 → min(10, 20)

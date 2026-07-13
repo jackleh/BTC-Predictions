@@ -77,13 +77,21 @@ def run_cycle(deps: Deps, mark_ts: int) -> None:
     risk = broker_mod.risk_state_from_db(deps.conn, utc_midnight(mark_ts),
                                          cfg.killswitch_path)
     d = decision_mod.decide(p_up, quote, cfg, risk)
+    # Maker mode: run_cycle keeps recording its per-mark decision (the v1
+    # diagnostic record) but never executes -- the quote loop is the ONLY
+    # trader (its taker fallback covers big-edge cases with the v2 model).
+    # Without this, run_cycle's fixed-timing taker entry (mark+entry_delay_s)
+    # reliably claimed the position before the quote loop could rest an order
+    # (observed live 2026-07-13), defeating the maker strategy entirely.
+    suppressed = d.action != "skip" and cfg.execution == "maker"
+    reason = "maker_mode_no_exec" if suppressed else d.reason
     pid = store.insert_prediction(deps.conn, mark_ts=mark_ts, ticker=ticker,
         p_up=p_up, baseline_p=baseline, strike=float(strike),
         typical_move_bps=typical, features_json=json.dumps(feats),
-        model_version=deps.model.version, decided=d.action, reason=d.reason)
+        model_version=deps.model.version, decided=d.action, reason=reason)
     log.info("mark=%s p_up=%.3f baseline=%.3f strike=%s typical=%.1fbps -> %s %s",
-             mark_ts, p_up, baseline, strike, typical, d.action, d.reason)
-    if d.action != "skip":
+             mark_ts, p_up, baseline, strike, typical, d.action, reason)
+    if d.action != "skip" and not suppressed:
         try:
             deps.broker.execute(d, quote, pid, deps.now())
         except Exception:

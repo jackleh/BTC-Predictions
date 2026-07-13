@@ -76,6 +76,19 @@ def test_iteration_never_raises(tmp_path):
     conn.close()
     scheduler.quote_iteration(deps, market, MARK + 90)   # must not raise
 
+def test_run_cycle_maker_mode_records_but_does_not_execute(tmp_path):
+    # Default Config has execution="maker": run_cycle must still record its
+    # per-mark decision (the v1 diagnostic prediction row, decided=buy_yes)
+    # but must NOT execute it -- in maker mode the quote loop is the only
+    # trader (its taker fallback covers big-edge cases with the v2 model).
+    # reason="maker_mode_no_exec" distinguishes would-have-traded rows from
+    # real v1 taker trades in reports.
+    deps, market, conn = _deps(tmp_path, 0.60)
+    scheduler.run_cycle(deps, MARK)
+    pred = conn.execute("SELECT decided, reason FROM predictions").fetchone()
+    assert (pred["decided"], pred["reason"]) == ("buy_yes", "maker_mode_no_exec")
+    assert conn.execute("SELECT * FROM trades").fetchall() == []
+
 def test_run_cycle_skips_when_position_exists(tmp_path):
     deps, market, conn = _deps(tmp_path, 0.60)
     pid = store.insert_prediction(conn, mark_ts=MARK, ticker="M1", p_up=.6,

@@ -185,17 +185,32 @@ def create_app(cfg, now_fn=time.time):
 
     @app.route("/api/records")
     def api_records():
-        """Results page records: paper_summary, fill_quality, calibration,
-        minute Brier, gate flags."""
+        """Results page records: paper_summary (money book), model_record (all
+        trades incl. off-book), fill_quality, calibration, minute Brier, gate."""
         db = _db()
         return flask.jsonify({
-            **report.paper_summary(db),  # settled, wins, pnl_cents, brier_model,
-                                         # brier_market, gaps, daily
+            **report.paper_summary(db),  # money book: on-book settled only
+            "model_record": report.model_record_summary(db),
             "fill_quality": report.fill_quality(db),
             "calibration": report.paper_calibration(db),
             "minute_brier": report.minute_brier(db),  # None when no settled trades
             "gate": {"passed": cfg.gate_passed, "mode": cfg.mode},
         })
+
+    @app.route("/api/trades")
+    def api_trades():
+        """Recent individual trades, newest first, with book/mode context so
+        the UI can show paper (off-book) vs simulated-money (on-book) vs live
+        rows distinctly."""
+        limit = min(int(flask.request.args.get("limit", 100)), 500)
+        rows = _db().execute(
+            """SELECT t.id, t.ts, t.ticker, t.mode, t.side, t.contracts,
+                      t.price_cents, t.fee_cents, t.status, t.result,
+                      t.pnl_cents, t.on_book, p.p_up, p.decided
+               FROM trades t LEFT JOIN predictions p ON p.id = t.prediction_id
+               ORDER BY t.id DESC LIMIT ?""", (limit,)).fetchall()
+        return flask.jsonify({"mode": cfg.mode,
+                              "trades": [dict(r) for r in rows]})
 
     return app
 

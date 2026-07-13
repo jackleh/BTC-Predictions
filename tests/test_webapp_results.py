@@ -141,3 +141,43 @@ def test_api_records_includes_gate_flags(tmp_path):
     assert "gate" in body
     assert "passed" in body["gate"]
     assert "mode" in body["gate"]
+
+
+def test_api_trades_lists_both_books_with_badges_fields(tmp_path):
+    import dataclasses
+    from btc_edge import store, webapp
+    from btc_edge.config import Config
+    db = str(tmp_path / "t.db")
+    conn = store.connect(db)
+    pid = store.insert_prediction(conn, mark_ts=900, ticker="M", p_up=0.6,
+        baseline_p=0.5, strike=1.0, typical_move_bps=1.0, features_json="{}",
+        model_version="v", decided="rest_yes", reason="")
+    a = store.insert_trade(conn, prediction_id=pid, ticker="M", mode="paper",
+        side="yes", contracts=10, price_cents=52, fee_cents=0, ts=1000)
+    store.settle_trade(conn, a, "yes", 480)
+    store.insert_trade(conn, prediction_id=pid, ticker="M", mode="paper",
+        side="no", contracts=5, price_cents=40, fee_cents=0, ts=2000, on_book=0)
+    conn.close()
+    cfg = dataclasses.replace(Config(), db_path=db)
+    app = webapp.create_app(cfg)
+    app.testing = True
+    data = app.test_client().get("/api/trades").get_json()
+    assert len(data["trades"]) == 2
+    newest = data["trades"][0]                     # ordered newest first
+    assert (newest["on_book"], newest["status"], newest["side"]) == (0, "open", "no")
+    oldest = data["trades"][1]
+    assert (oldest["on_book"], oldest["pnl_cents"], oldest["p_up"]) == (1, 480, 0.6)
+    assert data["mode"] == "paper"
+
+def test_api_records_carries_model_record_block(tmp_path):
+    import dataclasses
+    from btc_edge import store, webapp
+    from btc_edge.config import Config
+    db = str(tmp_path / "t.db")
+    store.connect(db).close()
+    cfg = dataclasses.replace(Config(), db_path=db)
+    app = webapp.create_app(cfg)
+    app.testing = True
+    data = app.test_client().get("/api/records").get_json()
+    assert "model_record" in data
+    assert data["model_record"]["settled"] == 0

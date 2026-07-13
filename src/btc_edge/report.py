@@ -65,6 +65,32 @@ def paper_summary(conn) -> dict:
             "off_book_settled": off_book_settled,
             "daily": [{"day": d, "pnl_cents": v} for d, v in sorted(daily.items())]}
 
+def model_record_summary(conn) -> dict:
+    """MODEL RECORD: every settled paper trade, both books (on- and off-book).
+
+    This is the model-under-load view -- what the daemon tested -- as opposed
+    to paper_summary's live-faithful money book. P&L here answers "how did the
+    model's decisions score?", not "what would a live account have made?".
+    """
+    rows = conn.execute(
+        """SELECT t.*, p.p_up FROM trades t JOIN predictions p ON p.id=t.prediction_id
+           WHERE t.status='settled' AND t.mode='paper' ORDER BY t.ts""").fetchall()
+    if not rows:
+        return {"settled": 0, "wins": 0, "pnl_cents": 0, "brier_model": None,
+                "on_book_settled": 0, "off_book_settled": 0}
+    sq_m = 0.0
+    for t in rows:
+        won = 1.0 if t["result"] == t["side"] else 0.0
+        p_model = t["p_up"] if t["side"] == "yes" else 1 - t["p_up"]
+        sq_m += (p_model - won) ** 2
+    on_book = sum(1 for t in rows if t["on_book"] == 1)
+    return {"settled": len(rows),
+            "wins": sum(1 for t in rows if t["result"] == t["side"]),
+            "pnl_cents": sum(t["pnl_cents"] for t in rows),
+            "brier_model": sq_m / len(rows),
+            "on_book_settled": on_book,
+            "off_book_settled": len(rows) - on_book}
+
 def _gaps(conn) -> int:
     return conn.execute("SELECT COUNT(*) c FROM gaps").fetchone()["c"]
 

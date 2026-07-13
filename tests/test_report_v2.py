@@ -141,3 +141,28 @@ def test_paper_summary_excludes_off_book_from_money_record(tmp_path):
     assert s["settled"] == 1                # off-book excluded from money record
     assert s["pnl_cents"] == 480
     assert s["off_book_settled"] == 1       # visible, not hidden
+
+def test_model_record_summary_includes_off_book(tmp_path):
+    from btc_edge import report, store
+    conn = store.connect(str(tmp_path / "t.db"))
+    pid = store.insert_prediction(conn, mark_ts=900, ticker="M", p_up=0.6,
+        baseline_p=0.5, strike=1.0, typical_move_bps=1.0, features_json="{}",
+        model_version="v", decided="rest_yes", reason="")
+    a = store.insert_trade(conn, prediction_id=pid, ticker="M", mode="paper",
+        side="yes", contracts=10, price_cents=52, fee_cents=0, ts=1000)
+    store.settle_trade(conn, a, "yes", 480)
+    b = store.insert_trade(conn, prediction_id=pid, ticker="M", mode="paper",
+        side="yes", contracts=10, price_cents=52, fee_cents=0, ts=2000, on_book=0)
+    store.settle_trade(conn, b, "no", -520)
+    s = report.model_record_summary(conn)
+    assert s["settled"] == 2 and s["wins"] == 1          # both books counted
+    assert s["pnl_cents"] == -40                          # 480 - 520
+    assert (s["on_book_settled"], s["off_book_settled"]) == (1, 1)
+    # brier over both: side yes p=0.6; won then lost -> ((0.6-1)^2+(0.6-0)^2)/2 = 0.26
+    assert abs(s["brier_model"] - 0.26) < 1e-9
+
+def test_model_record_summary_empty(tmp_path):
+    from btc_edge import report, store
+    conn = store.connect(str(tmp_path / "t.db"))
+    s = report.model_record_summary(conn)
+    assert s["settled"] == 0 and s["brier_model"] is None

@@ -171,6 +171,22 @@
     }
 </style>
 
+<style>
+    .book-head { margin: 1.5rem 0 0.75rem; display: flex; align-items: baseline; gap: 0.75rem; flex-wrap: wrap; }
+    .book-badge { font-weight: bold; letter-spacing: 0.08em; padding: 0.2rem 0.6rem; border-radius: 4px; font-size: 0.8rem; }
+    .book-money { background: rgba(111,191,115,0.15); color: #6fbf73; border: 1px solid rgba(111,191,115,0.4); }
+    .book-model { background: rgba(224,169,78,0.12); color: #e0a94e; border: 1px solid rgba(224,169,78,0.4); }
+    .book-desc { color: var(--muted); font-size: 0.8rem; }
+    .row-badge { font-size: 0.7rem; font-weight: bold; padding: 0.1rem 0.4rem; border-radius: 3px; white-space: nowrap; }
+    .rb-paper { background: rgba(224,169,78,0.12); color: #e0a94e; }
+    .rb-sim { background: rgba(111,191,115,0.15); color: #6fbf73; }
+    .rb-live { background: rgba(184,92,92,0.2); color: #ff9a9a; }
+</style>
+<div class="book-head">
+    <span class="book-badge book-money">MONEY BOOK</span>
+    <span class="book-desc">live-faithful simulated bankroll — what a real account would have done
+    (on-book trades only; risk caps freeze this ledger). This is the record the live-money gate reads.</span>
+</div>
 <div class="stats-grid" id="statsGrid">
     <div class="stat-tile">
         <div class="label">Settled Trades</div>
@@ -411,6 +427,20 @@ async function loadRecords() {
             document.getElementById('brierMarketValue').textContent = '—';
         }
 
+        // Model record (all books)
+        const mr = data.model_record;
+        if (mr) {
+            document.getElementById('mrSettled').textContent = mr.settled;
+            document.getElementById('mrWins').textContent = mr.wins;
+            const mrPnl = document.getElementById('mrPnl');
+            mrPnl.textContent = '$' + (mr.pnl_cents / 100).toFixed(2);
+            mrPnl.className = 'value ' + (mr.pnl_cents >= 0 ? 'positive' : 'negative');
+            document.getElementById('mrBrier').textContent =
+                mr.brier_model !== null ? mr.brier_model.toFixed(5) : '—';
+            document.getElementById('mrSplit').textContent =
+                mr.on_book_settled + ' / ' + mr.off_book_settled;
+        }
+
         // Update fill quality
         const fq = data.fill_quality;
         const fillQualityHtml = `
@@ -471,6 +501,37 @@ async function loadRecords() {
 
 // Load records on page load
 loadRecords();
+loadTrades();
+
+async function loadTrades() {
+    try {
+        const r = await fetch('/api/trades?limit=50');
+        if (!r.ok) throw new Error('trades fetch failed');
+        const data = await r.json();
+        if (!data.trades.length) return;
+        const esc = (s) => String(s).replace(/[&<>"]/g, (c) =>
+            ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+        const rows = data.trades.map((t) => {
+            const badge = t.mode === 'live'
+                ? '<span class="row-badge rb-live">LIVE $</span>'
+                : (t.on_book ? '<span class="row-badge rb-sim">SIM $</span>'
+                             : '<span class="row-badge rb-paper">PAPER</span>');
+            const when = new Date(t.ts * 1000).toISOString().slice(5, 16).replace('T', ' ');
+            const pnl = t.pnl_cents === null ? '—'
+                : '<span class="' + (t.pnl_cents >= 0 ? 'positive' : 'negative') + '">$'
+                  + (t.pnl_cents / 100).toFixed(2) + '</span>';
+            const phat = t.p_up === null ? '—'
+                : ((t.side === 'yes' ? t.p_up : 1 - t.p_up) * 100).toFixed(1) + '%';
+            const status = t.status === 'settled'
+                ? (t.result === t.side ? 'WON' : 'LOST') : esc(t.status).toUpperCase();
+            return '<tr><td>' + when + '</td><td>' + badge + '</td><td>' + esc(t.ticker)
+                + '</td><td>' + esc(t.side).toUpperCase() + '</td><td>' + t.price_cents
+                + '¢</td><td>' + t.contracts + '</td><td>' + t.fee_cents + '¢</td><td>'
+                + phat + '</td><td>' + status + '</td><td>' + pnl + '</td></tr>';
+        });
+        document.getElementById('tradesBody').innerHTML = rows.join('');
+    } catch (e) { /* leave placeholder row */ }
+}
 </script>
 
 <script>

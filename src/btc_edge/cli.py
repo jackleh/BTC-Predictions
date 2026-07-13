@@ -1,0 +1,143 @@
+import argparse
+import dataclasses
+import datetime as dt
+import json
+import time
+from .config import load_config
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="btc-edge")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("discover")
+    bp = sub.add_parser("backfill-prices")
+    bp.add_argument("--start", required=True, help="YYYY-MM, first Binance monthly archive")
+    bp.add_argument("--end", required=True, help="YYYY-MM, last full Binance monthly archive")
+    sub.add_parser("backfill-kalshi")
+    sub.add_parser("movestats")
+    tp = sub.add_parser("train")
+    tp.add_argument("--end", help="YYYY-MM-DD; restrict training data to timestamps strictly before this UTC date (midnight cutoff)")
+    tp.add_argument("--out", help="output dir for model artifacts (default: cfg.models_dir)")
+    bt = sub.add_parser("backtest")
+    bt.add_argument("--models-dir", help="model artifacts dir (default: cfg.models_dir)")
+    bt.add_argument("--price-source", default="binance", help="candles source (default: binance)")
+    rp = sub.add_parser("replay")
+    rp.add_argument("--models-dir", help="model artifacts dir (default: cfg.models_dir)")
+    rp.add_argument("--price-source", default="binance", help="candles source (default: binance)")
+    sub.add_parser("report")
+    gp = sub.add_parser("gate")
+    gp.add_argument("--models-dir",
+                    help="model artifacts dir (default: models/gate if present, else cfg.models_dir)")
+    gp.add_argument("--price-source", default="binance", help="candles source (default: binance)")
+    sub.add_parser("run")
+    args = ap.parse_args(argv)
+    if args.cmd == "discover":
+        from . import kalshi
+        cfg = load_config()
+        kc = kalshi.from_config(cfg)
+        out = kc.get_markets(series_ticker=cfg.series_ticker, status="open")
+        for m in out["markets"][:5]:
+            print(json.dumps({k: m.get(k) for k in
+                  ("ticker", "open_time", "close_time", "status",
+                   "yes_bid", "yes_ask", "floor_strike", "cap_strike",
+                   "rules_primary")}, indent=2, default=str))
+    elif args.cmd == "backfill-prices":
+        import httpx
+        from . import backfill, prices, store
+        cfg = load_config()
+        conn = store.connect(cfg.db_path)
+        n_binance = backfill.backfill_binance(httpx.Client(), conn, args.start, args.end)
+        print(f"binance candles inserted: {n_binance}")
+        # Fill the gap between the last full Binance month and now with Coinbase 1m data
+        # (Coinbase's public candles endpoint only serves recent history, hence "last 7 days"
+        # rather than reaching back to args.end).
+        end_ts = int(time.time()) - 120  # margin so the in-progress candle is never frozen
+        start_ts = end_ts - 7 * 86400
+        n_coinbase = prices.backfill_coinbase(httpx.Client(), conn, start_ts, end_ts)
+        print(f"coinbase candles inserted: {n_coinbase}")
+    elif args.cmd == "backfill-kalshi":
+        from . import backfill, kalshi, store
+        cfg = load_config()
+        conn = store.connect(cfg.db_path)
+        kc = kalshi.from_config(cfg)
+        n_markets, n_candles = backfill.backfill_kalshi(kc, conn, cfg.series_ticker)
+        print(f"kalshi markets upserted: {n_markets}")
+        print(f"kalshi candle rows inserted: {n_candles}")
+    elif args.cmd == "movestats":
+        import os
+        from . import movestats, store
+        cfg = load_config()
+        conn = store.connect(cfg.db_path)
+        stats = movestats.compute_move_stats(conn)
+        os.makedirs("models", exist_ok=True)
+        movestats.save_stats(stats, "models/move_stats.json")
+        allb = stats["buckets"]["_all"]
+        print(f"_all bucket: n={allb['n']}, mean_bps={allb['mean_bps']:.2f}, "
+              f"std_bps={allb['std_bps']:.2f}, mean_abs_bps={allb['mean_abs_bps']:.2f}, "
+              f"p_up={allb['p_up']:.4f}")
+    elif args.cmd == "train":
+        from . import dataset, model, store
+        cfg = load_config()
+        conn = store.connect(cfg.db_path)
+        end_ts = None
+        if args.end:
+            end_ts = int(dt.datetime.strptime(args.end, "%Y-%m-%d")
+                         .replace(tzinfo=dt.UTC).timestamp())
+        X, y, ts = dataset.build(conn, end_ts=end_ts)
+        print(f"dataset: n={len(X)} features={X.shape[1]}")
+        out_dir = args.out or cfg.models_dir
+        version = model.train(X, y, ts, out_dir)
+        print(f"trained model {version} -> {out_dir}")
+    elif args.cmd == "backtest":
+        from . import model as model_mod, replay, store
+        cfg = load_config()
+        conn = store.connect(cfg.db_path)
+        m = model_mod.load(args.models_dir or cfg.models_dir)
+        result = replay.run_price_backtest(conn, m, cfg, source=args.price_source)
+        print(f"model={m.version} train_end_ts={m.train_end_ts} price_source={args.price_source}")
+        print(json.dumps(result, indent=2))
+    elif args.cmd == "replay":
+        from . import model as model_mod, replay, store
+        cfg = load_config()
+        conn = store.connect(cfg.db_path)
+        m = model_mod.load(args.models_dir or cfg.models_dir)
+        result = replay.run_replay(conn, m, cfg, price_source=args.price_source)
+        print(f"model={m.version} train_end_ts={m.train_end_ts} price_source={args.price_source}")
+        print(json.dumps(dataclasses.asdict(result), indent=2))
+        print("monthly P&L (cents):")
+        for month, pnl in sorted(result.monthly_pnl.items()):
+            print(f"  {month}: {pnl}")
+    elif args.cmd == "report":
+        from . import report, store
+        cfg = load_config()
+        conn = store.connect(cfg.db_path)
+        summary = report.paper_summary(conn)
+        print(report.render(summary))
+    elif args.cmd == "gate":
+        import os
+        from . import model as model_mod, report, replay, store
+        cfg = load_config()
+        conn = store.connect(cfg.db_path)
+        # Default: models/gate if present, else cfg.models_dir; overridable via --models-dir
+        models_dir = args.models_dir or (
+            "models/gate" if os.path.exists("models/gate") else cfg.models_dir)
+        m = model_mod.load(models_dir)
+        paper = report.paper_summary(conn)
+        result = replay.run_replay(conn, m, cfg, price_source=args.price_source)
+        gate_eval = report.evaluate_gate(paper, result)
+        print(f"gate model: {m.version} (dir={models_dir}, train_end_ts={m.train_end_ts})")
+        print(json.dumps({
+            "track_a_pass": gate_eval["track_a_pass"],
+            "track_a_strong": gate_eval["track_a_strong"],
+            "track_b_required_days": gate_eval["track_b_required_days"],
+            "track_b_required_trades": gate_eval["track_b_required_trades"],
+            "track_b_pass": gate_eval["track_b_pass"],
+            "overall": gate_eval["overall"],
+        }, indent=2))
+        if gate_eval["reasons"]:
+            print("\nReasons for gate outcome:")
+            for r in gate_eval["reasons"]:
+                print(f"  - {r}")
+        exit(0 if gate_eval["overall"] else 1)
+    elif args.cmd == "run":
+        from . import scheduler
+        scheduler.run_daemon(load_config())

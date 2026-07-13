@@ -1,0 +1,71 @@
+import os
+from typing import Callable
+from . import store
+from .decision import Decision, RiskState
+from .fees import taker_fee_cents
+from .store import Quote
+
+class _BaseBroker:
+    mode = "paper"
+
+    def __init__(self, conn):
+        self.conn = conn
+
+    def execute(self, decision: Decision, quote: Quote, prediction_id: int,
+                mode_ts: int):
+        if decision.action == "skip" or decision.contracts <= 0:
+            return None
+        self._place(decision, quote, prediction_id)
+        fee = taker_fee_cents(decision.contracts, decision.price_cents)
+        return store.insert_trade(
+            self.conn, prediction_id=prediction_id, ticker=quote.ticker,
+            mode=self.mode, side="yes" if decision.action == "buy_yes" else "no",
+            contracts=decision.contracts, price_cents=decision.price_cents,
+            fee_cents=fee, ts=mode_ts)
+
+    def _place(self, decision, quote, prediction_id):  # paper: no-op
+        pass
+
+    def reconcile(self, get_result: Callable[[str], str | None]):
+        settled = []
+        for t in store.open_trades(self.conn):
+            result = get_result(t["ticker"])
+            if result not in ("yes", "no"):
+                continue
+            cost = t["contracts"] * t["price_cents"] + t["fee_cents"]
+            won = (t["side"] == result)
+            pnl = t["contracts"] * 100 - cost if won else -cost
+            store.settle_trade(self.conn, t["id"], result, pnl)
+            settled.append((t["id"], pnl))
+        return settled
+
+class PaperBroker(_BaseBroker):
+    mode = "paper"
+
+class LiveBroker(_BaseBroker):
+    mode = "live"
+
+    def __init__(self, conn, kc):
+        super().__init__(conn)
+        self.kc = kc
+
+    def _place(self, decision, quote, prediction_id):
+        side = "yes" if decision.action == "buy_yes" else "no"
+        self.kc.create_order(quote.ticker, side, decision.contracts,
+                             decision.price_cents,
+                             client_order_id=f"be-{prediction_id}")
+
+def risk_state_from_db(conn, day_start_ts: int, killswitch_path: str) -> RiskState:
+    row = conn.execute(
+        "SELECT COALESCE(SUM(pnl_cents),0) s FROM trades WHERE status='settled' AND ts>=?",
+        (day_start_ts,)).fetchone()
+    daily = min(0, row["s"])
+    consec = 0
+    for t in conn.execute(
+            "SELECT pnl_cents FROM trades WHERE status='settled' ORDER BY id DESC LIMIT 20"):
+        if t["pnl_cents"] < 0:
+            consec += 1
+        else:
+            break
+    return RiskState(daily_loss_cents=daily, consecutive_losses=consec,
+                     killswitch=os.path.exists(killswitch_path))

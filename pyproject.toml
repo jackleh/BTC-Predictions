@@ -1,0 +1,32 @@
+[project]
+name = "btc-edge"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Jack Lehman", email = "jackrlehman05@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "cryptography>=49.0.0",
+    "httpx>=0.28.1",
+    "joblib>=1.5.3",
+    "numpy>=2.5.1",
+    "scikit-learn>=1.9.0",
+    "xgboost>=3.3.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.11.25,<0.12.0"]
+build-backend = "uv_build"
+
+[project.scripts]
+btc-edge = "btc_edge.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

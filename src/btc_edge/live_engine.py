@@ -1,0 +1,221 @@
+import logging
+from typing import Callable
+from . import store
+from .fees import taker_fee_cents
+from .kalshi import parse_fill
+from .quoter import QuoteAction, RestingOrder
+
+log = logging.getLogger("btc_edge")
+
+
+class LiveOrderEngine:
+    """Places/cancels real Kalshi orders, polls/dedupes fills, and reconciles
+    our local `live_orders` view against the API's resting-order truth.
+
+    Every public method is exception-hardened: an API (or unexpected local)
+    failure is logged and never propagates out. Where a specific outcome is
+    ambiguous (e.g. did a cancel actually land?), the local row is left in
+    'working' status for `reconcile` to resolve against the API on the next
+    pass -- API state always wins.
+    """
+
+    def __init__(self, conn, kc, cfg):
+        self.conn = conn
+        self.kc = kc
+        self.cfg = cfg
+
+    # -- helpers -----------------------------------------------------------
+
+    def _do_cancel(self, live_id: int, now_ts: int) -> None:
+        row = self.conn.execute(
+            "SELECT * FROM live_orders WHERE id=?", (live_id,)).fetchone()
+        if row is None or row["status"] != "working":
+            return
+        if row["kalshi_order_id"] is None:
+            # Never got an ack from the API (create_order raised) -- nothing
+            # to cancel there. Close locally; if the order really was
+            # accepted and later surfaces in reconcile's resting scan, the
+            # client_order_id will no longer match a 'working' local row, so
+            # reconcile's orphan path cancels it via the API then.
+            store.close_live_order(self.conn, live_id, "cancelled", now_ts)
+            return
+        try:
+            self.kc.cancel_order(row["kalshi_order_id"])
+        except Exception:
+            log.exception("cancel_order failed for live_id=%s kalshi_order_id=%s",
+                          live_id, row["kalshi_order_id"])
+            return  # API error: leave 'working' for reconcile
+        store.close_live_order(self.conn, live_id, "cancelled", now_ts)
+
+    def _do_place(self, act: QuoteAction, ticker: str,
+                  prediction_id_for_place: Callable[[QuoteAction], int],
+                  now_ts: int) -> None:
+        pid = prediction_id_for_place(act)
+        client_order_id = f"be-{pid}"
+        kalshi_order_id = None
+        try:
+            resp = self.kc.create_order(ticker, act.side, act.contracts, act.price_cents,
+                                        client_order_id=client_order_id)
+            kalshi_order_id = resp["order"]["order_id"]
+        except Exception:
+            log.exception("create_order failed for ticker=%s side=%s price_cents=%s "
+                          "contracts=%s client_order_id=%s",
+                          ticker, act.side, act.price_cents, act.contracts, client_order_id)
+            # ack lost: insert with kalshi_order_id=None, status stays
+            # 'working' -- reconcile adopts-or-cancels it by client id.
+        store.insert_live_order(
+            self.conn, kalshi_order_id=kalshi_order_id, client_order_id=client_order_id,
+            prediction_id=pid, ticker=ticker, env=self.cfg.env, side=act.side,
+            price_cents=act.price_cents, contracts=act.contracts, placed_ts=now_ts)
+
+    def _cancel_siblings(self, filled_row, now_ts: int) -> None:
+        """One-position rule: a full fill on one side cancels every other
+        working order for the same ticker (across sides)."""
+        for sib in store.open_live_orders(self.conn, filled_row["ticker"]):
+            if sib["id"] == filled_row["id"]:
+                continue
+            try:
+                self._do_cancel(sib["id"], now_ts)
+            except Exception:
+                log.exception("sibling cancel failed for live_id=%s", sib["id"])
+
+    def _process_one_fill(self, f: dict, now_ts: int, on_book: int) -> int | None:
+        pf = parse_fill(f)
+        state_key = f"live_fill:{pf['trade_id']}"
+        if store.get_state(self.conn, state_key) is not None:
+            return None  # fills endpoint may repeat -- dedupe via state key
+        row = self.conn.execute(
+            "SELECT * FROM live_orders WHERE kalshi_order_id=?",
+            (pf["kalshi_order_id"],)).fetchone()
+        if row is None:
+            # Not (yet) one of ours -- e.g. an order reconcile hasn't
+            # adopted by client id yet. Nothing to record; a later poll
+            # after adoption will pick it up (it's not marked processed
+            # since we never set the state key).
+            return None
+        store.record_live_fill(self.conn, row["id"], pf["count"], now_ts)
+        fee = taker_fee_cents(pf["count"], pf["price_cents"]) if pf["is_taker"] else 0
+        trade_id = store.insert_trade(
+            self.conn, prediction_id=row["prediction_id"], ticker=pf["ticker"], mode="live",
+            side=pf["side"], contracts=pf["count"], price_cents=pf["price_cents"],
+            fee_cents=fee, ts=pf["ts"], on_book=on_book)
+        store.set_state(self.conn, state_key, "1")
+        updated = self.conn.execute(
+            "SELECT * FROM live_orders WHERE id=?", (row["id"],)).fetchone()
+        if updated is not None and updated["status"] == "filled":
+            self._cancel_siblings(updated, now_ts)
+        return trade_id
+
+    # -- public surface ------------------------------------------------------
+
+    def open_as_resting(self, ticker: str) -> list[RestingOrder]:
+        try:
+            rows = store.open_live_orders(self.conn, ticker, self.cfg.env)
+            return [RestingOrder(r["id"], r["ticker"], r["side"], r["price_cents"],
+                                 r["contracts"]) for r in rows]
+        except Exception:
+            log.exception("open_as_resting failed for ticker=%s", ticker)
+            return []
+
+    def apply(self, acts: list[QuoteAction], ticker: str,
+              prediction_id_for_place: Callable[[QuoteAction], int], now_ts: int) -> None:
+        try:
+            for act in acts:
+                try:
+                    if act.op == "cancel":
+                        self._do_cancel(act.order_id, now_ts)
+                    elif act.op == "place":
+                        self._do_place(act, ticker, prediction_id_for_place, now_ts)
+                    else:
+                        log.error("apply: unknown QuoteAction op=%r", act.op)
+                except Exception:
+                    log.exception("apply: action failed op=%s ticker=%s", act.op, ticker)
+        except Exception:
+            log.exception("apply: fatal error for ticker=%s", ticker)
+
+    def poll_fills(self, ticker: str, now_ts: int, on_book: int = 1) -> list[int]:
+        trade_ids: list[int] = []
+        try:
+            resp = self.kc.get_fills(ticker=ticker)
+        except Exception:
+            log.exception("poll_fills: get_fills failed for %s", ticker)
+            return trade_ids
+        for f in resp.get("fills", []):
+            try:
+                trade_id = self._process_one_fill(f, now_ts, on_book)
+                if trade_id is not None:
+                    trade_ids.append(trade_id)
+            except Exception:
+                log.exception("poll_fills: failed processing fill %r", f)
+        return trade_ids
+
+    def reconcile(self, ticker: str, now_ts: int) -> None:
+        try:
+            resp = self.kc.get_orders(ticker=ticker, status="resting")
+        except Exception:
+            log.exception("reconcile: get_orders failed for %s", ticker)
+            return
+        try:
+            api_orders = resp.get("orders", [])
+            api_ids = {o.get("order_id") for o in api_orders if o.get("order_id")}
+
+            # (a) ours 'working' with a kalshi_order_id NOT in the API's
+            # resting set: poll for a fill we might have missed; if it's
+            # still not fully filled after that, the API no longer has it
+            # resting and it's not ours anymore -- flag it lost, loudly.
+            for row in store.open_live_orders(self.conn, ticker):
+                if row["kalshi_order_id"] is None or row["kalshi_order_id"] in api_ids:
+                    continue
+                try:
+                    self.poll_fills(ticker, now_ts)
+                except Exception:
+                    log.exception("reconcile: poll_fills failed for %s", ticker)
+                refreshed = self.conn.execute(
+                    "SELECT * FROM live_orders WHERE id=?", (row["id"],)).fetchone()
+                if refreshed is not None and refreshed["status"] == "working":
+                    store.close_live_order(self.conn, row["id"], "lost", now_ts)
+                    log.error("LIVE ORDER LOST: live_id=%s kalshi_order_id=%s ticker=%s "
+                              "-- API no longer resting it and it never filled",
+                              row["id"], row["kalshi_order_id"], ticker)
+
+            # (b) an API resting order with a be-% client_order_id that we
+            # don't already track by kalshi_order_id: either adopt it (we
+            # have a 'working' row with that client id and no kalshi_order_id
+            # yet -- the create_order ack was lost but the order landed) or,
+            # if we have no such claim on it, it's an orphan -- cancel it.
+            known_ids = {r["kalshi_order_id"] for r in store.open_live_orders(self.conn, ticker)
+                        if r["kalshi_order_id"]}
+            for o in api_orders:
+                order_id = o.get("order_id")
+                coid = o.get("client_order_id") or ""
+                if not order_id or order_id in known_ids or not coid.startswith("be-"):
+                    continue
+                existing = store.live_order_by_client_id(self.conn, coid)
+                if (existing is not None and existing["kalshi_order_id"] is None
+                        and existing["status"] == "working"):
+                    try:
+                        self.conn.execute(
+                            "UPDATE live_orders SET kalshi_order_id=? WHERE id=?",
+                            (order_id, existing["id"]))
+                        self.conn.commit()
+                    except Exception:
+                        log.exception("reconcile: adopt failed for client_order_id=%s", coid)
+                else:
+                    try:
+                        self.kc.cancel_order(order_id)
+                    except Exception:
+                        log.exception("reconcile: orphan cancel failed for order_id=%s", order_id)
+        except Exception:
+            log.exception("reconcile: fatal error for %s", ticker)
+
+    def cancel_all(self, ticker: str | None = None, *, now_ts: int) -> None:
+        try:
+            rows = store.open_live_orders(self.conn, ticker, self.cfg.env)
+        except Exception:
+            log.exception("cancel_all: failed listing open orders for ticker=%s", ticker)
+            return
+        for row in rows:
+            try:
+                self._do_cancel(row["id"], now_ts)
+            except Exception:
+                log.exception("cancel_all: cancel failed for live_id=%s", row["id"])

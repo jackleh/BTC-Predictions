@@ -45,3 +45,15 @@ def test_replay_skip_reasons(tmp_path):
     conn.commit()
     r = replay.run_replay(conn, StubModel(0.60), Config())
     assert r.skipped.get("no_quote") == 1
+
+def test_replay_excludes_boundary_market_used_in_training(tmp_path):
+    # This market's mark_ts (1783868400) is the feature timestamp whose
+    # label the model's isotonic calibrator was fit on last (train_end_ts).
+    # close_ts (1783869300) > train_end_ts passes a naive filter, but the
+    # market must still be excluded: replaying it re-scores a data point
+    # the model already trained on, not an out-of-sample one.
+    conn = _seed(tmp_path)
+    m = StubModel(0.60)
+    m.train_end_ts = 1783868400
+    r = replay.run_replay(conn, m, Config())
+    assert r.trades == 0

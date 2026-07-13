@@ -18,9 +18,17 @@ class ReplayResult:
 def run_replay(conn, model, cfg, price_source="binance") -> ReplayResult:
     r = ReplayResult()
     sq_m, sq_k, n_scored = 0.0, 0.0, 0
+    # model.train_end_ts is the last mark_ts (feature timestamp) the model's
+    # isotonic calibrator was fit on, not a close_ts. A market whose
+    # mark_ts == train_end_ts has close_ts == train_end_ts + horizon*60,
+    # which would pass a bare `close_ts > train_end_ts` filter while
+    # replaying the exact (feature, label) pair already used in training.
+    # Compare on the equivalent close_ts boundary to keep the excluded set
+    # aligned with mark_ts > train_end_ts (true no-leakage).
+    train_boundary_close_ts = model.train_end_ts + cfg.horizon_minutes * 60
     markets = conn.execute(
         """SELECT * FROM kalshi_markets WHERE result IN ('yes','no') AND close_ts > ?
-           ORDER BY close_ts""", (model.train_end_ts,)).fetchall()
+           ORDER BY close_ts""", (train_boundary_close_ts,)).fetchall()
     for mkt in markets:
         mark_ts = mkt["close_ts"] - cfg.horizon_minutes * 60
         entry_ts = mark_ts + cfg.entry_delay_s

@@ -61,6 +61,32 @@ def test_reconcile_adopts_by_client_id_and_flags_lost(tmp_path):
     assert store.open_live_orders(conn, "M1") == []
     assert conn.execute("SELECT status FROM live_orders WHERE kalshi_order_id='k777'").fetchone()[0] == "lost"
 
+def test_do_place_reads_order_id_from_flat_response_not_nested_wrapper(tmp_path):
+    """LIVE-DISCOVERED bug (Live-Stack Task 8 demo smoke, 2026-07-13, real
+    funded demo account): the real POST /portfolio/events/orders response is
+    a FLAT dict (order_id top-level), not {"order": {"order_id": ...}}. The
+    original resp["order"]["order_id"] parse was a docs-derived guess that
+    was simply wrong -- every real create_order call KeyError'd, was
+    swallowed by _do_place's except block, and every order that actually
+    landed on the exchange was misfiled locally as ack-lost
+    (kalshi_order_id=None), relying entirely on reconcile's slower adoption
+    path to ever notice it. This test pins the correct flat-shape parse
+    directly (independent of FakeKC's default fixture) so a regression back
+    to the nested guess fails loudly here."""
+    eng, conn, kc = _eng(tmp_path)
+    class FlatKC(FakeKC):
+        def create_order(self, ticker, side, count, price_cents, client_order_id):
+            self.created.append((ticker, side, count, price_cents, client_order_id))
+            # verbatim shape of a real response (order_id/client_order_id/
+            # fill_count/remaining_count/ts_ms, no "order" wrapper)
+            return {"order_id": "real-abc-123", "client_order_id": client_order_id,
+                    "fill_count": "0.00", "remaining_count": "1.00", "ts_ms": 123}
+    eng.kc = FlatKC()
+    eng.apply([QuoteAction(op="place", side="yes", price_cents=47, contracts=1)],
+              "M1", lambda a: 7, 1000)
+    o = store.open_live_orders(conn, "M1")[0]
+    assert (o["kalshi_order_id"], o["status"]) == ("real-abc-123", "working")
+
 def test_cancel_all(tmp_path):
     eng, conn, kc = _eng(tmp_path)
     eng.apply([QuoteAction(op="place", side="yes", price_cents=47, contracts=5)],

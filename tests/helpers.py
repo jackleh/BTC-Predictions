@@ -16,10 +16,17 @@ class FakeKC:
     def create_order(self, ticker, side, count, price_cents, client_order_id):
         self.created.append((ticker, side, count, price_cents, client_order_id))
         self.next_id += 1
-        return {"order": {"order_id": f"k{self.next_id}", "client_order_id": client_order_id}}
+        # Live-verified shape (Live-Stack Task 8 demo smoke, 2026-07-13): the
+        # real POST /portfolio/events/orders response is a FLAT dict --
+        # order_id/client_order_id/fill_count/remaining_count/ts_ms are all
+        # top-level, there is no nested "order" wrapper key (that was a
+        # docs-derived guess that turned out wrong; see kalshi.py/live_engine.py).
+        return {"order_id": f"k{self.next_id}", "client_order_id": client_order_id,
+                "fill_count": "0.00", "remaining_count": f"{count:.2f}", "ts_ms": 0}
     def cancel_order(self, order_id):
         self.cancelled.append(order_id)
-        return {"order": {"order_id": order_id, "status": "canceled"}}
+        # Live-verified shape: also flat -- {"order_id", "reduced_by", "ts_ms"}.
+        return {"order_id": order_id, "reduced_by": "1.00", "ts_ms": 0}
     def get_fills(self, ticker=None, min_ts=None, limit=100):
         return {"fills": self.fills}
     def get_orders(self, ticker=None, status=None):

@@ -58,7 +58,16 @@ class LiveOrderEngine:
         try:
             resp = self.kc.create_order(ticker, act.side, act.contracts, act.price_cents,
                                         client_order_id=client_order_id)
-            kalshi_order_id = resp["order"]["order_id"]
+            # LIVE-VERIFIED 2026-07-13 (Live-Stack Task 8 demo smoke, real
+            # POST /portfolio/events/orders against a funded demo account):
+            # the response is a FLAT dict -- order_id is top-level, there is
+            # NO nested "order" wrapper. The original resp["order"]["order_id"]
+            # was a docs-derived guess that turned out wrong: every create
+            # call KeyError'd, was swallowed by this except block, and every
+            # placed order was misfiled as ack-lost (kalshi_order_id=None)
+            # even though it landed for real on the exchange. See
+            # config.toml's discovery notes for the verbatim response.
+            kalshi_order_id = resp["order_id"]
         except Exception:
             log.exception("create_order failed for ticker=%s side=%s price_cents=%s "
                           "contracts=%s client_order_id=%s",

@@ -52,6 +52,14 @@ CREATE TABLE IF NOT EXISTS paper_orders(
 CREATE TABLE IF NOT EXISTS trade_prints(
   trade_id TEXT PRIMARY KEY, ticker TEXT NOT NULL, ts INTEGER NOT NULL,
   yes_price INTEGER NOT NULL, count INTEGER NOT NULL, taker_side TEXT);
+CREATE TABLE IF NOT EXISTS live_orders(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kalshi_order_id TEXT UNIQUE, client_order_id TEXT NOT NULL,
+  prediction_id INTEGER, ticker TEXT NOT NULL, env TEXT NOT NULL,
+  side TEXT NOT NULL, price_cents INTEGER NOT NULL, contracts INTEGER NOT NULL,
+  filled_contracts INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'working',
+  placed_ts INTEGER NOT NULL, closed_ts INTEGER);
 """
 
 def _migrate(conn) -> None:
@@ -222,3 +230,43 @@ def prints_since(conn, ticker: str, after_ts: int):
     return conn.execute(
         "SELECT * FROM trade_prints WHERE ticker=? AND ts>? ORDER BY ts",
         (ticker, after_ts)).fetchall()
+
+def insert_live_order(conn, *, kalshi_order_id, client_order_id, prediction_id, ticker,
+                      env, side, price_cents, contracts, placed_ts) -> int:
+    cur = conn.execute(
+        """INSERT INTO live_orders(kalshi_order_id,client_order_id,prediction_id,ticker,
+           env,side,price_cents,contracts,placed_ts)
+           VALUES(?,?,?,?,?,?,?,?,?)""",
+        (kalshi_order_id, client_order_id, prediction_id, ticker, env, side,
+         price_cents, contracts, placed_ts))
+    conn.commit()
+    return cur.lastrowid
+
+def close_live_order(conn, live_id: int, status: str, ts: int) -> None:
+    conn.execute("UPDATE live_orders SET status=?, closed_ts=? "
+                 "WHERE id=? AND status='working'", (status, ts, live_id))
+    conn.commit()
+
+def record_live_fill(conn, live_id: int, add_contracts: int, ts: int) -> None:
+    conn.execute("UPDATE live_orders SET filled_contracts = MIN(filled_contracts + ?, contracts) "
+                 "WHERE id=? AND status='working'", (add_contracts, live_id))
+    conn.execute("""UPDATE live_orders SET status='filled', closed_ts=?
+                    WHERE id=? AND status='working' AND filled_contracts >= contracts""",
+                 (ts, live_id))
+    conn.commit()
+
+def open_live_orders(conn, ticker: str | None = None, env: str | None = None):
+    if ticker and env:
+        return conn.execute("SELECT * FROM live_orders WHERE status='working' AND ticker=? AND env=?",
+                            (ticker, env)).fetchall()
+    elif ticker:
+        return conn.execute("SELECT * FROM live_orders WHERE status='working' AND ticker=?",
+                            (ticker,)).fetchall()
+    elif env:
+        return conn.execute("SELECT * FROM live_orders WHERE status='working' AND env=?",
+                            (env,)).fetchall()
+    return conn.execute("SELECT * FROM live_orders WHERE status='working'").fetchall()
+
+def live_order_by_client_id(conn, client_order_id: str):
+    return conn.execute("SELECT * FROM live_orders WHERE client_order_id=?",
+                        (client_order_id,)).fetchone()

@@ -138,9 +138,10 @@ uv run btc-edge gate     # evaluates both validation tracks; exits 0 iff overall
 
 Live mode requires **both** validation tracks to pass:
 
-- **Track A** (historical replay): positive P&L over ≥3 distinct months and
-  model Brier score better than the market's, using `uv run btc-edge
-  replay`.
+- **Track A** (historical replay): positive P&L over a replay span of ≥90
+  days (`last_close_ts - first_close_ts`, not a count of calendar-month
+  buckets) and model Brier score better than the market's, using `uv run
+  btc-edge replay`.
 - **Track B** (paper trading): ≥7 days/150 settled trades (if Track A was
   "strong" — every month profitable) or ≥14 days/300 settled trades
   otherwise, with positive paper P&L and model Brier better than market.
@@ -155,7 +156,38 @@ Once `uv run btc-edge gate` prints `overall: true`:
 `config.py` refuses to construct a `live`-mode `Config` unless
 `[gate] passed = true`, so a half-finished flip (mode changed, gate not
 flipped, or vice versa) fails fast at startup instead of trading live
-without validation.
+without validation. `run_daemon` also asserts `cfg.gate_passed` immediately
+before constructing `LiveBroker`, as defense in depth for any code path that
+builds a `Config` directly (e.g. tests, scripts) rather than through
+`load_config`.
+
+### Before ever flipping to live
+
+`uv run btc-edge gate` printing `overall: true` is necessary but not
+sufficient. Before ever setting `mode = "live"` against real money, also:
+
+1. **Re-verify `create_order`'s body shape** against Kalshi's current docs
+   with a real 1-contract test order. `kalshi.py`'s order-creation payload
+   was written from docs research and kept as-is because `PaperBroker` never
+   calls it — it has never been live-verified, and Kalshi has already
+   migrated other endpoints (fills/settlements, orderbook) to a
+   dollar-string/fixed-point shape since this was written.
+2. **Make `load_config` reject unknown TOML keys** instead of silently
+   dropping anything not in `Config`'s known field set, so a typo'd key in
+   `config.toml` fails loudly at startup instead of being silently ignored.
+3. **Add a mode filter to `risk_state_from_db`.** It currently sums
+   `pnl_cents` across *all* settled trades regardless of `mode`, so once
+   paper and live trades share the `trades` table, paper P&L would pollute
+   the daily-loss/consecutive-loss killswitch counters meant to gate live
+   trading (and vice versa).
+4. **Cap paper/live sizing by displayed book depth.** Sizing today assumes a
+   full fill at the top-of-book ask — Track B's paper-trading P&L should be
+   read as an *upper bound* on what real fills would produce until sizing is
+   capped by displayed depth.
+5. **Reconcile `LiveBroker` fills against Kalshi's fills API** rather than
+   assuming every order fills in full at the requested price/size —
+   `_reconcile_loop` today only checks market *result*, not actual fill
+   quantity/price.
 
 ### Sleep caveat
 
@@ -187,8 +219,16 @@ any change to `mode`/`[gate] passed`.
   clearly better calibrated. (The earlier 5s-timing run showed -$6,851 over
   May–June; entering a minute later makes the market's informational edge
   even larger; both sets of figures are inline here for the record.)
-  Track A requires positive P&L across ≥3 distinct months and model Brier <
-  market Brier — neither holds under any tested timing.
+  Track A requires positive P&L across a ≥90-day replay span and model
+  Brier < market Brier — neither holds under any tested timing.
+- **Track A "strong" simplification:** the strong check (all monthly
+  buckets positive) counts partial edge months — the first/last calendar
+  month of the replay window, which may hold only a few days of data — the
+  same as full months; a known, conservative-enough simplification for now.
+- **Track A doesn't simulate live risk halts:** the replay measures raw
+  edge without simulating daily-loss/consecutive-loss halts (the live
+  daemon enforces them); with the current losing model this overstates
+  losses, i.e. is conservative.
 - **Live mode is blocked** by `[gate] passed = false` in `config.toml`
   (enforced at `Config` construction time, not just convention) — the
   daemon cannot trade real money until Track A and Track B both pass.

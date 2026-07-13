@@ -31,6 +31,26 @@ def test_replay_win(tmp_path):
     assert r.pnl_cents == 2775
     assert r.monthly_pnl == {"2026-07": 2775}
     assert r.brier_market is not None and r.brier_model is not None
+    # single scored market -> span collapses to its own close_ts
+    assert r.first_close_ts == r.last_close_ts == 1783868400 + 900
+
+def test_replay_close_ts_span_is_min_max_of_scored_markets(tmp_path):
+    conn = _seed(tmp_path, result="yes")
+    # Second, later settled market so the span reflects min/max close_ts
+    # across all scored markets, not just whichever happened to be last
+    # written by a naive "always overwrite" implementation.
+    mark2 = 1783868400 + 86400  # one day later, still 15-min aligned
+    close_ts2 = mark2 + 900
+    rows2 = [store.Candle("binance", mark2 - (60 - i) * 60, 100, 100, 100,
+                          100 * math.exp(i / 1e4), 1) for i in range(61)]
+    store.insert_candles(conn, rows2)
+    store.upsert_kalshi_market(conn, ticker="M2", series="KXBTC15M", open_ts=mark2,
+        close_ts=close_ts2, strike=100.0, result="yes", raw_json="{}")
+    store.insert_kalshi_candles(conn, [("M2", mark2 + 60, 48, 52, 50, 10)])
+    r = replay.run_replay(conn, StubModel(0.60), Config())
+    assert r.brier_model is not None  # both markets reached scoring
+    assert r.first_close_ts == 1783868400 + 900
+    assert r.last_close_ts == close_ts2
 
 def test_replay_no_leakage_and_skips(tmp_path):
     conn = _seed(tmp_path)

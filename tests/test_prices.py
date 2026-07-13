@@ -29,3 +29,21 @@ def test_kraken_last_completed_close():
 def test_divergence_bps():
     assert abs(prices.divergence_bps(100.0, 100.1) - 9.9995) < 0.01
     assert prices.divergence_bps(100.0, 100.0) == 0.0
+
+def test_completed_only_drops_in_progress_bucket():
+    from btc_edge.store import Candle
+    now = 1783869305  # 5s into the current minute
+    boundary = (now // 60) * 60
+    older = Candle("coinbase", boundary - 60, 1, 1, 1, 1, 1)   # completed minute
+    current = Candle("coinbase", boundary, 1, 1, 1, 1, 1)      # in-progress minute
+    out = prices.completed_only([older, current], now)
+    assert out == [older]
+
+def test_completed_only_keeps_everything_strictly_before_boundary():
+    from btc_edge.store import Candle
+    now = 1783869360  # exactly on a minute boundary
+    boundary = now
+    at_boundary = Candle("coinbase", boundary, 1, 1, 1, 1, 1)
+    before = Candle("coinbase", boundary - 120, 1, 1, 1, 1, 1)
+    out = prices.completed_only([before, at_boundary], now)
+    assert out == [before]

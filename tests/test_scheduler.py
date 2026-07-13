@@ -96,3 +96,28 @@ def test_run_cycle_stale_data_skips(tmp_path):
     scheduler.run_cycle(deps, 900)
     preds = conn.execute("SELECT decided, reason FROM predictions").fetchall()
     assert preds[0]["reason"] == "stale_data" and store.open_trades(conn) == []
+
+def test_run_cycle_stale_data_skips_when_window_lags_mark(tmp_path):
+    # A full 61-row window exists (passes the len<61 guard) but its newest
+    # close is well behind mark_ts -- e.g. the collector stalled. Without a
+    # freshness check this would silently score/trade on stale prices instead
+    # of skipping as stale_data.
+    import math
+    conn = store.connect(str(tmp_path / "t.db"))
+    mark = 1783868400
+    stale_end = mark - 300  # newest close is 300s (>120s) behind the mark
+    rows = [store.Candle("coinbase", stale_end - (60 - i) * 60,
+                         100.0 * math.exp(i / 1e4), 0, 0, 100.0 * math.exp(i / 1e4), 1)
+            for i in range(61)]
+    store.insert_candles(conn, rows)
+    from btc_edge.broker import PaperBroker
+    deps = scheduler.Deps(conn=conn, cfg=Config(), kc=FakeKC(), model=FakeModel(),
+                          stats={"horizon_min": 15, "buckets": {"_all":
+                          {"n": 1, "mean_bps": 0, "std_bps": 1, "mean_abs_bps": 1, "p_up": .5}}},
+                          broker=PaperBroker(conn),
+                          kraken_close=lambda: (mark, rows[-1].close),
+                          now=lambda: mark + 5)
+    scheduler.run_cycle(deps, mark)
+    preds = conn.execute("SELECT decided, reason FROM predictions").fetchall()
+    assert len(preds) == 1
+    assert preds[0]["reason"] == "stale_data" and store.open_trades(conn) == []

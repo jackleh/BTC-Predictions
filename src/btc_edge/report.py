@@ -44,13 +44,13 @@ def render(s: dict) -> str:
 def evaluate_gate(paper: dict, replay_result) -> dict:
     reasons = []
     months = replay_result.monthly_pnl
-    a_months_ok = len(months) >= 3
+    a_months_ok = (replay_result.last_close_ts - replay_result.first_close_ts) >= 90 * 86400
     a_pnl_ok = replay_result.pnl_cents > 0
     a_brier_ok = (replay_result.brier_model is not None
                   and replay_result.brier_market is not None
                   and replay_result.brier_model < replay_result.brier_market)
     track_a = a_months_ok and a_pnl_ok and a_brier_ok
-    if not a_months_ok: reasons.append("track A: fewer than 3 replay months")
+    if not a_months_ok: reasons.append("track A: replay span < 90 days")
     if not a_pnl_ok: reasons.append("track A: replay P&L not positive")
     if not a_brier_ok: reasons.append("track A: model Brier not better than market")
     strong = track_a and all(v > 0 for v in months.values())

@@ -29,6 +29,16 @@ def fetch_kraken_last_close(client: httpx.Client) -> tuple[int, float]:
 def divergence_bps(a: float, b: float) -> float:
     return abs(a - b) / ((a + b) / 2) * 1e4
 
+def completed_only(candles: list[Candle], now_ts: int) -> list[Candle]:
+    """Drop any candle for the in-progress minute bucket (ts >= the current
+    minute boundary). Coinbase's public candles endpoint can return a partial,
+    still-forming bucket for the current minute; because insert_candles uses
+    INSERT OR IGNORE on the (source, ts) primary key, storing that partial
+    value would permanently freeze it in place — a later fetch of the same
+    now-completed bucket would silently be ignored instead of overwriting it."""
+    boundary = (now_ts // 60) * 60
+    return [c for c in candles if c.ts < boundary]
+
 def backfill_coinbase(client: httpx.Client, conn, start_ts: int, end_ts: int) -> int:
     """Paginate 300-candle windows into the candles table. Returns rows inserted."""
     from . import store

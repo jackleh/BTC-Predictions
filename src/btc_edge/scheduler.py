@@ -46,6 +46,8 @@ def run_cycle(deps: Deps, mark_ts: int) -> None:
     closes = store.recent_closes(deps.conn, "coinbase", mark_ts, 61)
     if len(closes) < 61:
         return _skip(deps, mark_ts, None, "stale_data")
+    if closes[-1][0] < mark_ts - 120:
+        return _skip(deps, mark_ts, None, "stale_data")
     kts, kclose = deps.kraken_close()
     from .prices import divergence_bps
     if kclose > 0 and divergence_bps(closes[-1][1], kclose) > cfg.divergence_bps:
@@ -87,8 +89,8 @@ async def _collector_loop(deps: Deps):
     while True:
         try:
             now = deps.now()
-            store.insert_candles(deps.conn,
-                prices.fetch_coinbase_1m(client, now - 10 * 60, now))
+            candles = prices.fetch_coinbase_1m(client, now - 10 * 60, now)
+            store.insert_candles(deps.conn, prices.completed_only(candles, now))
         except Exception:
             log.exception("collector error")
         await asyncio.sleep(60)
@@ -138,8 +140,11 @@ def run_daemon(cfg) -> None:
     kc = kalshi.from_config(cfg)
     m = model_mod.load(cfg.models_dir)
     stats = movestats.load_stats(f"{cfg.models_dir}/move_stats.json")
-    br = (broker_mod.LiveBroker(conn, kc) if cfg.mode == "live"
-          else broker_mod.PaperBroker(conn))
+    if cfg.mode == "live":
+        assert cfg.gate_passed, "live mode requires gate_passed"
+        br = broker_mod.LiveBroker(conn, kc)
+    else:
+        br = broker_mod.PaperBroker(conn)
     kraken_client = httpx.Client(timeout=10.0)
     deps = Deps(conn=conn, cfg=cfg, kc=kc, model=m, stats=stats, broker=br,
                 kraken_close=lambda: prices.fetch_kraken_last_close(kraken_client),

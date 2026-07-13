@@ -6,12 +6,14 @@ def _paper(days=15, settled=310, pnl=5000, bm=0.24, bk=0.25):
     return {"days": days, "settled": settled, "wins": 160, "pnl_cents": pnl,
             "brier_model": bm, "brier_market": bk, "gaps": 2, "daily": []}
 
-def _replay(months_pnl):
+def _replay(months_pnl, span_days=100):
     r = ReplayResult()
     r.monthly_pnl = months_pnl
     r.pnl_cents = sum(months_pnl.values())
     r.trades = 100
     r.brier_model, r.brier_market = 0.24, 0.25
+    r.first_close_ts = 1_778_000_000
+    r.last_close_ts = r.first_close_ts + span_days * 86400
     return r
 
 def test_gate_all_pass_strong():
@@ -28,8 +30,12 @@ def test_gate_weak_a_needs_full_paper():
     assert g["track_b_required_days"] == 14
     assert not g["track_b_pass"] and not g["overall"]
 
-def test_gate_fails_on_two_months():
-    g = report.evaluate_gate(_paper(), _replay({"2026-05": 300, "2026-06": 50}))
+def test_gate_fails_on_short_replay_span():
+    # Span-based check: two monthly buckets straddling only ~60 days of
+    # coverage is still < 90 days, so track A must fail even though
+    # len(monthly_pnl) would have passed the old "≥3 buckets" rule's cousin.
+    g = report.evaluate_gate(_paper(),
+                             _replay({"2026-05": 300, "2026-06": 50}, span_days=60))
     assert not g["track_a_pass"] and not g["overall"]
 
 def test_gate_fails_on_negative_paper():

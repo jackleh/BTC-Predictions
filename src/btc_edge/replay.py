@@ -14,6 +14,8 @@ class ReplayResult:
     brier_model: float | None = None
     brier_market: float | None = None
     skipped: dict = dataclasses.field(default_factory=dict)
+    first_close_ts: int = 0
+    last_close_ts: int = 0
 
 def run_replay(conn, model, cfg, price_source="binance") -> ReplayResult:
     r = ReplayResult()
@@ -59,6 +61,9 @@ def run_replay(conn, model, cfg, price_source="binance") -> ReplayResult:
         sq_m += (p_up - outcome) ** 2
         sq_k += (cndl["yes_ask"] / 100 - outcome) ** 2
         n_scored += 1
+        if r.first_close_ts == 0:
+            r.first_close_ts = mkt["close_ts"]
+        r.last_close_ts = mkt["close_ts"]
         d = decide(p_up, quote, cfg, RiskState())
         if d.action == "skip":
             r.skipped[d.reason] = r.skipped.get(d.reason, 0) + 1

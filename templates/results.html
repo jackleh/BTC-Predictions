@@ -501,6 +501,8 @@ loadRecords();
         cap = cap || 500;
         const n = points.length;
         if (n <= cap) return points;
+        // JS Math.round() is half-up vs Python round() half-even: exact .5 index
+        // ties may pick a neighboring point (harmless; first/last kept regardless).
         const idxSet = new Set();
         for (let i = 0; i < cap; i++) {
             idxSet.add(Math.round((i * (n - 1)) / (cap - 1)));
@@ -540,18 +542,19 @@ loadRecords();
             running += pnl;
             nTrades += 1;
             if (won) wins += 1;
+            // Floor BEFORE the drawdown update so drawdown is computed on the same
+            // floored value the bankroll semantics use (busted = 100%, never more).
+            if (running <= 0) {
+                running = 0;
+                busted = true;
+            }
             if (running > peak) {
                 peak = running;
             } else if (peak > 0) {
                 maxDd = Math.max(maxDd, (peak - running) / peak);
             }
-            if (running <= 0) {
-                running = 0;
-                busted = true;
-                equity.push([ts, running]);
-                break;
-            }
             equity.push([ts, running]);
+            if (busted) break;
         }
         const hitRate = nTrades ? wins / nTrades : 0.0;
         const roi = bankrollCents ? (running - bankrollCents) / bankrollCents : 0.0;
@@ -614,8 +617,13 @@ loadRecords();
         finalEl.className = "value " + (result.final_bankroll_cents >= bankrollCents ? "positive" : "negative");
 
         const roiEl = document.getElementById("simRoi");
-        roiEl.textContent = (result.roi * 100).toFixed(1) + "%";
-        roiEl.className = "value " + (result.roi >= 0 ? "positive" : "negative");
+        if (result.n_trades > 0) {
+            roiEl.textContent = (result.roi * 100).toFixed(1) + "%";
+            roiEl.className = "value " + (result.roi >= 0 ? "positive" : "negative");
+        } else {
+            roiEl.textContent = "—";
+            roiEl.className = "value";
+        }
 
         document.getElementById("simMaxDrawdown").textContent = result.max_drawdown_pct.toFixed(1) + "%";
         document.getElementById("simHitRate").textContent = result.n_trades > 0

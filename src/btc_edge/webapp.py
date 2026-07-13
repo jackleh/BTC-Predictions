@@ -26,6 +26,8 @@ def _downsample_equity(points, cap=500):
     n = len(points)
     if n <= cap:
         return points
+    # Python round() is half-even vs JS Math.round() half-up: exact .5 index
+    # ties may pick a neighboring point (harmless; first/last kept regardless).
     idx = sorted({round(i * (n - 1) / (cap - 1)) for i in range(cap)})
     return [points[i] for i in idx]
 
@@ -70,16 +72,18 @@ def simulate(records, bankroll_cents, kelly, fraction, flat_cents, fees) -> dict
         n_trades += 1
         if won:
             wins += 1
+        # Floor BEFORE the drawdown update so drawdown is computed on the same
+        # floored value the bankroll semantics use (busted = 100%, never more).
+        if running <= 0:
+            running = 0
+            busted = True
         if running > peak:
             peak = running
         elif peak > 0:
             max_dd = max(max_dd, (peak - running) / peak)
-        if running <= 0:
-            running = 0
-            busted = True
-            equity.append([ts, running])
-            break
         equity.append([ts, running])
+        if busted:
+            break
 
     hit_rate = wins / n_trades if n_trades else 0.0
     roi = (running - bankroll_cents) / bankroll_cents if bankroll_cents else 0.0

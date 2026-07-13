@@ -76,6 +76,9 @@ def test_simulate_busted_when_flat_stake_exceeds_bankroll():
     assert result["busted"] is True
     assert result["final_bankroll_cents"] == 0
     assert result["equity"][-1] == [500, 0]
+    # Drawdown is computed on the FLOORED bankroll: busted = exactly 100%,
+    # never more (reviewer-adjudicated semantics).
+    assert result["max_drawdown_pct"] == pytest.approx(100.0)
 
 
 def test_simulate_skips_record_when_contracts_round_to_zero():

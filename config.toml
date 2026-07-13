@@ -1,11 +1,16 @@
 mode = "paper"
 series_ticker = "KXBTC15M"
 
-# --- Risk limits (enforced by the daemon; edit here, then restart to apply:
+# --- Risk limits (edit here, then restart to apply:
 # launchctl kickstart -k gui/$UID/com.jackleh.btc-edge) ---
-# Daily loss halt: once today's settled paper P&L (UTC day) reaches or passes
-# -max_daily_loss_cents, the daemon stops opening positions and cancels
-# resting orders until 00:00 UTC. Value is in CENTS: 5000 = $50/day.
+# Risk caps halt the MONEY BOOK, not the daemon. In paper mode the daemon
+# never stops testing the model: when today's ON-BOOK settled P&L (UTC day)
+# reaches -max_daily_loss_cents, the on-book ledger freezes exactly where a
+# live account would have stopped, and trading continues OFF-BOOK (trades
+# marked on_book=0; excluded from bankroll/Track B, kept for model
+# evaluation) until 00:00 UTC. In live mode the same cap hard-stops real
+# orders. KILLSWITCH (touch the file) hard-stops in every mode.
+# Value is in CENTS: 5000 = $50/day.
 # Related knobs (same units/mechanics, defaults shown; uncomment to change):
 #   max_consecutive_losses = 6    # halt after N losing settlements in a row
 #   max_contracts = 100           # per-trade size cap

@@ -148,15 +148,31 @@ restart to apply (`launchctl kickstart -k gui/$UID/com.jackleh.btc-edge`):
 
 | Key | Default | Meaning |
 |---|---|---|
-| `max_daily_loss_cents` | `5000` ($50) | Daily loss halt: once today's settled paper P&L (UTC day) reaches −cap, no new positions and resting orders are cancelled until 00:00 UTC |
-| `max_consecutive_losses` | `6` | Halt after N losing settlements in a row |
+| `max_daily_loss_cents` | `5000` ($50) | Daily loss cap on the **money book** (see below) |
+| `max_consecutive_losses` | `6` | Consecutive-loss cap, same money-book semantics |
 | `max_contracts` | `100` | Per-trade size cap |
 | `bankroll_cents` | `100000` ($1,000) | Paper bankroll used for Kelly sizing |
 
+**Risk caps halt the money book, not the daemon.** Paper trading exists to
+test the model under load, so the daemon never stops predicting, quoting,
+filling, and settling. What a cap freezes is the flow of money:
+
+- **Paper mode:** when today's on-book settled P&L (UTC day) crosses −cap,
+  the on-book ledger freezes exactly where a live account would have
+  stopped — resting on-book orders flip off-book, and all further trades
+  that day are recorded with `on_book=0`. Track B / bankroll metrics read
+  on-book only (live-faithful); model diagnostics (minute-Brier, fill
+  quality, calibration) include everything. The on-book ledger resumes at
+  00:00 UTC.
+- **Live mode:** the same caps hard-stop real orders (money flow literally
+  stops).
+- **KILLSWITCH** (touch the file) hard-stops new positions in every mode —
+  it's the operator's manual brake, not a money-book rule.
+
 All money values are integer **cents**. Typo'd or unknown keys make startup
 fail loudly (by design — a silently-ignored risk key is worse than a crash).
-The web UI's signal page shows the configured cap, today's usage, and a
-HALTED notice when the cap is the reason there's no live signal.
+The signal page shows the cap, today's on-book usage, and — when the money
+book is frozen — the count of off-book trades still being recorded.
 
 ### Reports and the go/no-go gate
 

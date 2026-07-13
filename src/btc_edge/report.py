@@ -27,13 +27,21 @@ def _p_mkt_for_trade(conn, t) -> tuple[float, bool]:
     return p_mkt, False
 
 def paper_summary(conn) -> dict:
+    # Track B money record: ON-BOOK trades only. Off-book trades (taken while
+    # the money book was halted) belong to the model-testing record -- a live
+    # account would not have placed them; counted separately for visibility.
+    off_book_settled = conn.execute(
+        "SELECT COUNT(*) c FROM trades WHERE status='settled' AND mode='paper' "
+        "AND on_book=0").fetchone()["c"]
     rows = conn.execute(
         """SELECT t.*, p.p_up, p.decided FROM trades t JOIN predictions p ON p.id=t.prediction_id
-           WHERE t.status='settled' AND t.mode='paper' ORDER BY t.ts""").fetchall()
+           WHERE t.status='settled' AND t.mode='paper' AND t.on_book=1
+           ORDER BY t.ts""").fetchall()
     if not rows:
         return {"days": 0.0, "settled": 0, "wins": 0, "pnl_cents": 0,
                 "brier_model": None, "brier_market": None,
-                "gaps": _gaps(conn), "daily": [], "mkt_score_fallbacks": 0}
+                "gaps": _gaps(conn), "daily": [], "mkt_score_fallbacks": 0,
+                "off_book_settled": off_book_settled}
     sq_m = sq_k = 0.0
     daily: dict[str, int] = {}
     fallbacks = 0
@@ -54,6 +62,7 @@ def paper_summary(conn) -> dict:
             "pnl_cents": sum(t["pnl_cents"] for t in rows),
             "brier_model": sq_m / len(rows), "brier_market": sq_k / len(rows),
             "gaps": _gaps(conn), "mkt_score_fallbacks": fallbacks,
+            "off_book_settled": off_book_settled,
             "daily": [{"day": d, "pnl_cents": v} for d, v in sorted(daily.items())]}
 
 def _gaps(conn) -> int:

@@ -217,6 +217,8 @@ def test_signal_carries_risk_status_even_when_stale(tmp_path):
     assert data["risk"]["max_daily_loss_cents"] == 5000
     assert data["risk"]["daily_loss_cents_today"] == -6000
     assert data["risk"]["halted"] is True
+    assert data["risk"]["mode"] == "paper"
+    assert data["risk"]["off_book_trades_today"] == 0
 
 
 def test_signal_risk_not_halted_when_within_cap(tmp_path):
@@ -224,4 +226,5 @@ def test_signal_risk_not_halted_when_within_cap(tmp_path):
     data = app.test_client().get("/api/signal").get_json()
     assert data["stale"] is False
     assert data["risk"] == {"max_daily_loss_cents": 5000,
-                            "daily_loss_cents_today": 0, "halted": False}
+                            "daily_loss_cents_today": 0, "halted": False,
+                            "off_book_trades_today": 0, "mode": "paper"}

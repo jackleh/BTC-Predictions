@@ -61,6 +61,14 @@ def _migrate(conn) -> None:
                        ("kalshi_candles", "yes_low"), ("kalshi_candles", "yes_high")):
         if col not in cols(table):
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} INTEGER")
+    # on_book: 1 = counts toward the money ledger (bankroll, risk halts,
+    # Track B); 0 = model-record only (trade taken while the money book was
+    # halted -- the daemon never stops testing the model, only the flow of
+    # (paper) money halts). Existing rows predate halted-continuation: on-book.
+    for table in ("trades", "paper_orders"):
+        if "on_book" not in cols(table):
+            conn.execute(
+                f"ALTER TABLE {table} ADD COLUMN on_book INTEGER NOT NULL DEFAULT 1")
     conn.commit()
 
 def connect(db_path: str) -> sqlite3.Connection:
@@ -126,11 +134,13 @@ def insert_prediction(conn, *, mark_ts, ticker, p_up, baseline_p, strike,
     return cur.lastrowid
 
 def insert_trade(conn, *, prediction_id, ticker, mode, side, contracts,
-                 price_cents, fee_cents, ts) -> int:
+                 price_cents, fee_cents, ts, on_book: int = 1) -> int:
     cur = conn.execute(
-        """INSERT INTO trades(prediction_id,ticker,mode,side,contracts,price_cents,fee_cents,ts)
-           VALUES(?,?,?,?,?,?,?,?)""",
-        (prediction_id, ticker, mode, side, contracts, price_cents, fee_cents, ts))
+        """INSERT INTO trades(prediction_id,ticker,mode,side,contracts,price_cents,
+           fee_cents,ts,on_book)
+           VALUES(?,?,?,?,?,?,?,?,?)""",
+        (prediction_id, ticker, mode, side, contracts, price_cents, fee_cents, ts,
+         on_book))
     conn.commit()
     return cur.lastrowid
 
@@ -168,13 +178,21 @@ def insert_kalshi_candles(conn, rows: list[tuple]) -> int:
     return cur.rowcount
 
 def insert_paper_order(conn, *, prediction_id, ticker, side, price_cents,
-                       contracts, placed_ts) -> int:
+                       contracts, placed_ts, on_book: int = 1) -> int:
     cur = conn.execute(
-        """INSERT INTO paper_orders(prediction_id,ticker,side,price_cents,contracts,placed_ts)
-           VALUES(?,?,?,?,?,?)""",
-        (prediction_id, ticker, side, price_cents, contracts, placed_ts))
+        """INSERT INTO paper_orders(prediction_id,ticker,side,price_cents,contracts,
+           placed_ts,on_book)
+           VALUES(?,?,?,?,?,?,?)""",
+        (prediction_id, ticker, side, price_cents, contracts, placed_ts, on_book))
     conn.commit()
     return cur.lastrowid
+
+def mark_open_orders_off_book(conn, ticker: str) -> None:
+    """Money-book halt began: open orders keep working for the model record,
+    but the money ledger treats them as cancelled (live would cancel them)."""
+    conn.execute("UPDATE paper_orders SET on_book=0 WHERE ticker=? AND status='open'",
+                 (ticker,))
+    conn.commit()
 
 def cancel_paper_order(conn, order_id: int, ts: int) -> None:
     conn.execute("UPDATE paper_orders SET status='cancelled', closed_ts=? "

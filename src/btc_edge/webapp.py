@@ -225,19 +225,26 @@ def _size_side(*, p_side, price_cents, fee_cents, bankroll_cents, fraction, max_
 
 
 def _risk_status(db, cfg, now) -> dict:
-    """Configured daily loss cap vs today's settled paper P&L (UTC day).
+    """Configured daily loss cap vs today's ON-BOOK settled paper P&L (UTC day).
 
-    Mirrors the daemon's halt arithmetic (broker.risk_state_from_db) so the
-    page can explain an intentional halt instead of looking merely stale.
+    Mirrors the daemon's money-book arithmetic (broker.risk_state_from_db):
+    risk caps freeze the money ledger, not the daemon — in paper mode trading
+    continues off-book for the model record. `halted` here means the money
+    book is frozen; `off_book_trades_today` shows the testing that continued.
     """
     day_start = now - (now % 86400)
     row = db.execute(
         "SELECT COALESCE(SUM(pnl_cents),0) s FROM trades "
-        "WHERE status='settled' AND ts>=?", (day_start,)).fetchone()
+        "WHERE status='settled' AND on_book=1 AND ts>=?", (day_start,)).fetchone()
     today = row["s"]
+    off_book = db.execute(
+        "SELECT COUNT(*) c FROM trades WHERE on_book=0 AND ts>=?",
+        (day_start,)).fetchone()["c"]
     return {"max_daily_loss_cents": cfg.max_daily_loss_cents,
             "daily_loss_cents_today": today,
-            "halted": today <= -cfg.max_daily_loss_cents}
+            "halted": today <= -cfg.max_daily_loss_cents,
+            "off_book_trades_today": off_book,
+            "mode": cfg.mode}
 
 
 def _build_signal(db, cfg, now) -> dict:

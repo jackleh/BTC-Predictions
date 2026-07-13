@@ -231,12 +231,18 @@
         el.style.display = "block";
         const usd = (c) => "$" + Math.abs(c / 100).toFixed(2);
         const used = risk.daily_loss_cents_today;
-        const line = "Daily P&L (settled): " + (used < 0 ? "−" : "") + usd(used) +
+        const line = "On-book daily P&L (settled): " + (used < 0 ? "−" : "") + usd(used) +
                      " / loss cap " + usd(risk.max_daily_loss_cents) +
                      "  ·  set max_daily_loss_cents in config.toml (restart daemon to apply)";
-        if (risk.halted) {
-            el.textContent = "HALTED — daily loss cap hit; trading resumes 00:00 UTC. " + line;
+        if (risk.halted && risk.mode === "live") {
+            el.textContent = "HALTED — daily loss cap hit; live trading resumes 00:00 UTC. " + line;
             el.className = "panel gate-footer live";   // red styling
+        } else if (risk.halted) {
+            el.textContent = "MONEY BOOK FROZEN — cap hit; a live account would have stopped here. " +
+                             "Model testing continues off-book (" +
+                             (risk.off_book_trades_today || 0) + " off-book trade(s) today); " +
+                             "on-book ledger resumes 00:00 UTC. " + line;
+            el.className = "panel gate-footer live";
         } else {
             el.textContent = line;
             el.className = "panel gate-footer paper";

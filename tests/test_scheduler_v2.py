@@ -76,12 +76,12 @@ def test_iteration_never_raises(tmp_path):
     conn.close()
     scheduler.quote_iteration(deps, market, MARK + 90)   # must not raise
 
-def test_quote_iteration_halts_on_daily_loss(tmp_path):
-    # Spec: ALL v1 risk halts gate the quoter, not just the taker fallback.
-    # Seed a settled loss beyond max_daily_loss_cents (5000) today (on a
-    # DIFFERENT ticker, so the position check doesn't short-circuit first);
-    # a pre-existing resting order must be cancelled and nothing new placed.
-    deps, market, conn = _deps(tmp_path, 0.51)   # 0.51 would normally rest yes@48
+def test_quote_iteration_halts_on_daily_loss_live_mode(tmp_path):
+    # LIVE mode: risk halts stop everything (real money flow). Seeded loss
+    # beyond max_daily_loss_cents -> pre-existing order cancelled, nothing new.
+    import dataclasses
+    deps, market, conn = _deps(tmp_path, 0.51)
+    deps.cfg = dataclasses.replace(Config(), mode="live", gate_passed=True)
     pid = store.insert_prediction(conn, mark_ts=MARK - 900, ticker="OTHER", p_up=.5,
         baseline_p=.5, strike=100.0, typical_move_bps=8.0, features_json="{}",
         model_version="x", decided="buy_yes", reason="")
@@ -99,6 +99,47 @@ def test_quote_iteration_halts_on_daily_loss(tmp_path):
     assert conn.execute(
         "SELECT COUNT(*) c FROM predictions WHERE decided LIKE 'rest_%'"
         " OR reason='taker_fallback'").fetchone()["c"] == 0
+
+def test_quote_iteration_paper_continues_off_book_on_daily_loss(tmp_path):
+    # PAPER mode: the cap freezes the MONEY book only. The daemon keeps
+    # testing the model; existing open orders flip off-book (live would have
+    # cancelled them) and new placements are off-book.
+    deps, market, conn = _deps(tmp_path, 0.51)   # 0.51 rests yes@48x30 normally
+    pid = store.insert_prediction(conn, mark_ts=MARK - 900, ticker="OTHER", p_up=.5,
+        baseline_p=.5, strike=100.0, typical_move_bps=8.0, features_json="{}",
+        model_version="x", decided="buy_yes", reason="")
+    tid = store.insert_trade(conn, prediction_id=pid, ticker="OTHER", mode="paper",
+        side="yes", contracts=100, price_cents=60, fee_cents=0, ts=MARK - 600)
+    store.settle_trade(conn, tid, "no", -6000)
+    scheduler.quote_iteration(deps, market, MARK + 90)
+    orders = store.open_paper_orders(conn, "M1")
+    assert len(orders) == 1
+    assert (orders[0]["price_cents"], orders[0]["contracts"], orders[0]["on_book"]) \
+        == (48, 30, 0)
+    assert conn.execute(
+        "SELECT COUNT(*) c FROM predictions WHERE decided='rest_yes'").fetchone()["c"] == 1
+
+def test_paper_off_book_fill_keeps_money_book_frozen(tmp_path):
+    # An off-book resting order fills -> trade recorded on_book=0; the money
+    # book (risk state) is unaffected, so the halt doesn't deepen or clear.
+    from btc_edge import broker as broker_mod
+    deps, market, conn = _deps(tmp_path, 0.51)
+    pid = store.insert_prediction(conn, mark_ts=MARK - 900, ticker="OTHER", p_up=.5,
+        baseline_p=.5, strike=100.0, typical_move_bps=8.0, features_json="{}",
+        model_version="x", decided="buy_yes", reason="")
+    tid = store.insert_trade(conn, prediction_id=pid, ticker="OTHER", mode="paper",
+        side="yes", contracts=100, price_cents=60, fee_cents=0, ts=MARK - 600)
+    store.settle_trade(conn, tid, "no", -6000)
+    scheduler.quote_iteration(deps, market, MARK + 90)      # rests yes@48 off-book
+    deps.kc.trades = [{"trade_id": "t1", "ticker": "M1",
+                       "created_time": MARK + 100, "yes_price": "0.47",
+                       "count": "60", "taker_side": "no"}]
+    scheduler.quote_iteration(deps, market, MARK + 120)      # fill it
+    t = conn.execute("SELECT * FROM trades WHERE ticker='M1'").fetchone()
+    assert t is not None and t["on_book"] == 0 and t["fee_cents"] == 0
+    rs = broker_mod.risk_state_from_db(conn, day_start_ts=0,
+                                       killswitch_path=str(tmp_path / "K"))
+    assert rs.daily_loss_cents == -6000          # unchanged by off-book activity
 
 def test_quote_iteration_halts_on_killswitch(tmp_path):
     import dataclasses
@@ -248,3 +289,22 @@ def test_process_fills_partial_fill_cancels_sibling_immediately(tmp_path):
     assert yes_row["status"] == "open" and yes_row["filled_contracts"] == 5
     no_row = conn.execute("SELECT status FROM paper_orders WHERE id=?", (no_id,)).fetchone()
     assert no_row["status"] == "cancelled"
+
+def test_run_cycle_taker_paper_trades_off_book_when_capped(tmp_path):
+    # v1 taker path in paper: cap breach no longer skips -- it executes
+    # off-book so the model record continues while the money book is frozen.
+    import dataclasses
+    deps, market, conn = _deps(tmp_path, 0.60)
+    deps.cfg = dataclasses.replace(Config(), execution="taker")
+    pid = store.insert_prediction(conn, mark_ts=MARK - 900, ticker="OTHER", p_up=.5,
+        baseline_p=.5, strike=100.0, typical_move_bps=8.0, features_json="{}",
+        model_version="x", decided="buy_yes", reason="")
+    tid = store.insert_trade(conn, prediction_id=pid, ticker="OTHER", mode="paper",
+        side="yes", contracts=100, price_cents=60, fee_cents=0, ts=MARK - 600)
+    store.settle_trade(conn, tid, "no", -6000)
+    scheduler.run_cycle(deps, MARK)
+    last = conn.execute(
+        "SELECT decided, reason FROM predictions ORDER BY id DESC").fetchone()
+    assert last["decided"] == "buy_yes" and last["reason"] == ""
+    t = conn.execute("SELECT * FROM trades WHERE ticker='M1'").fetchone()
+    assert t is not None and t["on_book"] == 0

@@ -75,3 +75,24 @@ def test_risk_state(tmp_path):
     assert rs.killswitch is False
     open(ks, "w").close()
     assert broker.risk_state_from_db(conn, 0, ks).killswitch is True
+
+def test_risk_state_ignores_off_book_trades(tmp_path):
+    conn, pid = _setup(tmp_path)
+    for pnl, on_book in ((-3000, 1), (-9000, 0), (-1000, 1)):
+        tid = store.insert_trade(conn, prediction_id=pid, ticker="M1", mode="paper",
+            side="yes", contracts=1, price_cents=50, fee_cents=2, ts=1000,
+            on_book=on_book)
+        store.settle_trade(conn, tid, "no", pnl)
+    rs = broker.risk_state_from_db(conn, day_start_ts=0,
+                                   killswitch_path=str(tmp_path / "KILL"))
+    assert rs.daily_loss_cents == -4000        # off-book -9000 excluded
+    assert rs.consecutive_losses == 2          # on-book run only
+
+def test_apply_paper_fill_inherits_order_book_flag(tmp_path):
+    conn, pid = _setup(tmp_path)
+    oid = store.insert_paper_order(conn, prediction_id=pid, ticker="M1", side="yes",
+                                   price_cents=47, contracts=5, placed_ts=100, on_book=0)
+    order = store.open_paper_orders(conn, "M1")[0]
+    tid = broker.apply_paper_fill(conn, order, 5, 130)
+    row = conn.execute("SELECT on_book, fee_cents FROM trades WHERE id=?", (tid,)).fetchone()
+    assert (row["on_book"], row["fee_cents"]) == (0, 0)

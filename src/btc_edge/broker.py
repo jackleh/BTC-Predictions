@@ -12,7 +12,7 @@ class _BaseBroker:
         self.conn = conn
 
     def execute(self, decision: Decision, quote: Quote, prediction_id: int,
-                mode_ts: int):
+                mode_ts: int, on_book: int = 1):
         if decision.action == "skip" or decision.contracts <= 0:
             return None
         self._place(decision, quote, prediction_id)
@@ -21,7 +21,7 @@ class _BaseBroker:
             self.conn, prediction_id=prediction_id, ticker=quote.ticker,
             mode=self.mode, side="yes" if decision.action == "buy_yes" else "no",
             contracts=decision.contracts, price_cents=decision.price_cents,
-            fee_cents=fee, ts=mode_ts)
+            fee_cents=fee, ts=mode_ts, on_book=on_book)
 
     def _place(self, decision, quote, prediction_id):  # paper: no-op
         pass
@@ -66,16 +66,19 @@ def apply_paper_fill(conn, order_row, add_contracts: int, ts: int) -> int:
     return store.insert_trade(
         conn, prediction_id=order_row["prediction_id"], ticker=order_row["ticker"],
         mode="paper", side=order_row["side"], contracts=add_contracts,
-        price_cents=order_row["price_cents"], fee_cents=0, ts=ts)
+        price_cents=order_row["price_cents"], fee_cents=0, ts=ts,
+        on_book=order_row["on_book"])
 
 def risk_state_from_db(conn, day_start_ts: int, killswitch_path: str) -> RiskState:
     row = conn.execute(
-        "SELECT COALESCE(SUM(pnl_cents),0) s FROM trades WHERE status='settled' AND ts>=?",
+        "SELECT COALESCE(SUM(pnl_cents),0) s FROM trades "
+        "WHERE status='settled' AND on_book=1 AND ts>=?",
         (day_start_ts,)).fetchone()
     daily = min(0, row["s"])
     consec = 0
     for t in conn.execute(
-            "SELECT pnl_cents FROM trades WHERE status='settled' ORDER BY id DESC LIMIT 20"):
+            "SELECT pnl_cents FROM trades WHERE status='settled' AND on_book=1 "
+            "ORDER BY id DESC LIMIT 20"):
         if t["pnl_cents"] < 0:
             consec += 1
         else:

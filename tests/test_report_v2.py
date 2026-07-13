@@ -124,3 +124,20 @@ def test_paper_summary_non_rest_trade_unaffected_by_quote_mid_fix(tmp_path):
     s = report.paper_summary(conn)
     assert s["brier_market"] == pytest.approx((0.56 - 1.0) ** 2)
     assert s["mkt_score_fallbacks"] == 0
+
+def test_paper_summary_excludes_off_book_from_money_record(tmp_path):
+    from btc_edge import report, store
+    conn = store.connect(str(tmp_path / "t.db"))
+    pid = store.insert_prediction(conn, mark_ts=900, ticker="M", p_up=0.6,
+        baseline_p=0.5, strike=1.0, typical_move_bps=1.0, features_json="{}",
+        model_version="v", decided="rest_yes", reason="")
+    a = store.insert_trade(conn, prediction_id=pid, ticker="M", mode="paper",
+        side="yes", contracts=10, price_cents=52, fee_cents=0, ts=1000)
+    store.settle_trade(conn, a, "yes", 480)
+    b = store.insert_trade(conn, prediction_id=pid, ticker="M", mode="paper",
+        side="yes", contracts=10, price_cents=52, fee_cents=0, ts=2000, on_book=0)
+    store.settle_trade(conn, b, "no", -520)
+    s = report.paper_summary(conn)
+    assert s["settled"] == 1                # off-book excluded from money record
+    assert s["pnl_cents"] == 480
+    assert s["off_book_settled"] == 1       # visible, not hidden

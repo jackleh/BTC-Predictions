@@ -55,3 +55,32 @@ def test_trade_prints_dedupe_and_since(tmp_path):
     assert store.insert_trade_prints(conn, rows) == 0
     got = store.prints_since(conn, "M1", 1000)
     assert [r["trade_id"] for r in got] == ["t2"]
+
+def test_trades_and_orders_gain_on_book_flag(tmp_path):
+    conn = _conn(tmp_path)
+    # defaults: on-book
+    tid = store.insert_trade(conn, prediction_id=1, ticker="M", mode="paper",
+                             side="yes", contracts=1, price_cents=50, fee_cents=0, ts=10)
+    oid = store.insert_paper_order(conn, prediction_id=1, ticker="M", side="yes",
+                                   price_cents=47, contracts=5, placed_ts=10)
+    assert conn.execute("SELECT on_book FROM trades WHERE id=?", (tid,)).fetchone()[0] == 1
+    assert conn.execute("SELECT on_book FROM paper_orders WHERE id=?", (oid,)).fetchone()[0] == 1
+    # explicit off-book
+    tid2 = store.insert_trade(conn, prediction_id=1, ticker="M", mode="paper",
+                              side="no", contracts=1, price_cents=50, fee_cents=0,
+                              ts=11, on_book=0)
+    oid2 = store.insert_paper_order(conn, prediction_id=1, ticker="M", side="no",
+                                    price_cents=40, contracts=5, placed_ts=11, on_book=0)
+    assert conn.execute("SELECT on_book FROM trades WHERE id=?", (tid2,)).fetchone()[0] == 0
+    assert conn.execute("SELECT on_book FROM paper_orders WHERE id=?", (oid2,)).fetchone()[0] == 0
+
+def test_mark_open_orders_off_book(tmp_path):
+    conn = _conn(tmp_path)
+    a = store.insert_paper_order(conn, prediction_id=1, ticker="M", side="yes",
+                                 price_cents=47, contracts=5, placed_ts=10)
+    b = store.insert_paper_order(conn, prediction_id=1, ticker="M", side="no",
+                                 price_cents=40, contracts=5, placed_ts=10)
+    store.cancel_paper_order(conn, b, 11)
+    store.mark_open_orders_off_book(conn, "M")
+    assert conn.execute("SELECT on_book FROM paper_orders WHERE id=?", (a,)).fetchone()[0] == 0
+    assert conn.execute("SELECT on_book FROM paper_orders WHERE id=?", (b,)).fetchone()[0] == 1  # closed rows untouched

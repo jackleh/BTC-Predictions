@@ -76,7 +76,15 @@ def run_cycle(deps: Deps, mark_ts: int) -> None:
     strike = market.get("floor_strike") or closes[-1][1]
     risk = broker_mod.risk_state_from_db(deps.conn, utc_midnight(mark_ts),
                                          cfg.killswitch_path)
-    d = decision_mod.decide(p_up, quote, cfg, risk)
+    # Paper: risk caps freeze the money book only; the model record continues
+    # off-book (see quote_iteration's gate for the full rationale). Live keeps
+    # full halt semantics; the operator killswitch halts in every mode.
+    money_halted = (cfg.mode != "live"
+                    and (risk.daily_loss_cents <= -cfg.max_daily_loss_cents
+                         or risk.consecutive_losses >= cfg.max_consecutive_losses))
+    d = decision_mod.decide(p_up, quote, cfg,
+                            decision_mod.RiskState(killswitch=risk.killswitch)
+                            if money_halted else risk)
     # Maker mode: run_cycle keeps recording its per-mark decision (the v1
     # diagnostic record) but never executes -- the quote loop is the ONLY
     # trader (its taker fallback covers big-edge cases with the v2 model).
@@ -93,7 +101,8 @@ def run_cycle(deps: Deps, mark_ts: int) -> None:
              mark_ts, p_up, baseline, strike, typical, d.action, reason)
     if d.action != "skip" and not suppressed:
         try:
-            deps.broker.execute(d, quote, pid, deps.now())
+            deps.broker.execute(d, quote, pid, deps.now(),
+                                on_book=0 if money_halted else 1)
         except Exception:
             log.exception("broker execute failed at %s", mark_ts)
 
@@ -223,16 +232,17 @@ def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
                 store.cancel_paper_order(conn, o["id"], now_ts)
             return
 
-        # Risk halts gate the MAKER path too, not just the taker fallback
-        # (spec: ALL v1 halts -- daily loss, consecutive losses, killswitch --
-        # apply unchanged). Without this, decide()'s halt only stopped the
-        # fallback, and resting orders kept being placed while halted
-        # (observed live 2026-07-13: rest_no placed during daily_loss_halt).
-        # Cancel anything resting and stop; log only, no prediction-row spam.
+        # Risk caps halt the MONEY BOOK, not the daemon. The daemon's job in
+        # paper mode is to test the model under load non-stop; what a live
+        # account would halt is the flow of money. So: in LIVE mode (or on
+        # the operator's killswitch, any mode) a breach hard-stops trading.
+        # In paper mode a breach freezes the on-book ledger exactly where a
+        # live account would have frozen (Track B stays live-faithful) while
+        # quoting/filling/settling continues OFF-BOOK for the model record.
         risk = broker_mod.risk_state_from_db(conn, utc_midnight(now_ts), cfg.killswitch_path)
-        if (risk.killswitch
-                or risk.daily_loss_cents <= -cfg.max_daily_loss_cents
-                or risk.consecutive_losses >= cfg.max_consecutive_losses):
+        money_halted = (risk.daily_loss_cents <= -cfg.max_daily_loss_cents
+                        or risk.consecutive_losses >= cfg.max_consecutive_losses)
+        if risk.killswitch or (money_halted and cfg.mode == "live"):
             halt = ("killswitch" if risk.killswitch
                     else "daily_loss_halt"
                     if risk.daily_loss_cents <= -cfg.max_daily_loss_cents
@@ -241,6 +251,12 @@ def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
                 store.cancel_paper_order(conn, o["id"], now_ts)
             log.info("quote halt: %s -- orders cancelled for %s", halt, ticker)
             return
+        if money_halted:
+            # Open on-book orders flip off-book: the money ledger treats them
+            # as cancelled (live would have cancelled them); they keep working
+            # for the model record. Idempotent across iterations.
+            store.mark_open_orders_off_book(conn, ticker)
+        on_book = 0 if money_halted else 1
 
         # Features at the last completed minute.
         t0 = now_ts // 60 * 60
@@ -259,17 +275,19 @@ def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
         typical = movestats.typical_move_bps(deps.stats, hour)
 
         # Taker fallback: only reachable when flat (position check above
-        # already returned otherwise), so no separate has_position guard
-        # here; `risk` was computed by the halt gate above (halted states
-        # already returned, but decide() re-checks harmlessly).
-        d = decision_mod.decide(p_hat, quote, cfg, risk)
+        # already returned otherwise). When the money book is halted (paper),
+        # decide() gets a neutral RiskState so the model record continues;
+        # the resulting trade lands off-book. Killswitch/live-halt already
+        # returned above, so neutralizing here is safe.
+        d = decision_mod.decide(p_hat, quote, cfg,
+                                decision_mod.RiskState() if money_halted else risk)
         if d.action != "skip":
             pid = store.insert_prediction(conn, mark_ts=t0, ticker=ticker, p_up=p_hat,
                 baseline_p=baseline, strike=strike, typical_move_bps=typical,
                 features_json=json.dumps(f2), model_version=deps.model_v2.version,
                 decided=d.action, reason="taker_fallback")
             try:
-                deps.broker.execute(d, quote, pid, now_ts)
+                deps.broker.execute(d, quote, pid, now_ts, on_book=on_book)
             except Exception:
                 log.exception("taker fallback execute failed for %s", ticker)
             for o in store.open_paper_orders(conn, ticker):
@@ -292,7 +310,7 @@ def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
                     decided=f"rest_{act.side}", reason="")
                 store.insert_paper_order(conn, prediction_id=pid, ticker=ticker,
                     side=act.side, price_cents=act.price_cents,
-                    contracts=act.contracts, placed_ts=now_ts)
+                    contracts=act.contracts, placed_ts=now_ts, on_book=on_book)
     except Exception:
         log.exception("quote_iteration error for %s", market.get("ticker"))
 

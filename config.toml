@@ -1,0 +1,5 @@
+mode = "paper"
+series_ticker = "KXBTC15M"
+
+[gate]
+passed = false

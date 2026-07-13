@@ -32,7 +32,7 @@ def _downsample_equity(points, cap=500):
     return [points[i] for i in idx]
 
 
-# MIRROR: this is the source-of-truth simulation; templates/results.html's
+# MIRROR: this is the source-of-truth simulation; templates/simulator.html's
 # client-side JS re-implements this same algorithm line-parallel (look for the
 # matching "MIRROR" banner there). Keep both in sync when editing either.
 def simulate(records, bankroll_cents, kelly, fraction, flat_cents, fees, max_contracts) -> dict:
@@ -136,15 +136,33 @@ def create_app(cfg, now_fn=time.time):
         """Render the index page (static template; no DB access needed)."""
         return flask.render_template("signal.html", title="BTC-Edge Signals")
 
-    @app.route("/results")
-    def results():
-        """Render the results page (static template; no DB access needed).
+    @app.route("/model")
+    def model_page():
+        """Render the Model page (static template; no DB access needed --
+        all data is loaded client-side from /api/model)."""
+        return flask.render_template("model.html", title="BTC-Edge Model")
+
+    @app.route("/money")
+    def money_page():
+        """Render the Money Book page (static template; no DB access needed --
+        all data is loaded client-side from /api/records + /api/trades)."""
+        return flask.render_template("money.html", title="BTC-Edge Money Book")
+
+    @app.route("/simulator")
+    def simulator_page():
+        """Render the Simulator page (static template; no DB access needed).
 
         max_contracts is passed through so the client-side simulator mirror can
         apply the same per-trade cap the server-side simulate() enforces.
         """
         return flask.render_template(
-            "results.html", title="BTC-Edge Results", max_contracts=cfg.max_contracts)
+            "simulator.html", title="BTC-Edge Simulator", max_contracts=cfg.max_contracts)
+
+    @app.route("/results")
+    def results():
+        """Old results page, split into /money + /model + /simulator; redirect
+        bookmarks/links to its money-book successor."""
+        return flask.redirect(flask.url_for("money_page"), code=302)
 
     @app.route("/api/signal")
     def api_signal():
@@ -185,8 +203,11 @@ def create_app(cfg, now_fn=time.time):
 
     @app.route("/api/records")
     def api_records():
-        """Results page records: paper_summary (money book), model_record (all
-        trades incl. off-book), fill_quality, calibration, minute Brier, gate."""
+        """Money page records: paper_summary (money book), model_record (all
+        trades incl. off-book), fill_quality, calibration, minute Brier, gate,
+        risk. risk is included here (rather than a second fetch to /api/signal)
+        so the money page's risk/gate footers cost one round trip -- see the
+        ui-restructure-report.md deviations note."""
         db = _db()
         return flask.jsonify({
             **report.paper_summary(db),  # money book: on-book settled only
@@ -195,22 +216,92 @@ def create_app(cfg, now_fn=time.time):
             "calibration": report.paper_calibration(db),
             "minute_brier": report.minute_brier(db),  # None when no settled trades
             "gate": {"passed": cfg.gate_passed, "mode": cfg.mode},
+            "risk": _risk_status(db, cfg, now_fn()),
         })
 
     @app.route("/api/trades")
     def api_trades():
         """Recent individual trades, newest first, with book/mode context so
         the UI can show paper (off-book) vs simulated-money (on-book) vs live
-        rows distinctly."""
+        rows distinctly.
+
+        ?book=on|off|all (default all) filters on trades.on_book; any other
+        value is treated as "all" (no filter)."""
         limit = min(int(flask.request.args.get("limit", 100)), 500)
+        book = flask.request.args.get("book", "all")
+        where = {"on": "WHERE t.on_book=1", "off": "WHERE t.on_book=0"}.get(book, "")
         rows = _db().execute(
-            """SELECT t.id, t.ts, t.ticker, t.mode, t.side, t.contracts,
+            f"""SELECT t.id, t.ts, t.ticker, t.mode, t.side, t.contracts,
                       t.price_cents, t.fee_cents, t.status, t.result,
                       t.pnl_cents, t.on_book, p.p_up, p.decided
                FROM trades t LEFT JOIN predictions p ON p.id = t.prediction_id
+               {where}
                ORDER BY t.id DESC LIMIT ?""", (limit,)).fetchall()
         return flask.jsonify({"mode": cfg.mode,
                               "trades": [dict(r) for r in rows]})
+
+    @app.route("/api/model")
+    def api_model():
+        """Model page records: model_record (all books), minute Brier,
+        calibration, fill_quality, recent prediction/heartbeat rows, and the
+        live p-hat trace for the current ticker's current interval."""
+        db = _db()
+        return flask.jsonify({
+            "model_record": report.model_record_summary(db),
+            "minute_brier": report.minute_brier(db),
+            "calibration": report.paper_calibration(db),
+            "fill_quality": report.fill_quality(db),
+            "recent": _recent_predictions(db),
+            "current_interval": _current_interval(db),
+        })
+
+    @app.route("/api/stream")
+    def api_stream():
+        """SSE notify channel: emits an `update` event whenever the newest
+        predictions row or quotes row changes, else a keepalive comment, every
+        2s. NOTIFY only -- clients re-fetch their own JSON endpoints on
+        `update` rather than being pushed a payload here, so sizing params stay
+        server-computed with one source of truth (see the design note in the
+        UI restructure brief).
+
+        Uses its own store.connect_ro (not flask.g/_db()) because this
+        connection must outlive the request-scoped teardown_appcontext hook
+        for as long as the generator is being consumed by the client; it is
+        closed explicitly in the generator's `finally`.
+
+        ?once=1 is a test hook: emit exactly one `update` event for the
+        current state and return, instead of looping forever every 2s.
+        """
+        once = flask.request.args.get("once") == "1"
+
+        def _state(conn):
+            row = conn.execute(
+                "SELECT (SELECT MAX(id) FROM predictions) AS pred_id, "
+                "(SELECT MAX(ts) FROM quotes) AS quote_ts").fetchone()
+            return row["pred_id"], row["quote_ts"]
+
+        def gen():
+            conn = store.connect_ro(cfg.db_path)
+            try:
+                _unset = object()
+                last = (_unset, _unset)
+                while True:
+                    state = _state(conn)
+                    if once or state != last:
+                        last = state
+                        pred_id, _quote_ts = state
+                        yield ("event: update\n"
+                              f"data: {json.dumps({'pred_id': pred_id})}\n\n")
+                    else:
+                        yield ": keepalive\n\n"
+                    if once:
+                        return
+                    time.sleep(2)
+            finally:
+                conn.close()
+
+        return flask.Response(gen(), mimetype="text/event-stream",
+                              headers={"Cache-Control": "no-cache"})
 
     return app
 
@@ -237,6 +328,33 @@ def _size_side(*, p_side, price_cents, fee_cents, bankroll_cents, fraction, max_
         "cost_cents": contracts * (price_cents + fee_cents),
         "capped_by": capped_by,
     }
+
+
+def _recent_predictions(db, limit=40) -> list:
+    """Last `limit` prediction/heartbeat rows, newest first, for the Model
+    page's recent-views table."""
+    rows = db.execute(
+        """SELECT id, created_ts, mark_ts, ticker, p_up, decided, reason, model_version
+           FROM predictions ORDER BY id DESC LIMIT ?""", (limit,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _current_interval(db) -> dict:
+    """Live p-hat trace for the Model page's chart: the newest prediction
+    row's ticker, and every row for that ticker sharing its newest mark_ts
+    (i.e. the current one-minute heartbeat bucket), ascending by created_ts."""
+    newest = db.execute(
+        "SELECT ticker FROM predictions ORDER BY id DESC LIMIT 1").fetchone()
+    if newest is None:
+        return {"ticker": None, "points": []}
+    ticker = newest["ticker"]
+    mark_ts = db.execute(
+        "SELECT MAX(mark_ts) m FROM predictions WHERE ticker=?", (ticker,)).fetchone()["m"]
+    rows = db.execute(
+        """SELECT created_ts, p_up FROM predictions
+           WHERE ticker=? AND mark_ts=? ORDER BY created_ts ASC""",
+        (ticker, mark_ts)).fetchall()
+    return {"ticker": ticker, "points": [[r["created_ts"], r["p_up"]] for r in rows]}
 
 
 def _risk_status(db, cfg, now) -> dict:

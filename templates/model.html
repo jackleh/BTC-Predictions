@@ -1,0 +1,406 @@
+{% extends "base.html" %}
+
+{% block title %}Model - BTC-Edge{% endblock %}
+
+{% block content %}
+<h1>Model</h1>
+
+<style>
+    .stats-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+        gap: 1rem;
+        margin-bottom: 1.5rem;
+    }
+
+    .stat-tile {
+        background-color: var(--panel-bg);
+        border: 1px solid var(--muted);
+        border-radius: 4px;
+        padding: 1.5rem;
+        text-align: center;
+    }
+
+    .stat-tile .label {
+        color: var(--muted);
+        font-size: 0.85rem;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        margin-bottom: 0.5rem;
+    }
+
+    .stat-tile .value {
+        color: var(--ink);
+        font-size: 1.5rem;
+        font-weight: bold;
+        font-family: 'Courier New', monospace;
+    }
+
+    .stat-tile .value.positive { color: #90ee90; }
+    .stat-tile .value.negative { color: #ff6b6b; }
+
+    .book-head { margin: 1.5rem 0 0.75rem; display: flex; align-items: baseline; gap: 0.75rem; flex-wrap: wrap; }
+    .book-badge { font-weight: bold; letter-spacing: 0.08em; padding: 0.2rem 0.6rem; border-radius: 4px; font-size: 0.8rem; }
+    .book-model { background: rgba(224,169,78,0.12); color: #e0a94e; border: 1px solid rgba(224,169,78,0.4); }
+    .book-desc { color: var(--muted); font-size: 0.8rem; }
+
+    .row-badge { font-size: 0.7rem; font-weight: bold; padding: 0.1rem 0.4rem; border-radius: 3px; white-space: nowrap; }
+    .rb-paper { background: rgba(224,169,78,0.12); color: #e0a94e; }
+    .rb-sim { background: rgba(111,191,115,0.15); color: #6fbf73; }
+    .rb-live { background: rgba(184,92,92,0.2); color: #ff9a9a; }
+
+    .chart-wrap {
+        position: relative;
+        height: 220px;
+        width: 100%;
+    }
+
+    #phatChart {
+        width: 100%;
+        height: 100%;
+        display: block;
+    }
+
+    .chart-tooltip {
+        position: absolute;
+        display: none;
+        pointer-events: none;
+        background-color: var(--panel-bg);
+        border: 1px solid var(--muted);
+        border-radius: 4px;
+        padding: 0.35rem 0.6rem;
+        font-family: 'Courier New', 'Monaco', monospace;
+        font-size: 12px;
+        color: var(--ink);
+        white-space: nowrap;
+        z-index: 5;
+    }
+</style>
+
+<div class="book-head">
+    <span class="book-badge book-model">MODEL RECORD</span>
+    <span class="book-desc">everything the daemon tested, including off-book trades taken while the
+    money book was frozen — the model-under-load view. Not comparable to a real account.</span>
+</div>
+<div class="stats-grid">
+    <div class="stat-tile">
+        <div class="label">Settled (all books)</div>
+        <div class="value" id="mrSettled">—</div>
+    </div>
+    <div class="stat-tile">
+        <div class="label">Wins</div>
+        <div class="value" id="mrWins">—</div>
+    </div>
+    <div class="stat-tile">
+        <div class="label">Score P&L</div>
+        <div class="value" id="mrPnl">—</div>
+    </div>
+    <div class="stat-tile">
+        <div class="label">Brier (Model)</div>
+        <div class="value" id="mrBrier">—</div>
+    </div>
+    <div class="stat-tile">
+        <div class="label">On-book / Off-book</div>
+        <div class="value" id="mrSplit">—</div>
+    </div>
+</div>
+
+<div class="panel">
+    <p class="label">Live p&#770; — current interval <span class="book-desc" id="currentTicker"></span></p>
+    <div class="chart-wrap">
+        <canvas id="phatChart"></canvas>
+        <div class="chart-tooltip" id="phatTooltip"></div>
+    </div>
+</div>
+
+<div class="panel">
+    <p class="label">Recent model views <span class="book-desc">(last ~40, newest first — every
+    prediction/heartbeat row the daemon recorded, decided or not)</span></p>
+    <div style="overflow-x:auto;">
+    <table>
+        <thead>
+            <tr><th>Time (UTC)</th><th>Ticker</th><th>p&#770;</th><th>Decided</th><th>Reason</th><th>Model</th></tr>
+        </thead>
+        <tbody id="recentBody"><tr><td colspan="6">—</td></tr></tbody>
+    </table>
+    </div>
+</div>
+
+<div class="panel">
+    <p class="label">All trades <span class="book-desc">(newest first, both books; PAPER = off-book
+    model test, SIM $ = on-book simulated money, LIVE $ = real money)</span></p>
+    <div style="overflow-x:auto;">
+    <table>
+        <thead>
+            <tr><th>Time (UTC)</th><th>Book</th><th>Ticker</th><th>Side</th><th>Px</th>
+                <th>Qty</th><th>Fee</th><th>p&#770;</th><th>Status</th><th>P&L</th></tr>
+        </thead>
+        <tbody id="tradesBody"><tr><td colspan="10">—</td></tr></tbody>
+    </table>
+    </div>
+</div>
+
+<div class="panel">
+    <p class="label">Fill Quality (Maker Orders)</p>
+    <table>
+        <thead>
+            <tr>
+                <th>Metric</th>
+                <th>Value</th>
+            </tr>
+        </thead>
+        <tbody id="fillQualityBody">
+            <tr><td colspan="2">Loading...</td></tr>
+        </tbody>
+    </table>
+</div>
+
+<div class="panel">
+    <p class="label">Calibration (Model % vs Actual %)</p>
+    <table>
+        <thead>
+            <tr>
+                <th>Probability Range</th>
+                <th>Samples (n)</th>
+                <th>Model Mean P</th>
+                <th>Actual Win Rate</th>
+            </tr>
+        </thead>
+        <tbody id="calibrationBody">
+            <tr><td colspan="4">Loading...</td></tr>
+        </tbody>
+    </table>
+</div>
+
+<div class="panel" id="minuteBrierPanel" style="display: none;">
+    <p class="label">Minute Brier (Minutes Since Prediction Mark)</p>
+    <table>
+        <thead>
+            <tr>
+                <th>Minute</th>
+                <th>Samples (n)</th>
+                <th>Brier</th>
+            </tr>
+        </thead>
+        <tbody id="minuteBrierBody">
+        </tbody>
+    </table>
+</div>
+
+<script>
+function fmtTime(ts) {
+    return new Date(ts * 1000).toISOString().slice(11, 19) + 'Z';
+}
+
+function drawPhatChart(ci) {
+    const canvas = document.getElementById('phatChart');
+    const tooltip = document.getElementById('phatTooltip');
+    document.getElementById('currentTicker').textContent = ci && ci.ticker ? '— ' + ci.ticker : '';
+
+    const cssColor = (name) => getComputedStyle(document.documentElement)
+        .getPropertyValue(name).trim();
+    const muted = cssColor('--muted') || '#9a9a94';
+    const ink = cssColor('--ink') || '#e8e8e6';
+
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+    const width = rect.width || 600;
+    const height = rect.height || 220;
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+
+    const points = (ci && ci.points) || [];
+    if (points.length === 0) {
+        ctx.fillStyle = muted;
+        ctx.font = "13px 'Courier New', monospace";
+        ctx.fillText('No p̂ data for the current interval yet.', 12, height / 2);
+        tooltip.style.display = 'none';
+        return;
+    }
+
+    const marginLeft = 48;
+    const marginRight = 64;
+    const marginTop = 16;
+    const marginBottom = 24;
+    const plotW = Math.max(1, width - marginLeft - marginRight);
+    const plotH = Math.max(1, height - marginTop - marginBottom);
+
+    let xMin = points[0][0];
+    let xMax = points[points.length - 1][0];
+    if (xMax === xMin) xMax = xMin + 1;
+    const yMin = 0, yMax = 100;
+
+    const scaleX = (ts) => marginLeft + ((ts - xMin) / (xMax - xMin)) * plotW;
+    const scaleY = (pct) => marginTop + plotH - ((pct - yMin) / (yMax - yMin)) * plotH;
+
+    // Recessive dotted horizontal gridlines (0/25/50/75/100%), no legend --
+    // single series, house dataviz convention (see equity chart in simulator.html).
+    ctx.strokeStyle = 'rgba(255,255,255,.08)';
+    ctx.setLineDash([2, 3]);
+    ctx.lineWidth = 1;
+    ctx.font = "11px 'Courier New', monospace";
+    ctx.fillStyle = muted;
+    for (let i = 0; i <= 4; i++) {
+        const frac = i / 4;
+        const y = marginTop + plotH * frac;
+        ctx.beginPath();
+        ctx.moveTo(marginLeft, y);
+        ctx.lineTo(marginLeft + plotW, y);
+        ctx.stroke();
+        ctx.fillText((100 - frac * 100).toFixed(0) + '%', 4, y + 4);
+    }
+    ctx.setLineDash([]);
+
+    ctx.fillStyle = muted;
+    ctx.fillText(fmtTime(xMin), marginLeft, height - 4);
+    const lastLabel = fmtTime(xMax);
+    const lastLabelWidth = ctx.measureText(lastLabel).width;
+    ctx.fillText(lastLabel, marginLeft + plotW - lastLabelWidth, height - 4);
+
+    // Single 2px mid-blue p-hat line.
+    ctx.strokeStyle = '#5B8DEF';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    points.forEach((pt, i) => {
+        const x = scaleX(pt[0]);
+        const y = scaleY(pt[1] * 100);
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+
+    const last = points[points.length - 1];
+    const lx = scaleX(last[0]);
+    const ly = scaleY(last[1] * 100);
+    ctx.fillStyle = '#5B8DEF';
+    ctx.beginPath();
+    ctx.arc(lx, ly, 3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.font = "12px 'Courier New', monospace";
+    ctx.fillStyle = ink;
+    ctx.fillText((last[1] * 100).toFixed(1) + '%', lx + 6, ly + 4);
+}
+
+async function loadModel() {
+    try {
+        const response = await fetch('/api/model');
+        if (!response.ok) throw new Error('Failed to load model data');
+        const data = await response.json();
+
+        const mr = data.model_record;
+        if (mr) {
+            document.getElementById('mrSettled').textContent = mr.settled;
+            document.getElementById('mrWins').textContent = mr.wins;
+            const mrPnl = document.getElementById('mrPnl');
+            mrPnl.textContent = '$' + (mr.pnl_cents / 100).toFixed(2);
+            mrPnl.className = 'value ' + (mr.pnl_cents >= 0 ? 'positive' : 'negative');
+            document.getElementById('mrBrier').textContent =
+                mr.brier_model !== null ? mr.brier_model.toFixed(5) : '—';
+            document.getElementById('mrSplit').textContent =
+                mr.on_book_settled + ' / ' + mr.off_book_settled;
+        }
+
+        drawPhatChart(data.current_interval);
+
+        const recent = data.recent || [];
+        if (recent.length) {
+            const rows = recent.map((p) => {
+                const when = new Date(p.created_ts * 1000).toISOString().slice(5, 19).replace('T', ' ');
+                const phat = p.p_up !== null ? (p.p_up * 100).toFixed(1) + '%' : '—';
+                return '<tr><td>' + when + '</td><td>' + (p.ticker || '—') + '</td><td>' + phat
+                    + '</td><td>' + (p.decided || '—') + '</td><td>' + (p.reason || '—')
+                    + '</td><td>' + (p.model_version || '—') + '</td></tr>';
+            });
+            document.getElementById('recentBody').innerHTML = rows.join('');
+        } else {
+            document.getElementById('recentBody').innerHTML = '<tr><td colspan="6">—</td></tr>';
+        }
+
+        const fq = data.fill_quality;
+        const fillQualityHtml = `
+            <tr><td>Placed</td><td>${fq.placed}</td></tr>
+            <tr><td>Filled</td><td>${fq.filled}</td></tr>
+            <tr><td>Cancelled</td><td>${fq.cancelled}</td></tr>
+            <tr><td>Open</td><td>${fq.open}</td></tr>
+            <tr><td>Fill Rate</td><td>${fq.fill_rate !== null ? (fq.fill_rate * 100).toFixed(1) + '%' : '—'}</td></tr>
+            <tr><td>Filled P&L</td><td>${fq.filled_pnl_cents !== null ? '$' + (fq.filled_pnl_cents / 100).toFixed(2) : '—'}</td></tr>
+            <tr><td>Avg Fill vs Mid</td><td>${fq.avg_fill_vs_mid_cents !== null ? fq.avg_fill_vs_mid_cents.toFixed(1) + 'c' : '—'}</td></tr>
+        `;
+        document.getElementById('fillQualityBody').innerHTML = fillQualityHtml;
+
+        if (data.calibration && data.calibration.length > 0) {
+            let calibrationHtml = '';
+            for (const bin of data.calibration) {
+                const loPercent = (bin.lo * 100).toFixed(0);
+                const hiPercent = (bin.hi * 100).toFixed(0);
+                const pMean = bin.p_mean !== null ? (bin.p_mean * 100).toFixed(1) : '—';
+                const yRate = bin.y_rate !== null ? (bin.y_rate * 100).toFixed(1) : '—';
+                calibrationHtml += `<tr><td>${loPercent}% - ${hiPercent}%</td><td>${bin.n}</td><td>${pMean}%</td><td>${yRate}%</td></tr>`;
+            }
+            document.getElementById('calibrationBody').innerHTML = calibrationHtml;
+        }
+
+        if (data.minute_brier) {
+            const mb = data.minute_brier;
+            let mbHtml = '';
+            const minutes = Object.keys(mb.by_minute).map(Number).sort((a, b) => a - b);
+            for (const m of minutes) {
+                const bucket = mb.by_minute[String(m)];
+                mbHtml += `<tr><td>${m}</td><td>${bucket.n}</td><td>${bucket.brier.toFixed(5)}</td></tr>`;
+            }
+            mbHtml += `<tr><td><strong>Overall</strong></td><td>—</td><td><strong>${mb.overall.toFixed(5)}</strong></td></tr>`;
+            document.getElementById('minuteBrierBody').innerHTML = mbHtml;
+            document.getElementById('minuteBrierPanel').style.display = '';
+        }
+    } catch (error) {
+        console.error('Error loading model data:', error);
+    }
+}
+
+async function loadTrades() {
+    try {
+        const r = await fetch('/api/trades?book=all&limit=50');
+        if (!r.ok) throw new Error('trades fetch failed');
+        const data = await r.json();
+        if (!data.trades.length) return;
+        const esc = (s) => String(s).replace(/[&<>"]/g, (c) =>
+            ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+        const rows = data.trades.map((t) => {
+            const badge = t.mode === 'live'
+                ? '<span class="row-badge rb-live">LIVE $</span>'
+                : (t.on_book ? '<span class="row-badge rb-sim">SIM $</span>'
+                             : '<span class="row-badge rb-paper">PAPER</span>');
+            const when = new Date(t.ts * 1000).toISOString().slice(5, 16).replace('T', ' ');
+            const pnl = t.pnl_cents === null ? '—'
+                : '<span class="' + (t.pnl_cents >= 0 ? 'positive' : 'negative') + '">$'
+                  + (t.pnl_cents / 100).toFixed(2) + '</span>';
+            const phat = t.p_up === null ? '—'
+                : ((t.side === 'yes' ? t.p_up : 1 - t.p_up) * 100).toFixed(1) + '%';
+            const status = t.status === 'settled'
+                ? (t.result === t.side ? 'WON' : 'LOST') : esc(t.status).toUpperCase();
+            return '<tr><td>' + when + '</td><td>' + badge + '</td><td>' + esc(t.ticker)
+                + '</td><td>' + esc(t.side).toUpperCase() + '</td><td>' + t.price_cents
+                + '¢</td><td>' + t.contracts + '</td><td>' + t.fee_cents + '¢</td><td>'
+                + phat + '</td><td>' + status + '</td><td>' + pnl + '</td></tr>';
+        });
+        document.getElementById('tradesBody').innerHTML = rows.join('');
+    } catch (e) { /* leave placeholder row */ }
+}
+
+loadModel();
+loadTrades();
+
+// Live updates: /api/stream is a NOTIFY-only channel -- re-fetch our own JSON
+// endpoints on `update` rather than trusting a pushed payload (see
+// webapp.py's api_stream docstring for the rationale).
+if (typeof EventSource !== 'undefined') {
+    const es = new EventSource('/api/stream');
+    es.addEventListener('update', () => {
+        loadModel();
+        loadTrades();
+    });
+}
+</script>
+{% endblock %}

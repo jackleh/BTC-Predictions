@@ -17,21 +17,68 @@ def test_pages_render(tmp_path):
     c = _app(tmp_path).test_client()
     assert c.get("/").status_code == 200
     assert b"BTC-Edge" in c.get("/").data
-    assert c.get("/results").status_code == 200
+    assert c.get("/model").status_code == 200
+    assert c.get("/money").status_code == 200
+    assert c.get("/simulator").status_code == 200
+
+
+def test_results_redirects_to_money_for_bookmarks(tmp_path):
+    c = _app(tmp_path).test_client()
+    r = c.get("/results")
+    assert r.status_code == 302
+    assert r.headers["Location"] == "/money"
+
+
+def test_nav_lists_four_pages(tmp_path):
+    body = _app(tmp_path).test_client().get("/").data
+    assert b'href="/"' in body
+    assert b'href="/model"' in body
+    assert b'href="/money"' in body
+    assert b'href="/simulator"' in body
+    assert b"Signals" in body
+    assert b"Model" in body
+    assert b"Money Book" in body
+    assert b"Simulator" in body
+
+
+def test_money_page_has_money_book_badge(tmp_path):
+    body = _app(tmp_path).test_client().get("/money").data
+    assert b"MONEY BOOK" in body
+
+
+def test_model_page_has_model_record_badge_and_chart_canvas(tmp_path):
+    body = _app(tmp_path).test_client().get("/model").data
+    assert b"MODEL RECORD" in body
+    assert b'id="phatChart"' in body
+
+
+def test_simulator_page_has_ledger_cta_and_equity_chart(tmp_path):
+    body = _app(tmp_path).test_client().get("/simulator").data
+    assert b'id="ledgerCta"' in body
+    assert b'id="equityChart"' in body
+    assert b'data-max-contracts="100"' in body
+
+
+def test_signal_page_has_live_indicator(tmp_path):
+    body = _app(tmp_path).test_client().get("/").data
+    assert b'id="live-dot"' in body
 
 
 def test_static_pages_render_even_with_missing_db(tmp_path):
-    # / and /results only render templates -- they must not 500 just because
-    # the DB file doesn't exist yet (dead _db() calls removed from both routes;
-    # store.connect_ro would raise FileNotFoundError if either route still
-    # called it).
+    # These pages only render templates -- they must not 500 just because the
+    # DB file doesn't exist yet (dead _db() calls removed from these routes;
+    # store.connect_ro would raise FileNotFoundError if any of them still
+    # called it). /results is a plain redirect, also DB-free.
     import dataclasses
     cfg = dataclasses.replace(Config(), db_path=str(tmp_path / "missing.db"))
     app = webapp.create_app(cfg)
     app.testing = True
     c = app.test_client()
     assert c.get("/").status_code == 200
-    assert c.get("/results").status_code == 200
+    assert c.get("/model").status_code == 200
+    assert c.get("/money").status_code == 200
+    assert c.get("/simulator").status_code == 200
+    assert c.get("/results").status_code == 302
 
 
 def test_connect_ro_rejects_missing_and_writes(tmp_path):

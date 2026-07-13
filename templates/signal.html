@@ -3,7 +3,11 @@
 {% block title %}Signals - BTC-Edge{% endblock %}
 
 {% block content %}
-<h1>Live Signal</h1>
+<h1>Live Signal
+    <span class="live-indicator">
+        <span class="live-dot live-dot-off" id="live-dot"></span><span id="live-label">polling</span>
+    </span>
+</h1>
 
 <div id="stale-banner" class="banner banner-stale" style="display:none">
     STALE — daemon data is old or the market interval has closed. No actionable signal.
@@ -184,6 +188,41 @@
     .gate-footer.live {
         color: #6fbf73;
     }
+
+    .live-indicator {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.4rem;
+        font-size: 0.75rem;
+        font-weight: normal;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        color: var(--muted);
+        margin-left: 1rem;
+        vertical-align: middle;
+    }
+
+    .live-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        display: inline-block;
+    }
+
+    .live-dot-on {
+        background: #6fbf73;
+        animation: live-pulse 1.6s infinite;
+    }
+
+    .live-dot-off {
+        background: #9a9a94;
+    }
+
+    @keyframes live-pulse {
+        0% { box-shadow: 0 0 0 0 rgba(111, 191, 115, 0.5); }
+        70% { box-shadow: 0 0 0 6px rgba(111, 191, 115, 0); }
+        100% { box-shadow: 0 0 0 0 rgba(111, 191, 115, 0); }
+    }
 </style>
 
 <script>
@@ -236,9 +275,29 @@
         }
     }
 
+    // Client-side age ticker: age_s is only as fresh as the last fetch, so we
+    // store it plus a wall-clock receipt time and tick the displayed value up
+    // once a second in between refreshes (see tickAge()) rather than leaving
+    // it frozen until the next 30s/SSE-triggered refresh.
+    let lastAgeS = null;
+    let lastReceivedAt = null;
+
+    function tickAge() {
+        if (lastAgeS === null) return;
+        const elapsed = (Date.now() - lastReceivedAt) / 1000;
+        setText("age", Math.round(lastAgeS + elapsed) + "s");
+    }
+
     function renderStale(age_s) {
         document.getElementById("stale-banner").style.display = "block";
-        setText("age", age_s === null || age_s === undefined ? "—" : age_s + "s");
+        if (age_s === null || age_s === undefined) {
+            lastAgeS = null;
+            setText("age", "—");
+        } else {
+            lastAgeS = age_s;
+            lastReceivedAt = Date.now();
+            setText("age", age_s + "s");
+        }
     }
 
     function renderRisk(risk) {
@@ -271,6 +330,8 @@
         setText("ticker", data.ticker);
         setText("strike", data.strike);
         setText("minutes-left", data.minutes_left.toFixed(1));
+        lastAgeS = data.age_s;
+        lastReceivedAt = Date.now();
         setText("age", data.age_s + "s");
 
         setText("yes-bid", fmtCents(data.quote.yes_bid));
@@ -335,9 +396,65 @@
         });
     });
 
+    // Live updates via SSE, with the original 30s poll kept as a fallback
+    // only -- used when EventSource is unsupported or the stream errors out.
+    // /api/stream is a NOTIFY-only channel (see webapp.py's api_stream
+    // docstring): on `update` we just re-run the existing refresh(), never
+    // trust a pushed payload.
+    let pollTimer = null;
+    let evtSource = null;
+
+    function setLiveIndicator(live) {
+        const dot = document.getElementById("live-dot");
+        const label = document.getElementById("live-label");
+        if (live) {
+            dot.className = "live-dot live-dot-on";
+            label.textContent = "LIVE";
+        } else {
+            dot.className = "live-dot live-dot-off";
+            label.textContent = "polling";
+        }
+    }
+
+    function startPollingFallback() {
+        setLiveIndicator(false);
+        if (pollTimer === null) {
+            pollTimer = setInterval(refresh, REFRESH_MS);
+        }
+    }
+
+    function stopPollingFallback() {
+        if (pollTimer !== null) {
+            clearInterval(pollTimer);
+            pollTimer = null;
+        }
+    }
+
+    function connectStream() {
+        if (typeof EventSource === "undefined") {
+            startPollingFallback();
+            return;
+        }
+        evtSource = new EventSource("/api/stream");
+        evtSource.addEventListener("open", () => {
+            stopPollingFallback();
+            setLiveIndicator(true);
+        });
+        evtSource.addEventListener("update", () => {
+            setLiveIndicator(true);
+            refresh();
+        });
+        evtSource.addEventListener("error", () => {
+            evtSource.close();
+            evtSource = null;
+            startPollingFallback();
+        });
+    }
+
     loadPersisted();
     refresh();
-    setInterval(refresh, REFRESH_MS);
+    setInterval(tickAge, 1000);
+    connectStream();
 })();
 </script>
 {% endblock %}

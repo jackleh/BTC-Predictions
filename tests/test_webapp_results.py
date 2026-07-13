@@ -181,3 +181,55 @@ def test_api_records_carries_model_record_block(tmp_path):
     data = app.test_client().get("/api/records").get_json()
     assert "model_record" in data
     assert data["model_record"]["settled"] == 0
+
+
+def test_api_records_carries_risk_status(tmp_path):
+    # money.html consumes /api/records for its risk/gate footers (chosen over a
+    # second fetch to /api/signal -- see ui-restructure-report.md deviations).
+    app, db = _make_app(tmp_path)
+    data = app.test_client().get("/api/records").get_json()
+    assert data["risk"] == {"max_daily_loss_cents": 5000,
+                            "daily_loss_cents_today": 0, "halted": False,
+                            "off_book_trades_today": 0, "mode": "paper"}
+
+
+def test_api_trades_book_param_filters_on_book_only(tmp_path):
+    app, db = _make_app(tmp_path)
+    conn = store.connect(db)
+    pid = _pred(conn, mark_ts=900, p_up=0.6)
+    store.insert_trade(conn, prediction_id=pid, ticker="M", mode="paper", side="yes",
+        contracts=10, price_cents=52, fee_cents=0, ts=1000, on_book=1)
+    store.insert_trade(conn, prediction_id=pid, ticker="M", mode="paper", side="no",
+        contracts=5, price_cents=40, fee_cents=0, ts=2000, on_book=0)
+    conn.close()
+    data = app.test_client().get("/api/trades?book=on").get_json()
+    assert len(data["trades"]) == 1
+    assert data["trades"][0]["on_book"] == 1
+
+
+def test_api_trades_book_param_filters_off_book_only(tmp_path):
+    app, db = _make_app(tmp_path)
+    conn = store.connect(db)
+    pid = _pred(conn, mark_ts=900, p_up=0.6)
+    store.insert_trade(conn, prediction_id=pid, ticker="M", mode="paper", side="yes",
+        contracts=10, price_cents=52, fee_cents=0, ts=1000, on_book=1)
+    store.insert_trade(conn, prediction_id=pid, ticker="M", mode="paper", side="no",
+        contracts=5, price_cents=40, fee_cents=0, ts=2000, on_book=0)
+    conn.close()
+    data = app.test_client().get("/api/trades?book=off").get_json()
+    assert len(data["trades"]) == 1
+    assert data["trades"][0]["on_book"] == 0
+
+
+def test_api_trades_book_param_default_and_all_returns_both(tmp_path):
+    app, db = _make_app(tmp_path)
+    conn = store.connect(db)
+    pid = _pred(conn, mark_ts=900, p_up=0.6)
+    store.insert_trade(conn, prediction_id=pid, ticker="M", mode="paper", side="yes",
+        contracts=10, price_cents=52, fee_cents=0, ts=1000, on_book=1)
+    store.insert_trade(conn, prediction_id=pid, ticker="M", mode="paper", side="no",
+        contracts=5, price_cents=40, fee_cents=0, ts=2000, on_book=0)
+    conn.close()
+    c = app.test_client()
+    assert len(c.get("/api/trades").get_json()["trades"]) == 2  # default: no filter
+    assert len(c.get("/api/trades?book=all").get_json()["trades"]) == 2

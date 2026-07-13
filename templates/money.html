@@ -1,0 +1,279 @@
+{% extends "base.html" %}
+
+{% block title %}Money Book - BTC-Edge{% endblock %}
+
+{% block content %}
+<h1>Money Book</h1>
+
+<style>
+    .stats-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+        gap: 1rem;
+        margin-bottom: 1rem;
+    }
+
+    .stat-tile {
+        background-color: var(--panel-bg);
+        border: 1px solid var(--muted);
+        border-radius: 4px;
+        padding: 1.5rem;
+        text-align: center;
+    }
+
+    .stat-tile .label {
+        color: var(--muted);
+        font-size: 0.85rem;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        margin-bottom: 0.5rem;
+    }
+
+    .stat-tile .value {
+        color: var(--ink);
+        font-size: 1.5rem;
+        font-weight: bold;
+        font-family: 'Courier New', monospace;
+    }
+
+    .stat-tile .value.positive {
+        color: #90ee90;
+    }
+
+    .stat-tile .value.negative {
+        color: #ff6b6b;
+    }
+
+    .book-head { margin: 1.5rem 0 0.75rem; display: flex; align-items: baseline; gap: 0.75rem; flex-wrap: wrap; }
+    .book-badge { font-weight: bold; letter-spacing: 0.08em; padding: 0.2rem 0.6rem; border-radius: 4px; font-size: 0.8rem; }
+    .book-money { background: rgba(111,191,115,0.15); color: #6fbf73; border: 1px solid rgba(111,191,115,0.4); }
+    .book-desc { color: var(--muted); font-size: 0.8rem; }
+    .money-notes { color: var(--muted); font-size: 0.8rem; margin: -0.25rem 0 1.5rem; }
+
+    .row-badge { font-size: 0.7rem; font-weight: bold; padding: 0.1rem 0.4rem; border-radius: 3px; white-space: nowrap; }
+    .rb-paper { background: rgba(224,169,78,0.12); color: #e0a94e; }
+    .rb-sim { background: rgba(111,191,115,0.15); color: #6fbf73; }
+    .rb-live { background: rgba(184,92,92,0.2); color: #ff9a9a; }
+
+    .gate-footer {
+        text-align: center;
+        font-weight: bold;
+        letter-spacing: 0.05em;
+    }
+
+    .gate-footer.paper {
+        color: #e0a94e;
+    }
+
+    .gate-footer.frozen {
+        color: #e0b040;
+        border-color: rgba(224, 176, 64, 0.5);
+    }
+    .gate-footer.live {
+        color: #6fbf73;
+    }
+</style>
+
+<div class="book-head">
+    <span class="book-badge book-money">MONEY BOOK</span>
+    <span class="book-desc">live-faithful simulated bankroll — what a real account would have done
+    (on-book trades only; risk caps freeze this ledger). This is the record the live-money gate reads.</span>
+</div>
+<div class="stats-grid" id="statsGrid">
+    <div class="stat-tile">
+        <div class="label">Settled Trades</div>
+        <div class="value" id="settledValue">—</div>
+    </div>
+    <div class="stat-tile">
+        <div class="label">Wins</div>
+        <div class="value" id="winsValue">—</div>
+    </div>
+    <div class="stat-tile">
+        <div class="label">Win Rate</div>
+        <div class="value" id="winRateValue">—</div>
+    </div>
+    <div class="stat-tile">
+        <div class="label">Net P&L</div>
+        <div class="value" id="pnlValue">—</div>
+    </div>
+    <div class="stat-tile">
+        <div class="label">Brier (Model)</div>
+        <div class="value" id="brierModelValue">—</div>
+    </div>
+    <div class="stat-tile">
+        <div class="label">Brier (Market)</div>
+        <div class="value" id="brierMarketValue">—</div>
+    </div>
+</div>
+<p class="money-notes" id="moneyNotes">—</p>
+
+<div class="panel">
+    <p class="label">Daily P&L</p>
+    <table>
+        <thead>
+            <tr>
+                <th>Date</th>
+                <th>P&L</th>
+            </tr>
+        </thead>
+        <tbody id="dailyPnlBody">
+            <tr><td colspan="2">—</td></tr>
+        </tbody>
+    </table>
+</div>
+
+<div class="panel">
+    <p class="label">Recent trades <span class="book-desc">(on-book only, newest first;
+    SIM $ = on-book simulated money, LIVE $ = real money)</span></p>
+    <div style="overflow-x:auto;">
+    <table>
+        <thead>
+            <tr><th>Time (UTC)</th><th>Book</th><th>Ticker</th><th>Side</th><th>Px</th>
+                <th>Qty</th><th>Fee</th><th>p&#770;</th><th>Status</th><th>P&L</th></tr>
+        </thead>
+        <tbody id="tradesBody"><tr><td colspan="10">—</td></tr></tbody>
+    </table>
+    </div>
+</div>
+
+<div class="panel gate-footer" id="risk-footer" style="display:none;"></div>
+<div class="panel gate-footer" id="gate-footer">—</div>
+
+<script>
+async function loadRecords() {
+    try {
+        const response = await fetch('/api/records');
+        if (!response.ok) throw new Error('Failed to load records');
+        const data = await response.json();
+
+        document.getElementById('settledValue').textContent = data.settled;
+        document.getElementById('winsValue').textContent = data.wins;
+
+        if (data.settled > 0) {
+            const winRate = (data.wins / data.settled * 100).toFixed(1);
+            document.getElementById('winRateValue').textContent = winRate + '%';
+        } else {
+            document.getElementById('winRateValue').textContent = '—';
+        }
+
+        const pnlUsd = (data.pnl_cents / 100).toFixed(2);
+        const pnlElem = document.getElementById('pnlValue');
+        pnlElem.textContent = '$' + pnlUsd;
+        pnlElem.className = 'value ' + (data.pnl_cents >= 0 ? 'positive' : 'negative');
+
+        document.getElementById('brierModelValue').textContent =
+            data.brier_model !== null ? data.brier_model.toFixed(5) : '—';
+        document.getElementById('brierMarketValue').textContent =
+            data.brier_market !== null ? data.brier_market.toFixed(5) : '—';
+
+        document.getElementById('moneyNotes').textContent =
+            'missed marks (gaps): ' + data.gaps +
+            '  ·  mkt-mid score fallbacks: ' + data.mkt_score_fallbacks +
+            '  ·  off-book settled trades (model record only, not this book): ' +
+            data.off_book_settled;
+
+        if (data.daily && data.daily.length > 0) {
+            let dailyHtml = '';
+            for (const day of data.daily) {
+                const pnl = (day.pnl_cents / 100).toFixed(2);
+                const pnlClass = day.pnl_cents >= 0 ? 'positive' : 'negative';
+                dailyHtml += `<tr><td>${day.day}</td><td class="${pnlClass}">$${pnl}</td></tr>`;
+            }
+            document.getElementById('dailyPnlBody').innerHTML = dailyHtml;
+        } else {
+            document.getElementById('dailyPnlBody').innerHTML = '<tr><td colspan="2">—</td></tr>';
+        }
+
+        renderRisk(data.risk);
+        renderGate(data.gate);
+    } catch (error) {
+        console.error('Error loading records:', error);
+        document.getElementById('settledValue').textContent = 'Error';
+    }
+}
+
+function renderGate(gate) {
+    const footer = document.getElementById('gate-footer');
+    if (!gate) { return; }
+    if (gate.passed) {
+        footer.textContent = 'LIVE MODE — gate passed (mode: ' + gate.mode + ')';
+        footer.className = 'panel gate-footer live';
+    } else {
+        footer.textContent = 'PAPER MODE — live gate not passed';
+        footer.className = 'panel gate-footer paper';
+    }
+}
+
+function renderRisk(risk) {
+    const el = document.getElementById('risk-footer');
+    if (!risk) { el.style.display = 'none'; return; }
+    el.style.display = 'block';
+    const usd = (c) => '$' + Math.abs(c / 100).toFixed(2);
+    const used = risk.daily_loss_cents_today;
+    const line = 'On-book daily P&L (settled): ' + (used < 0 ? '−' : '') + usd(used) +
+                 ' / loss cap ' + usd(risk.max_daily_loss_cents) +
+                 '  ·  set max_daily_loss_cents in config.toml (restart daemon to apply)';
+    if (risk.halted && risk.mode === 'live') {
+        el.textContent = 'HALTED — daily loss cap hit; live trading resumes 00:00 UTC. ' + line;
+        el.className = 'panel gate-footer live';
+    } else if (risk.halted) {
+        el.textContent = 'MONEY BOOK FROZEN — cap hit; a live account would have stopped here. ' +
+                         'Model testing continues off-book (' +
+                         (risk.off_book_trades_today || 0) + ' off-book trade(s) today); ' +
+                         'on-book ledger resumes 00:00 UTC. ' + line;
+        el.className = 'panel gate-footer frozen';
+    } else {
+        el.textContent = line;
+        el.className = 'panel gate-footer paper';
+    }
+}
+
+async function loadTrades() {
+    try {
+        const r = await fetch('/api/trades?book=on&limit=50');
+        if (!r.ok) throw new Error('trades fetch failed');
+        const data = await r.json();
+        if (!data.trades.length) {
+            document.getElementById('tradesBody').innerHTML = '<tr><td colspan="10">—</td></tr>';
+            return;
+        }
+        const esc = (s) => String(s).replace(/[&<>"]/g, (c) =>
+            ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+        const rows = data.trades.map((t) => {
+            const badge = t.mode === 'live'
+                ? '<span class="row-badge rb-live">LIVE $</span>'
+                : (t.on_book ? '<span class="row-badge rb-sim">SIM $</span>'
+                             : '<span class="row-badge rb-paper">PAPER</span>');
+            const when = new Date(t.ts * 1000).toISOString().slice(5, 16).replace('T', ' ');
+            const pnl = t.pnl_cents === null ? '—'
+                : '<span class="' + (t.pnl_cents >= 0 ? 'positive' : 'negative') + '">$'
+                  + (t.pnl_cents / 100).toFixed(2) + '</span>';
+            const phat = t.p_up === null ? '—'
+                : ((t.side === 'yes' ? t.p_up : 1 - t.p_up) * 100).toFixed(1) + '%';
+            const status = t.status === 'settled'
+                ? (t.result === t.side ? 'WON' : 'LOST') : esc(t.status).toUpperCase();
+            return '<tr><td>' + when + '</td><td>' + badge + '</td><td>' + esc(t.ticker)
+                + '</td><td>' + esc(t.side).toUpperCase() + '</td><td>' + t.price_cents
+                + '¢</td><td>' + t.contracts + '</td><td>' + t.fee_cents + '¢</td><td>'
+                + phat + '</td><td>' + status + '</td><td>' + pnl + '</td></tr>';
+        });
+        document.getElementById('tradesBody').innerHTML = rows.join('');
+    } catch (e) { /* leave placeholder row */ }
+}
+
+loadRecords();
+loadTrades();
+
+// Live updates: /api/stream is a NOTIFY-only channel (see webapp.py's
+// api_stream docstring) -- re-fetch our own JSON endpoints on `update`
+// rather than trusting a pushed payload, so sizing/filters stay
+// server-computed with one source of truth.
+if (typeof EventSource !== 'undefined') {
+    const es = new EventSource('/api/stream');
+    es.addEventListener('update', () => {
+        loadRecords();
+        loadTrades();
+    });
+}
+</script>
+{% endblock %}

@@ -186,7 +186,7 @@ any change to `mode`/`[gate] passed`.
   trades**, model Brier 0.25082 vs market Brier **0.21989** — the market is
   clearly better calibrated. (The earlier 5s-timing run showed -$6,851 over
   May–June; entering a minute later makes the market's informational edge
-  even larger. Both runs preserved in `.superpowers/sdd/task-13-report.md`.)
+  even larger; both sets of figures are inline here for the record.)
   Track A requires positive P&L across ≥3 distinct months and model Brier <
   market Brier — neither holds under any tested timing.
 - **Live mode is blocked** by `[gate] passed = false` in `config.toml`

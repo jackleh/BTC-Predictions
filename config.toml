@@ -1,4 +1,5 @@
 mode = "paper"
+# env = "demo"         # uncomment to use demo API; credentials via KALSHI_DEMO_API_KEY_ID / KALSHI_DEMO_PRIVATE_KEY_PATH
 series_ticker = "KXBTC15M"
 
 # --- Risk limits (edit here, then restart to apply:
@@ -15,6 +16,7 @@ series_ticker = "KXBTC15M"
 #   max_consecutive_losses = 6    # halt after N losing settlements in a row
 #   max_contracts = 100           # per-trade size cap
 #   bankroll_cents = 100000       # paper bankroll ($1,000) used for Kelly sizing
+# For $100 live bankroll, use: bankroll_cents = 10000, max_daily_loss_cents = 1000
 # NOTE: unknown/typo'd keys now FAIL LOUDLY at startup instead of being ignored.
 max_daily_loss_cents = 5000
 # Kalshi lists each interval's market ~40s AFTER the nominal mark (observed live,

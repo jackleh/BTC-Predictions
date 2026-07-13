@@ -70,3 +70,33 @@ def test_unknown_gate_key_raises(tmp_path):
         assert False, "expected ValueError"
     except ValueError as e:
         assert "pased" in str(e)
+
+def test_env_validation_and_demo_resolution(tmp_path, monkeypatch):
+    p = tmp_path / "config.toml"
+    p.write_text('env = "demo"\nmode = "live"\n')   # no gate: demo needs none
+    monkeypatch.setenv("KALSHI_DEMO_API_KEY_ID", "demo-key")
+    monkeypatch.setenv("KALSHI_DEMO_PRIVATE_KEY_PATH", "/tmp/demo.pem")
+    monkeypatch.setenv("KALSHI_API_KEY_ID", "prod-key")
+    cfg = load_config(str(p))
+    assert cfg.env == "demo"
+    assert "demo" in cfg.kalshi_base
+    assert cfg.kalshi_key_id == "demo-key"
+    assert cfg.kalshi_private_key_path == "/tmp/demo.pem"
+
+def test_prod_live_still_requires_gate(tmp_path):
+    p = tmp_path / "config.toml"
+    p.write_text('env = "prod"\nmode = "live"\n')
+    try:
+        load_config(str(p))
+        assert False, "expected ValueError"
+    except ValueError as e:
+        assert "gate" in str(e)
+
+def test_bad_env_rejected(tmp_path):
+    p = tmp_path / "config.toml"
+    p.write_text('env = "staging"\n')
+    try:
+        load_config(str(p))
+        assert False, "expected ValueError"
+    except ValueError as e:
+        assert "env" in str(e)

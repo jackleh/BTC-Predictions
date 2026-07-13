@@ -3,3 +3,46 @@ series_ticker = "KXBTC15M"
 
 [gate]
 passed = false
+
+# --- Kalshi live API discovery notes (Task 5, verified 2026-07-12 against
+# --- api.elections.kalshi.com/trade-api/v2 with real credentials, read-only calls) ---
+# - series_ticker "KXBTC15M" CONFIRMED to exist; live market tickers look like
+#   "KXBTC15M-26JUL122100-00" (series-DDMONYYHHMM-NN).
+# - Strike field name CONFIRMED: "floor_strike" (float, e.g. 63748.56); "cap_strike" is
+#   present but null for these single-sided (>=) markets.
+# - Tie rule (from a live market's rules_primary): "If the simple average of the sixty
+#   seconds of CF Benchmarks' BRTI before <close> is at least the simple average ... before
+#   <open>, then the market resolves to Yes." I.e. ties (average unchanged) resolve YES,
+#   not NO -- this is a >= comparison, not strictly >. Matters for move-distribution /
+#   labeling logic in later tasks.
+# - Timestamp formats: GET /markets and GET /markets/{ticker} return open_time, close_time,
+#   expiration_time as ISO-8601 UTC strings with "Z" suffix (e.g. "2026-07-13T00:45:00Z"),
+#   NOT epoch ints. GET /portfolio/balance, by contrast, returns updated_ts as an epoch-second
+#   int. Do not assume one timestamp convention across endpoints.
+# - status FIELD VALUES DIFFER FROM STATUS QUERY-PARAM VALUES: querying ?status=open returns
+#   markets whose own "status" field is "active" (not "open"); querying ?status=settled
+#   returns markets whose "status" field is "finalized" (not "settled"), with a "result"
+#   field ("yes"/"no") alongside. Code that filters/reads market.status directly must use
+#   "active"/"finalized", while the query param itself still accepts "open"/"settled".
+# - Orderbook shape DIFFERED from the original plan and was FIXED in kalshi.py + its tests:
+#   GET /markets/{ticker}/orderbook returns {"orderbook_fp": {"yes_dollars": [[price_dollars,
+#   count_fp], ...], "no_dollars": [...]}} -- dollar-denominated price STRINGS supporting
+#   subpenny ticks (e.g. "0.0010" = 0.1 cent, seen live down to 0.1c increments on this
+#   series) and fixed-point count STRINGS. There is no legacy integer-cents "orderbook" key.
+#   KalshiClient.get_quote() now parses orderbook_fp/yes_dollars/no_dollars and rounds
+#   dollar prices to the nearest whole cent (Decimal, ROUND_HALF_UP) to fit store.Quote's
+#   int-cents fields; sub-cent precision is lost by design (Quote is cents-typed).
+# - Candlestick payload (GET /series/{series}/markets/{ticker}/candlesticks) also uses
+#   "_dollars"/"_fp" string fields (open_dollars/close_dollars/high_dollars/low_dollars,
+#   open_interest_fp, volume_fp) rather than integer cents -- kalshi.get_candlesticks()
+#   still passes these through as raw dicts (interface is list[dict], untyped), but Task 6
+#   (historical backfill) MUST convert these dollar strings to cents itself when populating
+#   kalshi_candles, the same way get_quote() does.
+# - create_order() body shape was NOT live-verified (placing a real order was out of scope
+#   for read-only discovery). Docs research suggests Kalshi may have migrated order creation
+#   too (single dollar-string "price" field, "bid"/"ask" sides, possibly a different path),
+#   similar to the confirmed migration on fills/settlements, but this is unconfirmed by an
+#   actual call. Kept the
+#   brief's literal contract (POST /portfolio/orders, action/side/type/yes_price/no_price in
+#   cents) since PaperBroker never calls it and KalshiBroker (live mode) is gated far
+#   downstream (Task 11+, requires gate.passed=true). RE-VERIFY before Task 11 goes live.

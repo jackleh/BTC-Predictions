@@ -1,0 +1,41 @@
+import dataclasses
+from btc_edge.config import Config
+from btc_edge.quoter import RestingOrder, desired_orders, desired_price
+from btc_edge.store import Quote
+
+CFG = Config()  # margin 2.0, kelly on, bankroll $1000
+Q = Quote("M", 0, yes_bid=47, yes_ask=48, no_bid=52, no_ask=53)
+
+def test_desired_price_rules():
+    assert desired_price(55.0, 47, 2.0) == 48   # improve: 48 <= 53 willing
+    assert desired_price(50.0, 47, 2.0) == 48   # willing 48, improve exactly
+    assert desired_price(49.0, 47, 2.0) == 47   # improve 48 > 47 willing → join
+    assert desired_price(46.0, 47, 2.0) is None # book above willingness
+    assert desired_price(55.0, 0, 2.0) == 53    # empty side → set at willing
+    assert desired_price(2.5, 0, 2.0) is None   # willing < 1
+    assert desired_price(150.0, 99, 2.0) == 99  # cap at 99
+
+def test_place_both_sides_when_flat_and_wide_value():
+    # p̂=0.55: YES willing 53 → improve to 48; NO willing (45−2)=43 < no_bid 52 → None
+    acts = desired_orders(0.55, Q, [], False, CFG)
+    assert [a.op for a in acts] == ["place"]
+    a = acts[0]
+    assert (a.side, a.price_cents) == ("yes", 48) and a.contracts > 0
+
+def test_keep_matching_order_noop():
+    from btc_edge.decision import size_for
+    n = size_for(0.55, 48, CFG)
+    existing = [RestingOrder(7, "M", "yes", 48, n)]
+    assert desired_orders(0.55, Q, existing, False, CFG) == []
+
+def test_replace_on_price_drift():
+    existing = [RestingOrder(7, "M", "yes", 44, 10)]
+    acts = desired_orders(0.55, Q, existing, False, CFG)
+    assert [a.op for a in acts] == ["cancel", "place"]
+    assert acts[0].order_id == 7 and acts[1].price_cents == 48
+
+def test_position_cancels_everything():
+    existing = [RestingOrder(7, "M", "yes", 48, 10), RestingOrder(8, "M", "no", 40, 5)]
+    acts = desired_orders(0.55, Q, existing, True, CFG)
+    assert sorted(a.order_id for a in acts) == [7, 8]
+    assert {a.op for a in acts} == {"cancel"}

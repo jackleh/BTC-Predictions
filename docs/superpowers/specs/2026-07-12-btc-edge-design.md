@@ -26,15 +26,21 @@ edge. The app trades only when expected value after fees clears a threshold.
 
 ## Live-money gate
 
-Paper trading converts to live only when **all** of the following hold:
+Going live requires **both** validation tracks to pass:
 
-1. ≥ 14 days of continuous paper trading
-2. ≥ 300 settled paper trades
-3. Positive net P&L after real Kalshi fees
-4. Brier score better than the market-implied baseline (Kalshi price as forecast)
+**Track A — historical replay** (real captured Kalshi quotes + results):
+1. Profitable net of real Kalshi fees over ≥ 3 months of replayed history
+2. Brier score better than the market-implied baseline over that window
 
-Failing the gate is a valid outcome. The app keeps paper trading or we revisit
-features. No manual override that skips the gate.
+**Track B — paper trading** (live quotes, honest fill test):
+1. Continuous paper trading: 14 days / ≥ 300 settled trades normally,
+   **shortened to 7 days / ≥ 150 settled trades if Track A passed strongly**
+   (profitable in each of the 3 replayed months, not just in aggregate)
+2. Positive net P&L after real Kalshi fees
+3. Brier score better than the market-implied baseline (Kalshi price as forecast)
+
+Failing either gate is a valid outcome. The app keeps paper trading or we
+revisit features. No manual override that skips the gate.
 
 ## Components
 
@@ -43,8 +49,12 @@ features. No manual override that skips the gate.
   (cross-check) via REST.
 - Around each mark: snapshots of the active Kalshi 15-min BTC market — best
   bid/ask for YES/NO, last price, volume, orderbook depth.
-- All writes go to SQLite. Capturing Kalshi quotes from day one builds the
-  historical quote record that public sources lack.
+- **Historical backfill:** one-time (then incrementally topped-up) pull of all
+  settled Kalshi 15-min BTC markets via the Kalshi API — market metadata,
+  minute-level candlesticks (YES price OHLC, bid/ask), and final results.
+  This is the dataset for the historical-replay validation track and the
+  move-distribution analysis.
+- All writes go to SQLite. Live capture from day one extends the same record.
 
 ### Features
 - Pure functions: candles in → feature vector out. Multi-lookback returns,
@@ -97,18 +107,39 @@ Tables: `candles`, `kalshi_quotes`, `predictions`, `trades`, `settlements`,
 - `report` CLI: net P&L, hit rate, Brier vs market baseline, calibration
   table, daily breakdown, gap count.
 
-### Backtest harness
-- Replays historical candles through the same feature + model code used live.
+### Move-distribution analysis
+- From captured history: the empirical distribution of 15-minute BTC moves —
+  average/median magnitude, split by time-of-day and volatility regime.
+- Uses:
+  1. A **volatility-baseline model**: P(close > strike) computed from the
+     empirical move distribution given current conditions. XGBoost must beat
+     this baseline, not just 50/50, to prove it adds signal.
+  2. Each interval, the app logs the strike (what the closing price needs to
+     beat) alongside the typical move size for that time-of-day/regime, so
+     every decision row shows how far price needed to travel vs how far it
+     usually does.
 
-## Two-stage validation (honesty constraint)
+### Backtest / replay harness
+- **Price backtest:** replays historical candles through the same feature +
+  model code used live (model skill on 5+ years of data).
+- **Kalshi historical replay:** replays the backfilled Kalshi quote history
+  through the same feature + model + decision + fee code, settling each
+  simulated trade with the market's actual recorded result. Same code path as
+  live — only the data source differs.
 
-1. **Backtest (model skill):** on years of 1m history, the model must beat
-   no-skill (50/50) and simple momentum baselines on Brier score and
-   calibration. This proves the model is not noise. It cannot prove
-   profitability, because historical Kalshi quotes for these markets are not
-   publicly available in useful depth.
-2. **Paper trading (edge):** against live Kalshi quotes, per the live-money
-   gate above. This is the only evidence that counts for going live.
+## Three-stage validation (honesty constraint)
+
+1. **Price backtest (model skill):** on years of 1m history, the model must
+   beat no-skill (50/50), simple momentum baselines, and the
+   volatility-baseline model on Brier score and calibration. Proves the model
+   is not noise; cannot prove profitability.
+2. **Kalshi historical replay (Track A):** simulated trading against real
+   historical Kalshi quotes with real settlements and real fees. Proves the
+   edge existed historically. Limitation, stated plainly: replay assumes our
+   orders fill at the historical ask without moving the market.
+3. **Paper trading (Track B):** against live Kalshi quotes, per the
+   live-money gate above. The honest fill test; both tracks are required to
+   go live.
 
 ## Error handling
 
@@ -144,3 +175,7 @@ Project root: `~/BTC-Edge`.
   are not listed, the same app runs on hourly.
 - Confirm the exact current Kalshi fee formula from their docs during
   implementation and encode it in one tested function.
+- **Backfill depth check:** confirm at build time how far back Kalshi's
+  candlestick history goes for the BTC series. If less than 3 months exists,
+  Track A's window is "all available history" and the shortened-paper option
+  does not apply until 3 months have accumulated (backfill + our own capture).

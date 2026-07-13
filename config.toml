@@ -143,3 +143,88 @@ passed = false
 #   data is gone), so `SELECT COUNT(*) FROM kalshi_candles WHERE yes_low IS NULL` after a full
 #   refresh pass converges to "count of markets whose data has expired", not exactly 0 --
 #   see task-3-v2-report.md for the actual count observed.
+
+# --- Kalshi order/fill/position client + DEMO DISCOVERY (Live-Stack Task 2, verified
+# --- 2026-07-13 against the DEMO API with real KALSHI_DEMO_* credentials from
+# --- ~/.kalshi/btc-edge-demo.env; this closes the oldest open item in the project:
+# --- create_order was NEVER live-verified before now) ---
+#
+# DEMO HOST: BOTH previously-recorded candidates resolve and authenticate successfully with
+#   the same demo credentials, returning identical account data (balance, orders, positions):
+#   demo-api.kalshi.co (99.84.x.x, CDN-fronted) and external-api.demo.kalshi.co (CNAME to an
+#   AWS ELB "demo-external-api-...us-west-2.elb.amazonaws.com"). Config.kalshi_demo_base's
+#   default is now "https://external-api.demo.kalshi.co/trade-api/v2" (changed from
+#   "https://demo-api.kalshi.co/trade-api/v2") because Kalshi's own docs
+#   (docs.kalshi.com/getting_started/demo_env) state it is "the recommended Trade API root"
+#   for the demo environment. Both hosts remain usable; this is a preference, not a
+#   functional fix.
+#
+# HEADLINE FINDING -- create_order's V1 body/path is DEAD, V2 confirmed live:
+#   POST /portfolio/orders (the brief's originally-assumed create path, with
+#   action="buy"/side="yes"|"no"/yes_price|no_price as integer CENTS) now returns
+#   410 {"error":{"code":"deprecated_v1_order_endpoint","message":"Please switch to the V2
+#   endpoints","details":"https://docs.kalshi.com/api-reference/orders/create-order-v2"}}.
+#   DELETE /portfolio/orders/{id} (the brief's originally-assumed cancel path) is ALSO 410
+#   deprecated_v1_order_endpoint (confirmed via a real DELETE on a nonexistent order id, so
+#   this isn't specific to a particular order -- the whole V1 mutation surface is gone).
+#   GET /portfolio/orders (listing), GET /portfolio/fills, GET /portfolio/positions, and
+#   GET /portfolio/balance are UNCHANGED/still live (all returned normal 200s) -- only the
+#   WRITE surface (create/cancel) was versioned.
+#
+#   The real V2 create surface, POST /portfolio/events/orders, was exercised with
+#   KalshiClient.create_order()'s actual implementation against a real open market
+#   (KXBTC15M-26JUL131515-15). VERBATIM REQUEST BODY sent:
+#     {"ticker":"KXBTC15M-26JUL131515-15","side":"bid","count":"1.00","price":"0.0200",
+#      "time_in_force":"good_till_canceled","self_trade_prevention_type":"taker_at_cross",
+#      "client_order_id":"<uuid4>"}
+#   VERBATIM RESPONSE: HTTP 400 {"error":{"code":"insufficient_balance","message":
+#   "insufficient balance","service":"exchange"}}. This is proof the body SHAPE is accepted
+#   (Kalshi validates/parses the request schema before checking balance -- a malformed body
+#   would 400 with a schema/validation error, not "insufficient_balance"); the only reason
+#   the order didn't rest/fill is the demo account's $0 balance (see "residual gap" below).
+#   The real V2 cancel surface, DELETE /portfolio/events/orders/{id}, was exercised against a
+#   fake order id and returned a normal 404 {"error":{"code":"not_found","message":
+#   "not found"}} (route exists and validates the id) rather than the 410 seen on the old path.
+#
+#   kalshi.py's create_order()/cancel_order() are now adapted to POST/DELETE
+#   /portfolio/events/orders(/{id}) with the V2 body: side "bid" (buy YES) or "ask" (sell
+#   YES) -- there is no separate "no" book side, so buying NO is expressed as selling YES at
+#   the complementary price (100 - price_cents), matching the 100-minus convention already
+#   used elsewhere (get_quote, parse_fill, parse_print) for yes/no complements; count/price
+#   are fixed-point STRINGS ("1.00" / "0.0200"), not ints. time_in_force is hardcoded to
+#   "good_till_canceled" and self_trade_prevention_type to "taker_at_cross" (both required by
+#   V2, neither present in the brief's original 5-arg create_order() signature, which is
+#   unchanged) as the closest match to the original V1 body's implicit "rest until
+#   canceled/filled, no special self-trade handling" semantics.
+#
+# RESIDUAL GAP (disclosed, not swept under the rug): the demo account's balance is $0
+#   (GET /portfolio/balance -> {"balance": 0, "balance_breakdown": [{"balance": "0.0000",
+#   "exchange_index": 0}], "balance_dollars": "0.0000", "portfolio_value": 0, "updated_ts":
+#   <epoch>}), and it has NO prior orders/fills/positions (GET /portfolio/orders ->
+#   {"cursor": "", "orders": []}; GET /portfolio/fills -> {"cursor": "", "fills": []};
+#   GET /portfolio/positions -> {"cursor": "", "event_positions": [], "market_positions": []}
+#   -- note this positions wrapper uses "event_positions"/"market_positions", not a bare
+#   "positions" key). Kalshi's demo environment does NOT support funding via the API --
+#   funding requires a browser flow (a published test debit card, e.g. "4000 0566 5566 5556",
+#   or Plaid/Google Pay sandbox credentials) at demo.kalshi.co. Entering financial/card
+#   details into any web form -- even a published test number with no real value -- is an
+#   action this agent will not perform under its operating rules, so the brief's Step 5
+#   sequence (place a resting far-from-touch order, observe it in get_orders, cancel it, then
+#   place a crossing order to capture a real fill) could NOT be completed end-to-end.
+#   CONSEQUENCE: parse_fill()'s field adaptation below (outcome_side over deprecated "side",
+#   direct no_price_dollars read, fill_id/trade_id and created_time/ts fallbacks) and
+#   get_orders()'s individual order-object field names are adapted from Kalshi's V2 API docs
+#   (docs.kalshi.com/api-reference/portfolio/get-fills, .../get-orders) -- NOT independently
+#   observed on a real fill/order, since none exist on this account. All fallbacks are
+#   defensive (prefer the new field, fall back to the old/bare name), matching this file's
+#   established "_dollars"/"_fp" migration-tolerance pattern, specifically so that if the
+#   docs are wrong in some detail, parsing degrades gracefully rather than KeyErrors.
+#   ACTION NEEDED before this is fully trusted for real live trading: a human funds the demo
+#   account once (2-minute browser flow, ~$1 of fake money is plenty for 1-contract test
+#   orders), then re-run the Step 5 sequence to capture a real resting-order shape and a real
+#   fill and confirm/correct parse_fill() and get_orders()'s per-object field names against
+#   reality rather than docs.
+#
+# Raw balance response (credentials/PII-free, safe to keep here):
+#   {"balance": 0, "balance_breakdown": [{"balance": "0.0000", "exchange_index": 0}],
+#    "balance_dollars": "0.0000", "portfolio_value": 0, "updated_ts": 1783969166}

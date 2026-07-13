@@ -24,7 +24,12 @@ class Config:
     models_dir: str = "models"
     killswitch_path: str = "KILLSWITCH"
     kalshi_base: str = "https://api.elections.kalshi.com/trade-api/v2"
-    kalshi_demo_base: str = "https://demo-api.kalshi.co/trade-api/v2"
+    # Live-verified 2026-07-13 (see config.toml discovery notes): BOTH this host and the
+    # previously-recorded alternative (demo-api.kalshi.co) are live and return identical,
+    # authenticated responses for the same demo account. external-api.demo.kalshi.co is used as
+    # the default because Kalshi's own docs (docs.kalshi.com/getting_started/demo_env) state it
+    # is "the recommended Trade API root" for the demo environment.
+    kalshi_demo_base: str = "https://external-api.demo.kalshi.co/trade-api/v2"
     gate_passed: bool = False
     kalshi_key_id: str = ""
     kalshi_private_key_path: str = ""

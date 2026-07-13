@@ -129,3 +129,97 @@ def test_parse_print_falls_back_to_bare_price_and_count_fields():
     row = parse_print({"trade_id": "y", "ticker": "M1", "created_time": "2026-07-13T10:31:05Z",
                        "yes_price": "0.47", "count": "12", "taker_side": "no"})
     assert row == ("y", "M1", 1783938665, 47, 12, "no")
+
+def test_cancel_and_get_orders_paths():
+    # Live-verified 2026-07-13 against the demo API (see config.toml discovery notes): DELETE
+    # /portfolio/orders/{id} (the brief's originally-assumed cancel path) is deprecated (410
+    # deprecated_v1_order_endpoint, same family as create_order's deprecation below) -- the real
+    # cancel path is DELETE /portfolio/events/orders/{id}. GET /portfolio/orders (listing) is
+    # UNCHANGED and confirmed live-still-valid (200, not deprecated).
+    key = _key()
+    seen = []
+    def handler(request):
+        seen.append((request.method, request.url.path))
+        if request.method == "DELETE":
+            return httpx.Response(200, json={"order_id": "o1", "status": "canceled"})
+        return httpx.Response(200, json={"orders": []})
+    kc = _client_with(handler, key)
+    kc.cancel_order("o1")
+    kc.get_orders(ticker="M1", status="resting")
+    assert ("DELETE", "/trade-api/v2/portfolio/events/orders/o1") in seen
+    assert any(p == "/trade-api/v2/portfolio/orders" and m == "GET" for m, p in seen)
+
+def test_create_order_v2_path_and_body_buy_yes():
+    # Live-verified 2026-07-13 against the demo API: POST /portfolio/orders (the brief's
+    # originally-assumed create path/body -- action="buy"/side="yes"|"no", yes_price/no_price
+    # integer cents) is DEAD: it now 410s with {"error":{"code":"deprecated_v1_order_endpoint"}}.
+    # The real, live-confirmed create surface is POST /portfolio/events/orders with a "V2" body:
+    # side is "bid"(buy yes)/"ask"(sell yes -- there is no separate "no" side), count/price are
+    # fixed-point STRINGS (not ints). Confirmed schema-valid live: this exact shape against a
+    # real open KXBTC15M demo market returned 400 insufficient_balance (Kalshi validates the
+    # body before checking balance) -- NOT a validation/shape error. See config.toml.
+    key = _key()
+    seen = []
+    def handler(request):
+        seen.append((request.method, request.url.path, request.content))
+        return httpx.Response(201, json={"order_id": "o1", "fill_count": "0.00",
+                                         "remaining_count": "1.00", "ts_ms": 1783969302000})
+    kc = _client_with(handler, key)
+    out = kc.create_order("M1", "yes", 1, 2, "cid-1")
+    assert out["order_id"] == "o1"
+    method, path, content = seen[0]
+    assert (method, path) == ("POST", "/trade-api/v2/portfolio/events/orders")
+    import json
+    body = json.loads(content)
+    assert body == {"ticker": "M1", "side": "bid", "count": "1.00", "price": "0.0200",
+                     "time_in_force": "good_till_canceled",
+                     "self_trade_prevention_type": "taker_at_cross",
+                     "client_order_id": "cid-1"}
+
+def test_create_order_buy_no_maps_to_ask_with_complement_price():
+    # buy NO @ 42c has no direct V2 representation (no "no" book side) -- it is placed as an
+    # ask (sell YES) at the complementary price, matching parse_fill's/get_quote's existing
+    # 100-minus-price convention used elsewhere for yes/no complements.
+    key = _key()
+    seen = []
+    def handler(request):
+        seen.append(request.content)
+        return httpx.Response(201, json={"order_id": "o2"})
+    kc = _client_with(handler, key)
+    kc.create_order("M1", "no", 5, 42, "cid-2")
+    import json
+    body = json.loads(seen[0])
+    assert body["side"] == "ask"
+    assert body["price"] == "0.5800"   # 100 - 42 = 58c
+    assert body["count"] == "5.00"
+
+def test_parse_fill_no_side_price_complement():
+    f = {"order_id": "o1", "trade_id": "t9", "ticker": "M1", "side": "no",
+         "count": "7", "yes_price_dollars": "0.42", "created_time": "2026-07-13T10:31:05Z",
+         "is_taker": False}
+    from btc_edge.kalshi import parse_fill
+    out = parse_fill(f)
+    assert out["kalshi_order_id"] == "o1" and out["side"] == "no"
+    assert out["price_cents"] == 58        # 100 - 42: our NO cost
+    assert out["count"] == 7 and out["is_taker"] is False
+
+def test_parse_fill_prefers_outcome_side_and_direct_no_price():
+    # V2 docs (docs.kalshi.com/api-reference/portfolio/get-fills, NOT independently observed on
+    # a live fill -- the demo account has $0 balance, see config.toml "residual gap" note):
+    # "side" is deprecated in favor of "outcome_side" (yes/no), and fills carry BOTH
+    # yes_price_dollars and no_price_dollars (like trade prints do), so a NO-side fill's cost
+    # should be read directly from no_price_dollars rather than always complementing yes_price.
+    from btc_edge.kalshi import parse_fill
+    f = {"order_id": "o5", "trade_id": "t5", "ticker": "M1", "outcome_side": "no",
+         "count_fp": "3.00", "yes_price_dollars": "0.41", "no_price_dollars": "0.59",
+         "created_time": "2026-07-13T10:31:05Z", "is_taker": True}
+    out = parse_fill(f)
+    assert out["side"] == "no" and out["price_cents"] == 59 and out["count"] == 3
+
+def test_parse_fill_uses_fill_id_and_ts_fallback_when_legacy_fields_absent():
+    from btc_edge.kalshi import parse_fill
+    f = {"order_id": "o6", "fill_id": "f6", "ticker": "M1", "outcome_side": "yes",
+         "count_fp": "2.00", "yes_price_dollars": "0.31", "ts": 1783969302,
+         "is_taker": False}
+    out = parse_fill(f)
+    assert out["trade_id"] == "f6" and out["ts"] == 1783969302 and out["price_cents"] == 31

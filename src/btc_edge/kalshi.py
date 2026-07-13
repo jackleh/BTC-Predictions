@@ -65,6 +65,11 @@ class KalshiClient:
         r.raise_for_status()
         return r.json()
 
+    def _delete(self, path: str) -> dict:
+        r = self._http.delete(path, headers=self._headers("DELETE", path))
+        r.raise_for_status()
+        return r.json()
+
     def get_markets(self, series_ticker=None, status=None, cursor=None, limit=200) -> dict:
         params = {"limit": limit}
         if series_ticker: params["series_ticker"] = series_ticker
@@ -111,21 +116,63 @@ class KalshiClient:
 
     def create_order(self, ticker: str, side: str, count: int, price_cents: int,
                      client_order_id: str) -> dict:
-        # NOT live-verified: KalshiBroker (live mode) is far downstream (Task 11+) and gated behind
-        # gate.passed=true; PaperBroker never calls this. get_quote's live discovery (2026-07-12) found
-        # Kalshi has migrated other endpoints (orderbook, fills, settlements) from integer-cents to
-        # dollar-string ("_dollars", "_fp") fields for subpenny/fractional pricing; docs research (not a
-        # live call, since placing a real order has financial consequences out of scope for discovery)
-        # suggests order creation may have also drifted (single "price" dollar-string field, "bid"/"ask"
-        # sides, possibly a different path) but this is unconfirmed. Re-verify this body shape against a
-        # live/sandbox order before Task 11's KalshiBroker goes live.
-        body = {"ticker": ticker, "action": "buy", "side": side, "count": count,
-                "type": "limit", "client_order_id": client_order_id,
-                ("yes_price" if side == "yes" else "no_price"): price_cents}
-        return self._post("/portfolio/orders", body)
+        # LIVE-VERIFIED 2026-07-13 against the demo API (see config.toml discovery notes; this
+        # closes the oldest open item in the project). The previously-assumed V1 body (POST
+        # /portfolio/orders, action="buy"/side="yes"|"no", yes_price/no_price as integer CENTS)
+        # is DEAD: POSTing it now returns 410 {"error":{"code":"deprecated_v1_order_endpoint",
+        # "details":"https://docs.kalshi.com/api-reference/orders/create-order-v2"}}. The real,
+        # live-confirmed create surface is POST /portfolio/events/orders with a "V2" body: "side"
+        # is "bid" (buy YES) or "ask" (sell YES) -- there is no separate NO side, so buying NO is
+        # expressed as selling YES at the complementary price (same 100-minus convention already
+        # used by get_quote/parse_fill for yes/no complements); "count"/"price" are fixed-point
+        # STRINGS, not ints. Confirmed schema-valid live: this exact shape against a real open
+        # KXBTC15M demo market returned 400 {"error":{"code":"insufficient_balance"}} -- Kalshi
+        # validates the request body BEFORE checking balance, so this is proof the shape is
+        # accepted, not a body-shape error. Full order-lifecycle verification (a resting order's
+        # exact shape, a real fill) is BLOCKED on funding the demo account: Kalshi only supports
+        # demo funding via a browser payment/KYC flow (test debit card or Plaid sandbox login),
+        # and entering financial/card details into any form -- test or real -- is an action this
+        # agent will not perform. See config.toml "residual gap" note; re-run once funded.
+        v2_side = "bid" if side == "yes" else "ask"
+        v2_price_cents = price_cents if side == "yes" else 100 - price_cents
+        body = {"ticker": ticker, "side": v2_side, "count": f"{count:.2f}",
+                "price": f"{(Decimal(v2_price_cents) / 100):.4f}",
+                "time_in_force": "good_till_canceled",
+                "self_trade_prevention_type": "taker_at_cross",
+                "client_order_id": client_order_id}
+        return self._post("/portfolio/events/orders", body)
 
     def get_balance(self) -> int:
         return int(self._get("/portfolio/balance")["balance"])
+
+    def cancel_order(self, order_id: str) -> dict:
+        # Live-verified 2026-07-13: DELETE /portfolio/orders/{id} (the brief's originally-
+        # assumed cancel path) is ALSO deprecated (410 deprecated_v1_order_endpoint, same family
+        # as create_order above). The live V2 cancel path is DELETE /portfolio/events/orders/{id}
+        # -- confirmed via a real DELETE against a nonexistent order id, which returned a normal
+        # 404 {"error":{"code":"not_found"}} (route exists/validates) rather than the 410.
+        return self._delete(f"/portfolio/events/orders/{order_id}")
+
+    def get_orders(self, ticker: str | None = None, status: str | None = None) -> dict:
+        # Live-verified 2026-07-13: unlike POST/DELETE above, GET /portfolio/orders is UNCHANGED
+        # (200 {"cursor": "", "orders": [...]}, not deprecated). Individual order object field
+        # names (outcome_side/book_side, yes_price_dollars/no_price_dollars, *_count_fp) were not
+        # independently observed live -- the demo account has no orders (see get_balance note) --
+        # and are left as raw dicts (untyped return) rather than guessed at.
+        params = {}
+        if ticker: params["ticker"] = ticker
+        if status: params["status"] = status
+        return self._get("/portfolio/orders", params)
+
+    def get_fills(self, ticker: str | None = None, min_ts: int | None = None,
+                  limit: int = 100) -> dict:
+        params = {"limit": limit}
+        if ticker: params["ticker"] = ticker
+        if min_ts: params["min_ts"] = min_ts
+        return self._get("/portfolio/fills", params)
+
+    def get_positions(self) -> dict:
+        return self._get("/portfolio/positions")
 
 def parse_print(t: dict) -> tuple:
     """One /markets/trades trade dict -> (trade_id, ticker, ts, yes_price_cents, count,
@@ -150,6 +197,41 @@ def parse_print(t: dict) -> tuple:
     count = _fp_to_int(t.get("count_fp", t.get("count", 0)))
     return (str(t["trade_id"]), t["ticker"], to_epoch(t["created_time"]),
             price, count, t.get("taker_side"))
+
+def parse_fill(f: dict) -> dict:
+    """One /portfolio/fills fill dict -> {"kalshi_order_id", "trade_id", "ticker", "side",
+    "count", "price_cents", "ts", "is_taker"}.
+
+    side is OUR side ("yes"/"no"). price_cents is the price WE paid for OUR side in integer
+    cents.
+
+    GET /portfolio/fills' path/wrapper key ({"cursor": ..., "fills": [...]}) was live-verified
+    2026-07-13 against the demo API as unchanged/not-deprecated (see config.toml). The FIELDS
+    inside an individual fill object below are adapted from Kalshi's V2 docs
+    (docs.kalshi.com/api-reference/portfolio/get-fills) -- NOT independently observed on a real
+    fill, since the demo account has $0 balance and funding it requires a browser card/KYC flow
+    this agent will not perform (see config.toml "residual gap" note; re-verify once funded):
+    "side" is documented deprecated in favor of "outcome_side" (we prefer outcome_side, falling
+    back to "side" for compatibility, mirroring parse_print's fallback style); fills carry BOTH
+    yes_price_dollars and no_price_dollars (like trade prints), so a NO-side fill's cost is read
+    directly from no_price_dollars when present, falling back to the 100-minus-yes_price
+    complement otherwise (still tolerant of a bare int-cents "yes_price" fallback like
+    parse_print); "trade_id" may be a legacy alias for a newer "fill_id" field, and "created_time"
+    for a legacy "ts" -- both read defensively. "count_fp" is the live count field ("count" kept
+    as a fallback, same "_dollars"/"_fp" migration pattern seen everywhere else in this module)."""
+    from .backfill import to_epoch
+    side = f.get("outcome_side", f.get("side"))
+    if side == "no" and "no_price_dollars" in f:
+        price_cents = _dollars_to_cents(f["no_price_dollars"])
+    else:
+        yp = f.get("yes_price_dollars", f.get("yes_price"))
+        yes_price_cents = _dollars_to_cents(yp) if isinstance(yp, str) else int(yp)
+        price_cents = yes_price_cents if side == "yes" else 100 - yes_price_cents
+    return {"kalshi_order_id": f["order_id"], "trade_id": f.get("fill_id", f.get("trade_id")),
+            "ticker": f["ticker"], "side": side,
+            "count": _fp_to_int(f.get("count_fp", f.get("count", 0))),
+            "price_cents": price_cents,
+            "ts": to_epoch(f.get("created_time", f.get("ts"))), "is_taker": f["is_taker"]}
 
 def from_config(cfg) -> KalshiClient:
     pem = None

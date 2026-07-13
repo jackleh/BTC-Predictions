@@ -104,6 +104,21 @@
     </table>
 </div>
 
+<div class="panel" id="minuteBrierPanel" style="display: none;">
+    <p class="label">Minute Brier (Minutes Since Prediction Mark)</p>
+    <table>
+        <thead>
+            <tr>
+                <th>Minute</th>
+                <th>Samples (n)</th>
+                <th>Brier</th>
+            </tr>
+        </thead>
+        <tbody id="minuteBrierBody">
+        </tbody>
+    </table>
+</div>
+
 <div class="panel">
     <p class="label">Daily P&L</p>
     <table>
@@ -178,6 +193,20 @@ async function loadRecords() {
                 calibrationHtml += `<tr><td>${loPercent}% - ${hiPercent}%</td><td>${bin.n}</td><td>${pMean}%</td><td>${yRate}%</td></tr>`;
             }
             document.getElementById('calibrationBody').innerHTML = calibrationHtml;
+        }
+
+        // Update minute Brier (render only when the payload carries it non-null)
+        if (data.minute_brier) {
+            const mb = data.minute_brier;
+            let mbHtml = '';
+            const minutes = Object.keys(mb.by_minute).map(Number).sort((a, b) => a - b);
+            for (const m of minutes) {
+                const bucket = mb.by_minute[String(m)];
+                mbHtml += `<tr><td>${m}</td><td>${bucket.n}</td><td>${bucket.brier.toFixed(5)}</td></tr>`;
+            }
+            mbHtml += `<tr><td><strong>Overall</strong></td><td>—</td><td><strong>${mb.overall.toFixed(5)}</strong></td></tr>`;
+            document.getElementById('minuteBrierBody').innerHTML = mbHtml;
+            document.getElementById('minuteBrierPanel').style.display = '';
         }
 
         // Update daily P&L

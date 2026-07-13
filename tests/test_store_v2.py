@@ -11,6 +11,8 @@ def test_quote_gains_qty_fields_roundtrip(tmp_path):
     assert (row["yes_bid_qty"], row["no_bid_qty"]) == (250, 90)
     store.insert_quote(conn, store.Quote("M1", 101, 48, 52, 46, 54))  # defaults OK
     assert conn.execute("SELECT COUNT(*) c FROM quotes").fetchone()["c"] == 2
+    row2 = conn.execute("SELECT * FROM quotes WHERE ts=101").fetchone()
+    assert (row2["yes_bid_qty"], row2["no_bid_qty"]) == (0, 0)
 
 def test_migration_idempotent_on_existing_db(tmp_path):
     p = str(tmp_path / "t.db")
@@ -35,6 +37,16 @@ def test_paper_order_lifecycle(tmp_path):
                                     price_cents=53, contracts=5, placed_ts=1100)
     store.cancel_paper_order(conn, oid2, 1130)
     assert store.open_paper_orders(conn) == []
+
+def test_record_order_fill_clamps_overshoot(tmp_path):
+    conn = _conn(tmp_path)
+    oid = store.insert_paper_order(conn, prediction_id=1, ticker="M1", side="yes",
+                                   price_cents=47, contracts=10, placed_ts=1000)
+    store.record_order_fill(conn, oid, 4, 1030)
+    store.record_order_fill(conn, oid, 8, 1060)  # 4+8=12 must clamp to 10
+    row = conn.execute("SELECT filled_contracts, status FROM paper_orders WHERE id=?",
+                       (oid,)).fetchone()
+    assert (row["filled_contracts"], row["status"]) == (10, "filled")
 
 def test_trade_prints_dedupe_and_since(tmp_path):
     conn = _conn(tmp_path)

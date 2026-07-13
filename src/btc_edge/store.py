@@ -156,7 +156,7 @@ def cancel_paper_order(conn, order_id: int, ts: int) -> None:
     conn.commit()
 
 def record_order_fill(conn, order_id: int, add_contracts: int, ts: int) -> None:
-    conn.execute("UPDATE paper_orders SET filled_contracts = filled_contracts + ? "
+    conn.execute("UPDATE paper_orders SET filled_contracts = MIN(filled_contracts + ?, contracts) "
                  "WHERE id=? AND status='open'", (add_contracts, order_id))
     conn.execute("""UPDATE paper_orders SET status='filled', closed_ts=?
                     WHERE id=? AND status='open' AND filled_contracts >= contracts""",

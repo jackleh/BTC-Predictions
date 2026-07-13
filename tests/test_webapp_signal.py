@@ -9,12 +9,16 @@ FIXED_NOW = 1_800_000_000
 TICKER = "KXBTC15M-26JUL13TEST"
 
 
-def _make_app(tmp_path, *, close_ts, quote_ts, p_up, decided, created_ts, reason=None):
+def _make_app(tmp_path, *, close_ts, quote_ts, p_up, decided, created_ts, reason=None,
+             with_quote=True):
     """Seed a tmp DB with a market/quote/prediction triple and return a wired app.
 
     open_ts is derived from close_ts using the default horizon (15 min = 900s), and
     the prediction's mark_ts is pinned to that open_ts (interval-open consistency,
     per the brief's Step 1 fixture note).
+
+    with_quote=False skips seeding a quotes row entirely, for the "no quotes row for
+    the ticker" staleness case.
     """
     db = str(tmp_path / "t.db")
     conn = store.connect(db)
@@ -22,9 +26,10 @@ def _make_app(tmp_path, *, close_ts, quote_ts, p_up, decided, created_ts, reason
     store.upsert_kalshi_market(
         conn, ticker=TICKER, series="KXBTC15M", open_ts=open_ts, close_ts=close_ts,
         strike=118250.5, result=None, raw_json="{}")
-    store.insert_quote(conn, store.Quote(
-        ticker=TICKER, ts=quote_ts, yes_bid=47, yes_ask=48, no_bid=52, no_ask=53,
-        yes_bid_qty=250, no_bid_qty=90))
+    if with_quote:
+        store.insert_quote(conn, store.Quote(
+            ticker=TICKER, ts=quote_ts, yes_bid=47, yes_ask=48, no_bid=52, no_ask=53,
+            yes_bid_qty=250, no_bid_qty=90))
     # Raw INSERT (not store.insert_prediction) because that helper hardcodes
     # created_ts=time.time(); the staleness fixtures need a controlled created_ts.
     conn.execute(
@@ -119,3 +124,32 @@ def test_signal_reports_gate_and_mode(tmp_path):
     c = _fresh_app(tmp_path).test_client()
     body = c.get("/api/signal?bankroll=1000&fraction=0.25&flat=50").get_json()
     assert body["gate"] == {"passed": False, "mode": "paper"}
+
+
+def test_signal_stale_when_market_interval_already_closed(tmp_path):
+    # Prediction and quote are both fresh by age (created/quoted 10s ago, well under
+    # the 60s staleness threshold), but the market's own interval has already ended
+    # (now >= close_ts) -- must still report stale.
+    app = _make_app(
+        tmp_path, close_ts=FIXED_NOW - 10, quote_ts=FIXED_NOW - 10,
+        p_up=0.40, decided="rest_no", created_ts=FIXED_NOW - 10)
+    c = app.test_client()
+    r = c.get("/api/signal?bankroll=1000&fraction=0.25&flat=50")
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["stale"] is True
+    assert "signal" not in body
+
+
+def test_signal_stale_when_no_quote_row_for_ticker(tmp_path):
+    # Prediction and market are both fresh, but no quotes row exists at all for the
+    # ticker -- must still report stale rather than crashing on a None quote.
+    app = _make_app(
+        tmp_path, close_ts=FIXED_NOW + 540, quote_ts=FIXED_NOW - 10,
+        p_up=0.40, decided="rest_no", created_ts=FIXED_NOW - 10, with_quote=False)
+    c = app.test_client()
+    r = c.get("/api/signal?bankroll=1000&fraction=0.25&flat=50")
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["stale"] is True
+    assert "signal" not in body

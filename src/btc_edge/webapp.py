@@ -1,3 +1,5 @@
+import json
+import os
 import time
 
 import flask
@@ -60,6 +62,15 @@ def create_app(cfg, now_fn=time.time):
     def api_signal():
         """Live signal: newest quote-loop prediction + quote, Kelly-sized both ways."""
         return flask.jsonify(_build_signal(_db(), cfg, now_fn()))
+
+    @app.route("/api/ledger")
+    def api_ledger():
+        """Per-trade ledger exported by `btc-edge export-ledger`, or 404 if absent."""
+        path = os.path.join(cfg.models_dir, "ledger.json")
+        if not os.path.exists(path):
+            return flask.jsonify({"error": "ledger not generated"}), 404
+        with open(path) as f:
+            return flask.jsonify(json.load(f))
 
     return app
 

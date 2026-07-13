@@ -5,6 +5,7 @@ import time
 import flask
 
 from . import decision, fees, report, store
+from .fees import taker_fee_cents
 
 # Picks the newest quote-loop-produced predictions row per the Task 2 brief's data
 # assembly rule (decided already set, or reason marks a recorded-but-not-executed cycle).
@@ -17,6 +18,80 @@ _PREDICTION_SQL = f"""
        OR reason IN ({",".join("?" * len(_REASON_VALUES))})
     ORDER BY id DESC LIMIT 1
 """
+
+
+def _downsample_equity(points, cap=500):
+    """Downsample an [[ts, bankroll_cents], ...] curve to at most `cap` points,
+    always keeping the first and last point."""
+    n = len(points)
+    if n <= cap:
+        return points
+    idx = sorted({round(i * (n - 1) / (cap - 1)) for i in range(cap)})
+    return [points[i] for i in idx]
+
+
+# MIRROR: this is the source-of-truth simulation; templates/results.html's
+# client-side JS re-implements this same algorithm line-parallel (look for the
+# matching "MIRROR" banner there). Keep both in sync when editing either.
+def simulate(records, bankroll_cents, kelly, fraction, flat_cents, fees) -> dict:
+    """Replay `records` (ledger-shaped dicts) sequentially against a compounding
+    (kelly) or fixed (flat) bankroll, pure function (no I/O) per the Task 5 brief.
+
+    fees: "maker" (fee 0) or "taker" (fees.taker_fee_cents(1, price_cents)).
+    Stops early ("busted") if the running bankroll is driven to <=0 (floored to
+    0); kelly sizing can never do this by construction (stake <= fraction *
+    bankroll), but flat sizing is not bankroll-bounded and can.
+    """
+    running = bankroll_cents
+    equity = []
+    wins = 0
+    n_trades = 0
+    busted = False
+    peak = bankroll_cents
+    max_dd = 0.0
+    for rec in records:
+        ts = rec["ts"]
+        price_cents = rec["price_cents"]
+        side = rec["side"]
+        p_hat = rec["p_hat"]
+        won = rec["won"]
+        fee = 0 if fees == "maker" else taker_fee_cents(1, price_cents)
+        cost = price_cents + fee
+        p = p_hat if side == "yes" else 1 - p_hat
+        if kelly:
+            contracts = decision.kelly_contracts(p, price_cents, fee, running, fraction)
+        else:
+            contracts = flat_cents // cost if cost > 0 else 0
+        if contracts < 1:
+            equity.append([ts, running])
+            continue
+        pnl = contracts * (100 - cost) if won else -contracts * cost
+        running += pnl
+        n_trades += 1
+        if won:
+            wins += 1
+        if running > peak:
+            peak = running
+        elif peak > 0:
+            max_dd = max(max_dd, (peak - running) / peak)
+        if running <= 0:
+            running = 0
+            busted = True
+            equity.append([ts, running])
+            break
+        equity.append([ts, running])
+
+    hit_rate = wins / n_trades if n_trades else 0.0
+    roi = (running - bankroll_cents) / bankroll_cents if bankroll_cents else 0.0
+    return {
+        "final_bankroll_cents": running,
+        "roi": roi,
+        "max_drawdown_pct": max_dd * 100,
+        "hit_rate": hit_rate,
+        "n_trades": n_trades,
+        "busted": busted,
+        "equity": _downsample_equity(equity),
+    }
 
 
 def create_app(cfg, now_fn=time.time):
@@ -71,6 +146,28 @@ def create_app(cfg, now_fn=time.time):
             return flask.jsonify({"error": "ledger not generated"}), 404
         with open(path) as f:
             return flask.jsonify(json.load(f))
+
+    @app.route("/api/simulate")
+    def api_simulate():
+        """Server-side mirror of the client-side simulator repricing (source of
+        truth for tests, and a no-JS fallback): runs `simulate()` over the
+        exported ledger file, or 404 if it hasn't been generated yet."""
+        path = os.path.join(cfg.models_dir, "ledger.json")
+        if not os.path.exists(path):
+            return flask.jsonify({"error": "ledger not generated"}), 404
+        with open(path) as f:
+            records = json.load(f).get("records", [])
+
+        bankroll_cents = round(float(flask.request.args.get(
+            "bankroll", cfg.bankroll_cents / 100)) * 100)
+        kelly = flask.request.args.get("kelly", "1") not in ("0", "false", "False")
+        fraction = float(flask.request.args.get("fraction", cfg.kelly_fraction))
+        flat_cents = round(float(flask.request.args.get(
+            "flat", cfg.flat_contracts)) * 100)
+        fees_mode = flask.request.args.get("fees", cfg.execution)
+
+        return flask.jsonify(
+            simulate(records, bankroll_cents, kelly, fraction, flat_cents, fees_mode))
 
     @app.route("/api/records")
     def api_records():

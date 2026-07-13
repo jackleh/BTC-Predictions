@@ -43,6 +43,132 @@
     .stat-tile .value.negative {
         color: #ff6b6b;
     }
+
+    .controls {
+        display: flex;
+        gap: 2rem;
+        flex-wrap: wrap;
+        align-items: flex-end;
+    }
+
+    .controls label {
+        display: flex;
+        flex-direction: column;
+        gap: 0.25rem;
+        color: var(--muted);
+        font-size: 0.85rem;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+    }
+
+    .controls label.checkbox-label {
+        flex-direction: row;
+        align-items: center;
+        gap: 0.5rem;
+    }
+
+    .controls input,
+    .controls select {
+        background-color: var(--surface);
+        color: var(--ink);
+        border: 1px solid var(--muted);
+        border-radius: 4px;
+        padding: 0.5rem;
+        font-family: inherit;
+        font-size: 1rem;
+        width: 10rem;
+    }
+
+    .controls input[type="checkbox"] {
+        width: auto;
+    }
+
+    .cta-panel pre {
+        background-color: var(--surface);
+        border: 1px solid var(--muted);
+        border-radius: 4px;
+        padding: 0.75rem 1rem;
+        margin: 0.75rem 0;
+        overflow-x: auto;
+    }
+
+    .chart-wrap {
+        position: relative;
+        height: 300px;
+        width: 100%;
+    }
+
+    #equityChart {
+        width: 100%;
+        height: 100%;
+        display: block;
+    }
+
+    .chart-tooltip {
+        position: absolute;
+        display: none;
+        pointer-events: none;
+        background-color: var(--panel-bg);
+        border: 1px solid var(--muted);
+        border-radius: 4px;
+        padding: 0.35rem 0.6rem;
+        font-family: 'Courier New', 'Monaco', monospace;
+        font-size: 12px;
+        color: var(--ink);
+        white-space: nowrap;
+        z-index: 5;
+    }
+
+    .caveats ul {
+        list-style: none;
+        margin-top: 0.5rem;
+    }
+
+    .caveats li {
+        margin-bottom: 0.85rem;
+        color: var(--ink);
+        font-size: 0.9rem;
+        line-height: 1.5;
+    }
+
+    .caveats li strong {
+        color: var(--muted);
+        text-transform: uppercase;
+        letter-spacing: 0.03em;
+        font-size: 0.75rem;
+        display: block;
+        margin-bottom: 0.15rem;
+    }
+
+    .badge {
+        display: inline-block;
+        padding: 0.15rem 0.6rem;
+        border-radius: 3px;
+        font-size: 0.85rem;
+        font-weight: bold;
+    }
+
+    .badge.busted {
+        background-color: #3a2020;
+        color: #ff9a9a;
+    }
+
+    .badge.ok {
+        background-color: #1f3a24;
+        color: #90ee90;
+    }
+
+    @media (prefers-color-scheme: light) {
+        .badge.busted {
+            background-color: #fde8e8;
+            color: #922b21;
+        }
+
+        .badge.ok {
+            background-color: #e8f5e9;
+            color: #2e7d32;
+        }
+    }
 </style>
 
 <div class="stats-grid" id="statsGrid">
@@ -132,6 +258,120 @@
             <tr><td colspan="2">—</td></tr>
         </tbody>
     </table>
+</div>
+
+<h2>Simulator</h2>
+
+<div class="panel cta-panel" id="ledgerCta" style="display: none;">
+    <p class="label">No ledger yet</p>
+    <p>Historical simulation replays an exported trade ledger. Generate one with:</p>
+    <pre><code>uv run btc-edge export-ledger</code></pre>
+    <p>Then reload this page.</p>
+</div>
+
+<div id="simulatorSection" style="display: none;">
+    <div class="panel">
+        <p class="label">Controls</p>
+        <div class="controls">
+            <label>Bankroll ($)
+                <input type="number" id="simBankroll" min="0" step="1" value="1000">
+            </label>
+            <label class="checkbox-label">
+                <input type="checkbox" id="simKelly" checked> Kelly sizing (compounding)
+            </label>
+            <label>Kelly fraction
+                <input type="number" id="simFraction" min="0" max="1" step="0.05" value="0.25">
+            </label>
+            <label>Flat stake ($)
+                <input type="number" id="simFlat" min="0" step="1" value="50">
+            </label>
+            <label>Fees
+                <select id="simFees">
+                    <option value="maker">Maker (0&cent; fee)</option>
+                    <option value="taker">Taker (real fee)</option>
+                </select>
+            </label>
+        </div>
+    </div>
+
+    <div class="stats-grid">
+        <div class="stat-tile">
+            <div class="label">Final Bankroll</div>
+            <div class="value" id="simFinalBankroll">—</div>
+        </div>
+        <div class="stat-tile">
+            <div class="label">ROI</div>
+            <div class="value" id="simRoi">—</div>
+        </div>
+        <div class="stat-tile">
+            <div class="label">Max Drawdown</div>
+            <div class="value" id="simMaxDrawdown">—</div>
+        </div>
+        <div class="stat-tile">
+            <div class="label">Hit Rate</div>
+            <div class="value" id="simHitRate">—</div>
+        </div>
+        <div class="stat-tile">
+            <div class="label">Trades</div>
+            <div class="value" id="simTrades">—</div>
+        </div>
+        <div class="stat-tile">
+            <div class="label">Status</div>
+            <div class="value" id="simStatus">—</div>
+        </div>
+    </div>
+
+    <div class="panel">
+        <p class="label">Equity curve — simulated bankroll</p>
+        <div class="chart-wrap">
+            <canvas id="equityChart"></canvas>
+            <div class="chart-tooltip" id="equityTooltip"></div>
+        </div>
+    </div>
+
+    <div class="panel caveats">
+        <p class="label">Read before you trust this number</p>
+        <ul>
+            <li>
+                <strong>Candle-fill optimism</strong>
+                Digging into <em>why</em> the fill rate was so high (99.8%, essentially zero
+                counterfactual P&amp;L left on the table by unfilled orders) showed this isn't
+                a logic bug: Kalshi's 1-minute candle width on <code>KXBTC15M</code> has a
+                median of 12&cent; (mean 14.5&cent;) on a genuinely volatile underlying, so a
+                maker order resting 1&cent; inside the touch is very likely triggered by
+                <em>some</em> trade within the next minute — but replay's candle-fill rule only
+                checks whether price <em>traded through</em> the order, not whether a real
+                counterparty was willing to trade the <em>full size</em> at that exact price
+                against <em>this</em> order specifically. In other words:
+                <strong>replay's pessimistic-by-construction fill rule is still too generous to
+                measure real adverse selection</strong> — the honest test needs Kalshi's actual
+                trade prints, which only exist once orders are genuinely resting live.
+            </li>
+            <li>
+                <strong>Past &ne; promise</strong>
+                This replays real historical ledger records under counterfactual bankroll/Kelly
+                parameters you control — it is a backtest, not a forecast. Past performance does
+                not indicate future results, and the sizing math here is identical to (not an
+                improvement over) what actually happened.
+            </li>
+            <li>
+                <strong>Checkpoint verdict: formal NO-GO</strong>
+                Combined maker replay P&amp;L was +$4,412.95 over 1,049 trades (56.6% win rate),
+                but <code>brier_model</code> (0.23676) was not better than <code>brier_market</code>
+                (0.23125) — fails the second spec criterion (both required). Deployed paper-only
+                anyway to gather the honest, print-based Track B evidence replay's fill model
+                can't provide; the live-money gate is unchanged by this decision.
+            </li>
+        </ul>
+    </div>
+
+    <noscript>
+        <div class="panel">
+            JavaScript is disabled — this simulator re-prices in-browser. The same math is
+            available server-side at
+            <code>/api/simulate?bankroll=&amp;kelly=&amp;fraction=&amp;flat=&amp;fees=</code>.
+        </div>
+    </noscript>
 </div>
 
 <script>
@@ -229,5 +469,393 @@ async function loadRecords() {
 
 // Load records on page load
 loadRecords();
+</script>
+
+<script>
+// ---------------------------------------------------------------------------
+// MIRROR: this is a line-parallel port of `simulate()` / `_downsample_equity()`
+// / `decision.kelly_contracts()` / `fees.taker_fee_cents()` in
+// src/btc_edge/webapp.py (and decision.py/fees.py). Keep both in sync when
+// editing either — /api/simulate is the tested source of truth (see
+// tests/test_webapp_simulate.py); this is the same algorithm run client-side
+// so the chart re-prices instantly as controls change, MLB-Predictions-style.
+(function () {
+    "use strict";
+
+    function takerFeeCents(contracts, priceCents) {
+        if (contracts <= 0) return 0;
+        const p = priceCents / 100;
+        return Math.ceil(0.07 * contracts * p * (1 - p) * 100 - 1e-9);
+    }
+
+    function kellyContracts(pWin, priceCents, fee1, bankrollCents, fraction) {
+        const cost = priceCents + fee1;
+        if (cost <= 0 || cost >= 100) return 0;
+        const b = (100 - cost) / cost;
+        const fStar = (pWin * b - (1 - pWin)) / b;
+        if (fStar <= 0) return 0;
+        return Math.floor((fStar * fraction * bankrollCents) / cost);
+    }
+
+    function downsampleEquity(points, cap) {
+        cap = cap || 500;
+        const n = points.length;
+        if (n <= cap) return points;
+        const idxSet = new Set();
+        for (let i = 0; i < cap; i++) {
+            idxSet.add(Math.round((i * (n - 1)) / (cap - 1)));
+        }
+        const idx = Array.from(idxSet).sort((a, b) => a - b);
+        return idx.map((i) => points[i]);
+    }
+
+    function simulate(records, bankrollCents, kelly, fraction, flatCents, fees) {
+        let running = bankrollCents;
+        const equity = [];
+        let wins = 0;
+        let nTrades = 0;
+        let busted = false;
+        let peak = bankrollCents;
+        let maxDd = 0.0;
+        for (const rec of records) {
+            const ts = rec.ts;
+            const priceCents = rec.price_cents;
+            const side = rec.side;
+            const pHat = rec.p_hat;
+            const won = rec.won;
+            const fee = fees === "maker" ? 0 : takerFeeCents(1, priceCents);
+            const cost = priceCents + fee;
+            const p = side === "yes" ? pHat : 1 - pHat;
+            let contracts;
+            if (kelly) {
+                contracts = kellyContracts(p, priceCents, fee, running, fraction);
+            } else {
+                contracts = cost > 0 ? Math.floor(flatCents / cost) : 0;
+            }
+            if (contracts < 1) {
+                equity.push([ts, running]);
+                continue;
+            }
+            const pnl = won ? contracts * (100 - cost) : -contracts * cost;
+            running += pnl;
+            nTrades += 1;
+            if (won) wins += 1;
+            if (running > peak) {
+                peak = running;
+            } else if (peak > 0) {
+                maxDd = Math.max(maxDd, (peak - running) / peak);
+            }
+            if (running <= 0) {
+                running = 0;
+                busted = true;
+                equity.push([ts, running]);
+                break;
+            }
+            equity.push([ts, running]);
+        }
+        const hitRate = nTrades ? wins / nTrades : 0.0;
+        const roi = bankrollCents ? (running - bankrollCents) / bankrollCents : 0.0;
+        return {
+            final_bankroll_cents: running,
+            roi: roi,
+            max_drawdown_pct: maxDd * 100,
+            hit_rate: hitRate,
+            n_trades: nTrades,
+            busted: busted,
+            equity: downsampleEquity(equity),
+        };
+    }
+    // --- end mirror ---
+
+    const STORAGE_PREFIX = "btc-edge:sim:";
+    const bankrollInput = document.getElementById("simBankroll");
+    const kellyInput = document.getElementById("simKelly");
+    const fractionInput = document.getElementById("simFraction");
+    const flatInput = document.getElementById("simFlat");
+    const feesInput = document.getElementById("simFees");
+    const canvas = document.getElementById("equityChart");
+    const tooltip = document.getElementById("equityTooltip");
+
+    let ledgerRecords = null;
+    let chartState = null;
+
+    function loadPersisted() {
+        const get = (k) => localStorage.getItem(STORAGE_PREFIX + k);
+        if (get("bankroll") !== null) bankrollInput.value = get("bankroll");
+        if (get("kelly") !== null) kellyInput.checked = get("kelly") === "1";
+        if (get("fraction") !== null) fractionInput.value = get("fraction");
+        if (get("flat") !== null) flatInput.value = get("flat");
+        if (get("fees") !== null) feesInput.value = get("fees");
+    }
+
+    function persist() {
+        localStorage.setItem(STORAGE_PREFIX + "bankroll", bankrollInput.value);
+        localStorage.setItem(STORAGE_PREFIX + "kelly", kellyInput.checked ? "1" : "0");
+        localStorage.setItem(STORAGE_PREFIX + "fraction", fractionInput.value);
+        localStorage.setItem(STORAGE_PREFIX + "flat", flatInput.value);
+        localStorage.setItem(STORAGE_PREFIX + "fees", feesInput.value);
+    }
+
+    function fmtUsd(cents) {
+        const sign = cents < 0 ? "-" : "";
+        return sign + "$" + Math.abs(cents / 100).toFixed(2);
+    }
+
+    function fmtDate(ts) {
+        const d = new Date(ts * 1000);
+        return d.toLocaleString(undefined, {
+            month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
+        });
+    }
+
+    function renderStats(result, bankrollCents) {
+        const finalEl = document.getElementById("simFinalBankroll");
+        finalEl.textContent = fmtUsd(result.final_bankroll_cents);
+        finalEl.className = "value " + (result.final_bankroll_cents >= bankrollCents ? "positive" : "negative");
+
+        const roiEl = document.getElementById("simRoi");
+        roiEl.textContent = (result.roi * 100).toFixed(1) + "%";
+        roiEl.className = "value " + (result.roi >= 0 ? "positive" : "negative");
+
+        document.getElementById("simMaxDrawdown").textContent = result.max_drawdown_pct.toFixed(1) + "%";
+        document.getElementById("simHitRate").textContent = result.n_trades > 0
+            ? (result.hit_rate * 100).toFixed(1) + "%" : "—";
+        document.getElementById("simTrades").textContent = result.n_trades;
+
+        const statusEl = document.getElementById("simStatus");
+        if (result.busted) {
+            statusEl.innerHTML = '<span class="badge busted">BUSTED</span>';
+        } else {
+            statusEl.innerHTML = '<span class="badge ok">OK</span>';
+        }
+    }
+
+    function scaleX(state, ts) {
+        return state.marginLeft + ((ts - state.xMin) / (state.xMax - state.xMin)) * state.plotW;
+    }
+
+    function scaleY(state, bank) {
+        return state.marginTop + state.plotH -
+            ((bank - state.yMin) / (state.yMax - state.yMin)) * state.plotH;
+    }
+
+    function nearestIndex(equity, targetTs) {
+        let lo = 0;
+        let hi = equity.length - 1;
+        while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (equity[mid][0] < targetTs) lo = mid + 1; else hi = mid;
+        }
+        if (lo > 0 && Math.abs(equity[lo - 1][0] - targetTs) <= Math.abs(equity[lo][0] - targetTs)) {
+            return lo - 1;
+        }
+        return lo;
+    }
+
+    function drawChart(equity) {
+        const cssColor = (name) => getComputedStyle(document.documentElement)
+            .getPropertyValue(name).trim();
+        const muted = cssColor("--muted") || "#9a9a94";
+        const ink = cssColor("--ink") || "#e8e8e6";
+
+        const dpr = window.devicePixelRatio || 1;
+        const rect = canvas.getBoundingClientRect();
+        const width = rect.width || 600;
+        const height = rect.height || 300;
+        canvas.width = Math.round(width * dpr);
+        canvas.height = Math.round(height * dpr);
+        const ctx = canvas.getContext("2d");
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, width, height);
+
+        if (!equity || equity.length === 0) {
+            ctx.fillStyle = muted;
+            ctx.font = "13px 'Courier New', monospace";
+            ctx.fillText("No trades sized under these controls.", 12, height / 2);
+            chartState = null;
+            return;
+        }
+
+        const marginLeft = 64;
+        const marginRight = 84;
+        const marginTop = 16;
+        const marginBottom = 28;
+        const plotW = Math.max(1, width - marginLeft - marginRight);
+        const plotH = Math.max(1, height - marginTop - marginBottom);
+
+        let xMin = equity[0][0];
+        let xMax = equity[equity.length - 1][0];
+        if (xMax === xMin) xMax = xMin + 1;
+        let yMin = Math.min(...equity.map((p) => p[1]));
+        let yMax = Math.max(...equity.map((p) => p[1]));
+        if (yMax === yMin) { yMax += 1; yMin -= 1; }
+        const yPad = (yMax - yMin) * 0.08;
+        yMin -= yPad;
+        yMax += yPad;
+
+        const state = { equity, xMin, xMax, yMin, yMax, marginLeft, marginRight, marginTop, marginBottom, plotW, plotH };
+        chartState = state;
+
+        // Recessive dotted horizontal gridlines.
+        ctx.strokeStyle = "rgba(255,255,255,.08)";
+        ctx.setLineDash([2, 3]);
+        ctx.lineWidth = 1;
+        ctx.font = "11px 'Courier New', monospace";
+        ctx.fillStyle = muted;
+        const gridLines = 4;
+        for (let i = 0; i <= gridLines; i++) {
+            const frac = i / gridLines;
+            const y = marginTop + plotH * frac;
+            ctx.beginPath();
+            ctx.moveTo(marginLeft, y);
+            ctx.lineTo(marginLeft + plotW, y);
+            ctx.stroke();
+            const val = yMax - (yMax - yMin) * frac;
+            ctx.fillText(fmtUsd(val), 4, y + 4);
+        }
+        ctx.setLineDash([]);
+
+        // X-axis labels: muted ink, first/last only.
+        ctx.fillStyle = muted;
+        ctx.fillText(fmtDate(xMin), marginLeft, height - 6);
+        const lastLabel = fmtDate(xMax);
+        const lastLabelWidth = ctx.measureText(lastLabel).width;
+        ctx.fillText(lastLabel, marginLeft + plotW - lastLabelWidth, height - 6);
+
+        // Single 2px mid-blue equity line. No legend, no drawdown shading.
+        ctx.strokeStyle = "#5B8DEF";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        equity.forEach((pt, i) => {
+            const x = scaleX(state, pt[0]);
+            const y = scaleY(state, pt[1]);
+            if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+
+        // Final value direct-labeled at the line end.
+        const last = equity[equity.length - 1];
+        const lx = scaleX(state, last[0]);
+        const ly = scaleY(state, last[1]);
+        ctx.fillStyle = "#5B8DEF";
+        ctx.beginPath();
+        ctx.arc(lx, ly, 3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.font = "12px 'Courier New', monospace";
+        ctx.fillStyle = ink;
+        ctx.fillText(fmtUsd(last[1]), lx + 6, ly + 4);
+    }
+
+    function drawCrosshair(state, idx) {
+        const canvasCtx = canvas.getContext("2d");
+        const pt = state.equity[idx];
+        const x = scaleX(state, pt[0]);
+        canvasCtx.save();
+        canvasCtx.strokeStyle = "rgba(255,255,255,.25)";
+        canvasCtx.setLineDash([3, 3]);
+        canvasCtx.lineWidth = 1;
+        canvasCtx.beginPath();
+        canvasCtx.moveTo(x, state.marginTop);
+        canvasCtx.lineTo(x, state.marginTop + state.plotH);
+        canvasCtx.stroke();
+        canvasCtx.setLineDash([]);
+        const y = scaleY(state, pt[1]);
+        canvasCtx.fillStyle = "#5B8DEF";
+        canvasCtx.beginPath();
+        canvasCtx.arc(x, y, 3.5, 0, Math.PI * 2);
+        canvasCtx.fill();
+        canvasCtx.restore();
+    }
+
+    function onChartMouseMove(e) {
+        if (!chartState) return;
+        const rect = canvas.getBoundingClientRect();
+        const mx = e.clientX - rect.left;
+        if (mx < chartState.marginLeft || mx > chartState.marginLeft + chartState.plotW) {
+            tooltip.style.display = "none";
+            drawChart(chartState.equity);
+            return;
+        }
+        const frac = (mx - chartState.marginLeft) / chartState.plotW;
+        const targetTs = chartState.xMin + frac * (chartState.xMax - chartState.xMin);
+        const idx = nearestIndex(chartState.equity, targetTs);
+        drawChart(chartState.equity);
+        drawCrosshair(chartState, idx);
+
+        const pt = chartState.equity[idx];
+        tooltip.textContent = fmtDate(pt[0]) + "  " + fmtUsd(pt[1]);
+        tooltip.style.display = "block";
+        const wrapRect = canvas.parentElement.getBoundingClientRect();
+        let left = e.clientX - wrapRect.left + 14;
+        let top = e.clientY - wrapRect.top - 28;
+        if (left + 140 > wrapRect.width) left = e.clientX - wrapRect.left - 140;
+        tooltip.style.left = left + "px";
+        tooltip.style.top = Math.max(0, top) + "px";
+    }
+
+    function onChartMouseLeave() {
+        tooltip.style.display = "none";
+        if (chartState) drawChart(chartState.equity);
+    }
+
+    function recompute() {
+        if (!ledgerRecords) return;
+        const bankrollCents = Math.round(parseFloat(bankrollInput.value || "0") * 100);
+        const kelly = kellyInput.checked;
+        const fraction = parseFloat(fractionInput.value || "0");
+        const flatCents = Math.round(parseFloat(flatInput.value || "0") * 100);
+        const fees = feesInput.value;
+        const result = simulate(ledgerRecords, bankrollCents, kelly, fraction, flatCents, fees);
+        renderStats(result, bankrollCents);
+        drawChart(result.equity);
+    }
+
+    function wireControls() {
+        [bankrollInput, kellyInput, fractionInput, flatInput, feesInput].forEach((el) => {
+            el.addEventListener("input", () => {
+                persist();
+                recompute();
+            });
+            el.addEventListener("change", () => {
+                persist();
+                recompute();
+            });
+        });
+        canvas.addEventListener("mousemove", onChartMouseMove);
+        canvas.addEventListener("mouseleave", onChartMouseLeave);
+        if (window.ResizeObserver) {
+            new ResizeObserver(() => {
+                if (chartState) drawChart(chartState.equity);
+            }).observe(canvas.parentElement);
+        } else {
+            window.addEventListener("resize", () => {
+                if (chartState) drawChart(chartState.equity);
+            });
+        }
+    }
+
+    async function initSimulator() {
+        try {
+            const r = await fetch("/api/ledger");
+            if (r.status === 404) {
+                document.getElementById("ledgerCta").style.display = "";
+                document.getElementById("simulatorSection").style.display = "none";
+                return;
+            }
+            if (!r.ok) throw new Error("Failed to load ledger");
+            const data = await r.json();
+            ledgerRecords = data.records || [];
+            document.getElementById("ledgerCta").style.display = "none";
+            document.getElementById("simulatorSection").style.display = "";
+            loadPersisted();
+            wireControls();
+            recompute();
+        } catch (error) {
+            console.error("Error loading simulator ledger:", error);
+        }
+    }
+
+    initSimulator();
+})();
 </script>
 {% endblock %}

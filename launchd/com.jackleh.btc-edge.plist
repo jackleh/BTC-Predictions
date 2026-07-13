@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+ "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.jackleh.btc-edge</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/zsh</string><string>-lc</string>
+    <string>cd /Users/jackleh/BTC-Edge &amp;&amp; exec caffeinate -i /Users/jackleh/.local/bin/uv run btc-edge run</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>/Users/jackleh/BTC-Edge/logs/daemon.log</string>
+  <key>StandardErrorPath</key><string>/Users/jackleh/BTC-Edge/logs/daemon.err</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>KALSHI_API_KEY_ID</key><string>FILL_ME_AT_INSTALL</string>
+    <key>KALSHI_PRIVATE_KEY_PATH</key><string>/Users/jackleh/.kalshi/btc-edge.pem</string>
+  </dict>
+</dict>
+</plist>

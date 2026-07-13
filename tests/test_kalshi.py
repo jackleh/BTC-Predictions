@@ -77,3 +77,55 @@ def test_get_markets_params():
         return httpx.Response(200, json={"markets": [], "cursor": ""})
     out = _client_with(handler, key).get_markets(series_ticker="KXBTC15M", status="settled")
     assert out["markets"] == []
+
+def test_quote_carries_book_sizes():
+    key = _key()
+    def handler(request):
+        return httpx.Response(200, json={"orderbook_fp": {
+            "yes_dollars": [["0.47", "250"], ["0.46", "50"]],
+            "no_dollars": [["0.46", "90"]]}})
+    q = _client_with(handler, key).get_quote("X")
+    assert (q.yes_bid, q.yes_bid_qty) == (47, 250)
+    assert (q.no_bid, q.no_bid_qty) == (46, 90)
+
+def test_quote_empty_book_zero_qty():
+    key = _key()
+    def handler(request):
+        return httpx.Response(200, json={"orderbook_fp": {"yes_dollars": [], "no_dollars": []}})
+    q = _client_with(handler, key).get_quote("X")
+    assert (q.yes_bid_qty, q.no_bid_qty) == (0, 0)
+
+def test_get_trades_and_parse_print():
+    # Live shape (confirmed against api.elections.kalshi.com 2026-07-13): trade dicts carry
+    # "yes_price_dollars"/"no_price_dollars" (dollar strings) and "count_fp" (fixed-point,
+    # occasionally fractional), not the bare "yes_price"/"count" originally assumed -- same
+    # "_dollars"/"_fp" migration pattern seen in get_quote's orderbook_fp. taker_side ("yes"/
+    # "no") is the outcome the aggressor bought.
+    key = _key()
+    def handler(request):
+        assert request.url.params["ticker"] == "M1"
+        return httpx.Response(200, json={"trades": [
+            {"trade_id": "abc", "ticker": "M1", "created_time": "2026-07-13T10:31:05Z",
+             "yes_price_dollars": "0.4700", "no_price_dollars": "0.5300", "count_fp": "12.00",
+             "taker_side": "no", "taker_book_side": "ask", "taker_outcome_side": "no"}],
+            "cursor": ""})
+    kc = _client_with(handler, key)
+    out = kc.get_trades("M1")
+    from btc_edge.kalshi import parse_print
+    row = parse_print(out["trades"][0])
+    assert row == ("abc", "M1", 1783938665, 47, 12, "no")
+
+def test_parse_print_floors_fractional_fp_count():
+    # count_fp can be fractional live (observed e.g. "4.98", "14.47"); trade_prints.count is
+    # an INTEGER column, so parse_print must floor rather than error.
+    from btc_edge.kalshi import parse_print
+    row = parse_print({"trade_id": "x", "ticker": "M1", "created_time": "2026-07-13T10:31:05Z",
+                       "yes_price_dollars": "0.19", "count_fp": "4.98", "taker_side": "yes"})
+    assert row == ("x", "M1", 1783938665, 19, 4, "yes")
+
+def test_parse_print_falls_back_to_bare_price_and_count_fields():
+    # Defensive fallback for payload shapes using the originally-assumed bare field names.
+    from btc_edge.kalshi import parse_print
+    row = parse_print({"trade_id": "y", "ticker": "M1", "created_time": "2026-07-13T10:31:05Z",
+                       "yes_price": "0.47", "count": "12", "taker_side": "no"})
+    assert row == ("y", "M1", 1783938665, 47, 12, "no")

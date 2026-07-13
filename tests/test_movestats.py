@@ -32,6 +32,11 @@ def test_baseline_prob_math():
     p2 = movestats.baseline_prob(stats, hour=3, delta_bps=-10.0, minutes_left=7.5)
     assert p2 > p
 
+def test_insufficient_data_raises(tmp_path):
+    conn = store.connect(str(tmp_path / "empty.db"))
+    with pytest.raises(ValueError, match="insufficient candle data"):
+        movestats.compute_move_stats(conn)
+
 def test_typical_move_fallback():
     stats = {"horizon_min": 15, "buckets": {"_all": {"n": 1000, "mean_bps": 0, "std_bps": 10,
              "mean_abs_bps": 8.0, "p_up": 0.5},

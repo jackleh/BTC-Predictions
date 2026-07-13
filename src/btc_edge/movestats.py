@@ -30,6 +30,9 @@ def compute_move_stats(conn, source="binance", horizon_min=15) -> dict:
                       "std_bps": statistics.pstdev(v),
                       "mean_abs_bps": statistics.fmean(abs(x) for x in v),
                       "p_up": sum(1 for x in v if x > 0) / len(v)}
+    if "_all" not in buckets:
+        raise ValueError("insufficient candle data for move stats "
+                         f"(need >=2 aligned 15-min intervals for source '{source}')")
     return {"horizon_min": horizon_min, "buckets": buckets}
 
 def save_stats(stats: dict, path: str) -> None:

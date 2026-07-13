@@ -137,8 +137,21 @@ def refresh_kalshi_candles(kc, conn, series: str) -> int:
     n = 0
     for r in rows:
         conn.execute("DELETE FROM kalshi_candles WHERE ticker=?", (r["ticker"],))
-        items = _with_retry(kc.get_candlesticks, series, r["ticker"],
-                            r["open_ts"], r["close_ts"])
+        try:
+            items = _with_retry(kc.get_candlesticks, series, r["ticker"],
+                                r["open_ts"], r["close_ts"])
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code == 404:
+                # Live discovery (2026-07-13, real refresh run): candlestick data for very old
+                # markets can age out of Kalshi's retention window between backfill runs --
+                # observed one day after the original historical backfill had successfully
+                # pulled this same market/range. _with_retry only retries 429s (retrying a 404
+                # can't help), so this must be handled here: roll back the DELETE just issued
+                # for this ticker (its pre-existing, still-NULL-low rows survive untouched)
+                # and move on, rather than letting one expired market abort the whole batch.
+                conn.rollback()
+                continue
+            raise
         # insert_kalshi_candles commits, so the DELETE above lands atomically with the
         # re-insert in the same transaction (no window where a market's old rows are gone but
         # its new ones aren't committed yet -- a crash mid-loop just leaves that market's rows

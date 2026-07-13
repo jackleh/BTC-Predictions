@@ -103,3 +103,24 @@ passed = false
 #    "taker_side": "no", "taker_book_side": "ask", "taker_outcome_side": "no"}
 #   -> parse_print(...) == ("121e7edd-f681-59e8-fb92-4cbfcf15e4cb", "KXBTC15M-26JUL130745-45",
 #      1783942659, 10, 27, "no")
+
+# --- Kalshi candle low/high refresh discovery (V2 Task 3, live run 2026-07-13) ---
+# - Candlestick "price" dict confirmed to carry "low_dollars"/"high_dollars" alongside
+#   "close_dollars" (same "_dollars" pattern as everywhere else) -- backfill._cs_row now
+#   converts these to yes_low/yes_high cents, None-safe if "price" or either key is absent.
+# - Re-pulling candlesticks for already-backfilled markets (to fill in the previously-missing
+#   low/high) hit a 404 on GET /series/{series}/markets/{ticker}/candlesticks for
+#   KXBTC15M-26MAY071945-45, one of the oldest settled markets (close_ts near the 2026-05-06
+#   start of available history, see the Task 6 note above) -- ONE DAY after the original
+#   historical backfill had successfully pulled candlesticks for this exact market/range.
+#   Working theory: Kalshi's candlestick retention window is a rolling ~N days and this
+#   market's data aged out between 2026-07-12 (original backfill) and 2026-07-13 (refresh).
+#   Not covered by _with_retry (which only retries 429; retrying a 404 can't help).
+#   backfill.refresh_kalshi_candles() now catches 404 specifically, rolls back that one
+#   ticker's just-issued DELETE (its pre-existing rows survive, still NULL-low), and continues
+#   the batch rather than aborting -- covered by
+#   test_refresh_skips_404_market_without_losing_its_rows. Practical effect: a small number of
+#   the oldest markets will permanently keep NULL yes_low/yes_high (their upstream candlestick
+#   data is gone), so `SELECT COUNT(*) FROM kalshi_candles WHERE yes_low IS NULL` after a full
+#   refresh pass converges to "count of markets whose data has expired", not exactly 0 --
+#   see task-3-v2-report.md for the actual count observed.

@@ -1,3 +1,4 @@
+import httpx
 from btc_edge import backfill, store
 
 class FakeKC:
@@ -78,3 +79,50 @@ def test_refresh_repulls_null_lows(tmp_path):
     assert (row["yes_low"], row["yes_high"]) == (44, 56)
     # Idempotent: already-refreshed markets (yes_low no longer NULL) are skipped.
     assert backfill.refresh_kalshi_candles(kc, conn, "KXBTC15M") == 0
+
+def test_refresh_skips_404_market_without_losing_its_rows(tmp_path):
+    # Live discovery (2026-07-13, real refresh run against api.elections.kalshi.com):
+    # the candlesticks endpoint 404s for a market whose data aged out of Kalshi's retention
+    # window one day after the original historical backfill had successfully pulled it
+    # (KXBTC15M-26MAY071945-45, near the ~2.2-month-old start of available history --
+    # see config.toml's Task 6 discovery notes). _with_retry only retries 429s (retrying a
+    # 404 can't help), so an uncaught 404 previously aborted the entire refresh batch after
+    # only partial progress. refresh_kalshi_candles must instead skip that one market --
+    # rolling back its just-issued DELETE so its pre-existing (still-NULL-low) rows survive
+    # untouched -- and keep refreshing the rest of the batch.
+    conn = store.connect(str(tmp_path / "t.db"))
+    kc = FakeKC()
+    ok_ticker = kc.market["ticker"]
+    expired_ticker = "KXBTC15M-26MAY071945-45"
+    for ticker in (ok_ticker, expired_ticker):
+        store.upsert_kalshi_market(
+            conn, ticker=ticker, series="KXBTC15M",
+            open_ts=backfill.to_epoch(kc.market["open_time"]),
+            close_ts=backfill.to_epoch(kc.market["close_time"]),
+            strike=kc.market["floor_strike"], result=kc.market["result"], raw_json="{}")
+        conn.execute(
+            "INSERT INTO kalshi_candles(ticker, ts, yes_bid, yes_ask, yes_close, volume) "
+            "VALUES(?,?,?,?,?,?)", (ticker, 1783867560, 47, 52, 50, 120))
+    conn.commit()
+
+    real_get = kc.get_candlesticks
+    def flaky_get(series, ticker, start_ts, end_ts, period_interval=1):
+        if ticker == expired_ticker:
+            req = httpx.Request("GET", "https://api.elections.kalshi.com/x")
+            resp = httpx.Response(404, request=req)
+            raise httpx.HTTPStatusError("404", request=req, response=resp)
+        return real_get(series, ticker, start_ts, end_ts, period_interval)
+    kc.get_candlesticks = flaky_get
+
+    n = backfill.refresh_kalshi_candles(kc, conn, "KXBTC15M")
+    assert n == 1  # only ok_ticker's row was refreshed
+    ok_row = conn.execute("SELECT yes_low, yes_high FROM kalshi_candles WHERE ticker=?",
+                          (ok_ticker,)).fetchone()
+    assert (ok_row["yes_low"], ok_row["yes_high"]) == (44, 56)
+    # The 404'd market's original row must survive untouched, not silently lost.
+    expired_row = conn.execute(
+        "SELECT yes_bid, yes_ask, yes_close, volume, yes_low, yes_high "
+        "FROM kalshi_candles WHERE ticker=?", (expired_ticker,)).fetchone()
+    assert (expired_row["yes_bid"], expired_row["yes_ask"], expired_row["yes_close"],
+            expired_row["volume"], expired_row["yes_low"], expired_row["yes_high"]) == \
+           (47, 52, 50, 120, None, None)

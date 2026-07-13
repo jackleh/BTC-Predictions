@@ -25,6 +25,8 @@ def main(argv=None):
     rp.add_argument("--price-source", default="binance", help="candles source (default: binance)")
     sub.add_parser("report")
     gp = sub.add_parser("gate")
+    gp.add_argument("--models-dir",
+                    help="model artifacts dir (default: models/gate if present, else cfg.models_dir)")
     gp.add_argument("--price-source", default="binance", help="candles source (default: binance)")
     sub.add_parser("run")
     args = ap.parse_args(argv)
@@ -115,12 +117,14 @@ def main(argv=None):
         from . import model as model_mod, report, replay, store
         cfg = load_config()
         conn = store.connect(cfg.db_path)
-        # Use models/gate if present, else cfg.models_dir
-        models_dir = "models/gate" if os.path.exists("models/gate") else cfg.models_dir
+        # Default: models/gate if present, else cfg.models_dir; overridable via --models-dir
+        models_dir = args.models_dir or (
+            "models/gate" if os.path.exists("models/gate") else cfg.models_dir)
         m = model_mod.load(models_dir)
         paper = report.paper_summary(conn)
         result = replay.run_replay(conn, m, cfg, price_source=args.price_source)
         gate_eval = report.evaluate_gate(paper, result)
+        print(f"gate model: {m.version} (dir={models_dir}, train_end_ts={m.train_end_ts})")
         print(json.dumps({
             "track_a_pass": gate_eval["track_a_pass"],
             "track_a_strong": gate_eval["track_a_strong"],

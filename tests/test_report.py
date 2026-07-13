@@ -1,4 +1,5 @@
-from btc_edge import report
+import pytest
+from btc_edge import report, store
 from btc_edge.replay import ReplayResult
 
 def _paper(days=15, settled=310, pnl=5000, bm=0.24, bk=0.25):
@@ -39,3 +40,33 @@ def test_gate_fails_on_negative_paper():
 def test_render_contains_key_lines():
     text = report.render(_paper())
     assert "P&L" in text and "Brier" in text and "gaps" in text.lower()
+
+def _settled_paper_trade(conn, *, ts, p_up, side, price_cents, result, pnl_cents):
+    pid = store.insert_prediction(
+        conn, mark_ts=ts, ticker="T", p_up=p_up, baseline_p=0.5, strike=100.0,
+        typical_move_bps=10.0, features_json="{}", model_version="v1",
+        decided="trade", reason="")
+    tid = store.insert_trade(
+        conn, prediction_id=pid, ticker="T", mode="paper", side=side,
+        contracts=1, price_cents=price_cents, fee_cents=1, ts=ts)
+    store.settle_trade(conn, tid, result, pnl_cents)
+
+def test_paper_summary_brier_semantics(tmp_path):
+    conn = store.connect(str(tmp_path / "t.db"))
+    ts1 = 1_750_000_000
+    ts2 = ts1 + 60_000  # 60000 s apart -> 0.6944... days, unrounded
+    # (a) YES side, p_up=0.6, entry 52c, result yes -> win.
+    _settled_paper_trade(conn, ts=ts1, p_up=0.6, side="yes", price_cents=52,
+                         result="yes", pnl_cents=47)
+    # (b) NO side, p_up=0.3 (side prob 0.7), entry 54c (NO price, already
+    # the market's probability of our side), result yes -> loss.
+    _settled_paper_trade(conn, ts=ts2, p_up=0.3, side="no", price_cents=54,
+                         result="yes", pnl_cents=-55)
+    s = report.paper_summary(conn)
+    assert s["settled"] == 2 and s["wins"] == 1
+    assert s["pnl_cents"] == 47 - 55
+    # model: ((0.6-1)^2 + (0.7-0)^2)/2 ; market: ((0.52-1)^2 + (0.54-0)^2)/2
+    assert s["brier_model"] == pytest.approx(0.325)
+    assert s["brier_market"] == pytest.approx(0.261)
+    assert s["days"] == pytest.approx(60_000 / 86400)  # unrounded span
+    assert s["gaps"] == 0

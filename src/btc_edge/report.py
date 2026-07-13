@@ -18,7 +18,7 @@ def paper_summary(conn) -> dict:
         day = dt.datetime.fromtimestamp(t["ts"], dt.UTC).strftime("%Y-%m-%d")
         daily[day] = daily.get(day, 0) + t["pnl_cents"]
     span_days = (rows[-1]["ts"] - rows[0]["ts"]) / 86400
-    return {"days": round(span_days, 1), "settled": len(rows),
+    return {"days": span_days, "settled": len(rows),
             "wins": sum(1 for t in rows if t["result"] == t["side"]),
             "pnl_cents": sum(t["pnl_cents"] for t in rows),
             "brier_model": sq_m / len(rows), "brier_market": sq_k / len(rows),
@@ -31,7 +31,7 @@ def _gaps(conn) -> int:
 def render(s: dict) -> str:
     lines = [
         "BTC-Edge paper trading report",
-        f"  span: {s['days']} days   settled: {s['settled']}   wins: {s['wins']}",
+        f"  span: {round(s['days'], 1)} days   settled: {s['settled']}   wins: {s['wins']}",
         f"  net P&L: {s['pnl_cents'] / 100:+.2f} USD",
         f"  Brier (model): {s['brier_model'] if s['brier_model'] is None else round(s['brier_model'], 5)}"
         f"   Brier (market): {s['brier_market'] if s['brier_market'] is None else round(s['brier_market'], 5)}",
@@ -63,7 +63,7 @@ def evaluate_gate(paper: dict, replay_result) -> dict:
     track_b = b_pnl_ok and b_brier_ok and b_len_ok
     if not b_len_ok:
         reasons.append(f"track B: need ≥{req_days}d and ≥{req_trades} settled "
-                       f"(have {paper['days']}d, {paper['settled']})")
+                       f"(have {paper['days']:.1f}d, {paper['settled']})")
     if not b_pnl_ok: reasons.append("track B: paper P&L not positive")
     if not b_brier_ok: reasons.append("track B: model Brier not better than market")
     return {"track_a_pass": track_a, "track_a_strong": strong,

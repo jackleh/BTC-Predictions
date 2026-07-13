@@ -1,4 +1,6 @@
 import argparse
+import dataclasses
+import datetime as dt
 import json
 import time
 from .config import load_config
@@ -12,8 +14,15 @@ def main(argv=None):
     bp.add_argument("--end", required=True, help="YYYY-MM, last full Binance monthly archive")
     sub.add_parser("backfill-kalshi")
     sub.add_parser("movestats")
-    sub.add_parser("train")
-    sub.add_parser("backtest")
+    tp = sub.add_parser("train")
+    tp.add_argument("--end", help="YYYY-MM-DD (UTC); restrict training data to on/before this date")
+    tp.add_argument("--out", help="output dir for model artifacts (default: cfg.models_dir)")
+    bt = sub.add_parser("backtest")
+    bt.add_argument("--models-dir", help="model artifacts dir (default: cfg.models_dir)")
+    bt.add_argument("--price-source", default="binance", help="candles source (default: binance)")
+    rp = sub.add_parser("replay")
+    rp.add_argument("--models-dir", help="model artifacts dir (default: cfg.models_dir)")
+    rp.add_argument("--price-source", default="binance", help="candles source (default: binance)")
     sub.add_parser("run")
     args = ap.parse_args(argv)
     if args.cmd == "discover":
@@ -64,13 +73,34 @@ def main(argv=None):
         from . import dataset, model, store
         cfg = load_config()
         conn = store.connect(cfg.db_path)
-        X, y, ts = dataset.build(conn)
+        end_ts = None
+        if args.end:
+            end_ts = int(dt.datetime.strptime(args.end, "%Y-%m-%d")
+                         .replace(tzinfo=dt.UTC).timestamp())
+        X, y, ts = dataset.build(conn, end_ts=end_ts)
         print(f"dataset: n={len(X)} features={X.shape[1]}")
-        version = model.train(X, y, ts, cfg.models_dir)
-        print(f"trained model {version} -> {cfg.models_dir}")
+        out_dir = args.out or cfg.models_dir
+        version = model.train(X, y, ts, out_dir)
+        print(f"trained model {version} -> {out_dir}")
     elif args.cmd == "backtest":
-        # Wired in Task 13.
-        raise NotImplementedError("backtest is implemented in Task 13")
+        from . import model as model_mod, replay, store
+        cfg = load_config()
+        conn = store.connect(cfg.db_path)
+        m = model_mod.load(args.models_dir or cfg.models_dir)
+        result = replay.run_price_backtest(conn, m, cfg, source=args.price_source)
+        print(f"model={m.version} train_end_ts={m.train_end_ts} price_source={args.price_source}")
+        print(json.dumps(result, indent=2))
+    elif args.cmd == "replay":
+        from . import model as model_mod, replay, store
+        cfg = load_config()
+        conn = store.connect(cfg.db_path)
+        m = model_mod.load(args.models_dir or cfg.models_dir)
+        result = replay.run_replay(conn, m, cfg, price_source=args.price_source)
+        print(f"model={m.version} train_end_ts={m.train_end_ts} price_source={args.price_source}")
+        print(json.dumps(dataclasses.asdict(result), indent=2))
+        print("monthly P&L (cents):")
+        for month, pnl in sorted(result.monthly_pnl.items()):
+            print(f"  {month}: {pnl}")
     elif args.cmd == "run":
         from . import scheduler
         scheduler.run_daemon(load_config())

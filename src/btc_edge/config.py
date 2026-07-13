@@ -64,7 +64,7 @@ def load_config(path: str | None = None) -> Config:
     if cfg.env == "demo":
         cfg = dataclasses.replace(
             cfg,
-            kalshi_base=(raw.get("kalshi_base") or cfg.kalshi_demo_base),
+            kalshi_base=(raw["kalshi_base"] if toml_had_base else cfg.kalshi_demo_base),
             kalshi_key_id=os.environ.get("KALSHI_DEMO_API_KEY_ID", ""),
             kalshi_private_key_path=os.environ.get("KALSHI_DEMO_PRIVATE_KEY_PATH", ""))
     if cfg.mode == "live" and cfg.env == "prod" and not cfg.gate_passed:

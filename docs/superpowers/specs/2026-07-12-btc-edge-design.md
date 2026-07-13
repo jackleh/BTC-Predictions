@@ -67,6 +67,7 @@ revisit features. No manual override that skips the gate.
 
 ### Model
 - XGBoost binary classifier; target = `close(t+15m) > close(t)`.
+- Label rule: close(t+15m) >= close(t) — ties settle YES per live Kalshi rules (Task 5 discovery).
 - Isotonic calibration on a held-out window; walk-forward validation only
   (no random splits — leakage).
 - Nightly recalibration job inside the daemon; full retrain on demand via CLI.

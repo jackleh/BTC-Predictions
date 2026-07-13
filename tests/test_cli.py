@@ -56,3 +56,38 @@ def test_health_survives_db_connect_failure(tmp_path, monkeypatch, capsys):
 
     out = capsys.readouterr().out
     assert "unavailable" in out
+
+
+def test_run_passes_config_flag_path_to_load_config(monkeypatch):
+    """`btc-edge run --config PATH` must load that exact path (so a demo
+    smoke run can point at a scratch config.toml without touching the
+    daemon's default `config.toml`) and hand the resulting Config straight
+    to `scheduler.run_daemon`."""
+    from btc_edge import scheduler
+    seen = {}
+    def fake_load_config(path=None):
+        seen["path"] = path
+        return "CFG"
+    monkeypatch.setattr(cli, "load_config", fake_load_config)
+    monkeypatch.setattr(scheduler, "run_daemon", lambda cfg: seen.__setitem__("cfg", cfg))
+
+    cli.main(["run", "--config", "/tmp/some-config.toml"])
+
+    assert seen["path"] == "/tmp/some-config.toml"
+    assert seen["cfg"] == "CFG"
+
+
+def test_run_without_config_flag_uses_default(monkeypatch):
+    """No `--config` given -> load_config() gets no path arg (None), i.e.
+    the existing default-`config.toml`-in-cwd behavior is unchanged."""
+    from btc_edge import scheduler
+    seen = {}
+    def fake_load_config(path=None):
+        seen["path"] = path
+        return "CFG"
+    monkeypatch.setattr(cli, "load_config", fake_load_config)
+    monkeypatch.setattr(scheduler, "run_daemon", lambda cfg: None)
+
+    cli.main(["run"])
+
+    assert seen["path"] is None

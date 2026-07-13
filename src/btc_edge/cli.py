@@ -45,7 +45,8 @@ def main(argv=None):
     el = sub.add_parser("export-ledger")
     el.add_argument("--out", help="output path for the ledger JSON "
                     "(default: <cfg.models_dir>/ledger.json)")
-    sub.add_parser("run")
+    run_p = sub.add_parser("run")
+    run_p.add_argument("--config", help="path to a config.toml (default: config.toml in cwd)")
     sub.add_parser("health")
     wp = sub.add_parser("web")
     wp.add_argument("--port", type=int, default=8080, help="port to listen on (default: 8080)")
@@ -243,7 +244,7 @@ def main(argv=None):
         app.run(host="127.0.0.1", port=args.port)
     elif args.cmd == "run":
         from . import scheduler
-        scheduler.run_daemon(load_config())
+        scheduler.run_daemon(load_config(args.config))
     elif args.cmd == "health":
         import os
         from . import store

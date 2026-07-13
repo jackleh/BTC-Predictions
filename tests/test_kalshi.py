@@ -47,6 +47,18 @@ def test_quote_empty_book():
     q = _client_with(handler, key).get_quote("X")
     assert (q.yes_bid, q.yes_ask) == (0, 100)
 
+def test_quote_near_dollar_bids_clamped_to_99():
+    # Bids in [$0.995, $0.9999] would round to 100 cents under ROUND_HALF_UP, producing a
+    # bid of 100 and a complementary ask of 0 -- outside the app-wide invariant that Kalshi
+    # prices are integer cents 1-99. get_quote must clamp converted bids to 99 so asks
+    # derived as 100 - bid stay in [1, 100].
+    key = _key()
+    def handler(request):
+        return httpx.Response(200, json={"orderbook_fp": {
+            "yes_dollars": [["0.9950", "10.00"]], "no_dollars": [["0.9999", "10.00"]]}})
+    q = _client_with(handler, key).get_quote("X")
+    assert (q.yes_bid, q.no_bid, q.yes_ask, q.no_ask) == (99, 99, 1, 1)
+
 def test_quote_subpenny_rounds_to_nearest_cent():
     # Kalshi's BTC 15m markets trade at 0.1-cent ticks (e.g. "0.0010" = 0.1c); Quote stores whole cents,
     # so conversion must round rather than truncate/error.

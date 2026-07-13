@@ -69,8 +69,12 @@ class KalshiClient:
         ob = self._get(f"/markets/{ticker}/orderbook")["orderbook_fp"]
         yes = ob.get("yes_dollars") or []
         no = ob.get("no_dollars") or []
-        yes_bid = max((_dollars_to_cents(lvl[0]) for lvl in yes), default=0)
-        no_bid = max((_dollars_to_cents(lvl[0]) for lvl in no), default=0)
+        # Clamp to 99: bids in [$0.995, $0.9999] would otherwise round to 100 under
+        # ROUND_HALF_UP, yielding a bid of 100 and a complementary ask of 0 -- outside the
+        # app-wide invariant that Kalshi prices are integer cents 1-99. With the clamp,
+        # asks derived as 100 - bid stay in [1, 100]. (Empty side keeps bid 0 / ask 100.)
+        yes_bid = min(max((_dollars_to_cents(lvl[0]) for lvl in yes), default=0), 99)
+        no_bid = min(max((_dollars_to_cents(lvl[0]) for lvl in no), default=0), 99)
         return Quote(ticker, int(time.time()), yes_bid,
                      100 - no_bid if no_bid else 100,
                      no_bid, 100 - yes_bid if yes_bid else 100)

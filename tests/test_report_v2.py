@@ -21,13 +21,17 @@ def test_render_includes_fill_section_when_present(tmp_path):
                              price_cents=47, contracts=10, placed_ts=100)
     s = report.paper_summary(conn)
     s["fill_quality"] = report.fill_quality(conn)
-    assert "fill" in report.render(s).lower()
+    out = report.render(s)
+    assert "fill" in out.lower()
+    # No fills yet -> avg_fill_vs_mid_cents is None -> rendered as "n/a",
+    # never the "Nonec" artifact of formatting None with a unit suffix.
+    assert "n/a" in out and "Nonec" not in out
 
-def _pred(conn, *, mark_ts, p_up):
+def _pred(conn, *, mark_ts, p_up, decided="rest_yes"):
     return store.insert_prediction(
         conn, mark_ts=mark_ts, ticker="M", p_up=p_up, baseline_p=0.5, strike=100.0,
         typical_move_bps=10.0, features_json="{}", model_version="v2",
-        decided="rest_yes", reason="")
+        decided=decided, reason="")
 
 def _settled(conn, *, pid, ts, side, price_cents, result, pnl_cents):
     tid = store.insert_trade(
@@ -49,11 +53,24 @@ def test_minute_brier_buckets_by_minute_since_prediction_mark(tmp_path):
     pid2 = _pred(conn, mark_ts=2000, p_up=0.3)
     _settled(conn, pid=pid2, ts=2180, side="no", price_cents=54,
             result="yes", pnl_cents=-54)
+    # Trade 3: a v1-style TAKER trade (decided="buy_yes") settled at what
+    # would be minute 5 -- must be EXCLUDED: minute_brier is maker-only
+    # (rest_%-originated trades), matching fill_quality's convention, since
+    # it renders under the "fill quality (maker orders)" header.
+    pid3 = _pred(conn, mark_ts=3000, p_up=0.9, decided="buy_yes")
+    _settled(conn, pid=pid3, ts=3300, side="yes", price_cents=60,
+            result="no", pnl_cents=-60)
     mb = report.minute_brier(conn)
     assert mb["overall"] == pytest.approx((0.16 + 0.49) / 2)
     assert mb["by_minute"][1] == {"n": 1, "brier": pytest.approx(0.16)}
     assert mb["by_minute"][3] == {"n": 1, "brier": pytest.approx(0.49)}
+    assert 5 not in mb["by_minute"] and len(mb["by_minute"]) == 2
 
 def test_minute_brier_none_when_no_settled_trades(tmp_path):
     conn = store.connect(str(tmp_path / "t.db"))
+    assert report.minute_brier(conn) is None
+    # Only v1 taker trades settled -> still None (no maker-originated data).
+    pid = _pred(conn, mark_ts=1000, p_up=0.6, decided="buy_yes")
+    _settled(conn, pid=pid, ts=1060, side="yes", price_cents=52,
+            result="yes", pnl_cents=47)
     assert report.minute_brier(conn) is None

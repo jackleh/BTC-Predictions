@@ -69,19 +69,23 @@ def fill_quality(conn) -> dict:
             "avg_fill_vs_mid_cents": avg_fill_vs_mid_cents}
 
 def minute_brier(conn) -> dict | None:
-    """Per-traded-minute Brier of settled paper trades vs their prediction's p_up.
+    """Per-traded-minute Brier of settled MAKER paper trades vs their p_up.
 
-    Same side-adjusted Brier as `paper_summary`'s `brier_model` (probability
-    assigned to the side actually taken vs. the realized outcome), but also
-    bucketed by minute = (t.ts - p.mark_ts) // 60 -- minutes elapsed between
-    the prediction row backing the trade (placed_ts-anchored for maker rest
-    decisions) and the trade's settlement timestamp. Reporting only; does not
-    feed the formal go/no-go gate criteria.
+    Maker-only (`p.decided LIKE 'rest_%'`), matching `fill_quality`'s
+    convention -- it renders under the "fill quality (maker orders)" header,
+    so v1-style taker trades must not leak into it. Same side-adjusted Brier
+    as `paper_summary`'s `brier_model` (probability assigned to the side
+    actually taken vs. the realized outcome), but also bucketed by
+    minute = (t.ts - p.mark_ts) // 60 -- minutes elapsed between the
+    prediction row backing the trade (placed_ts-anchored for maker rest
+    decisions) and the trade's settlement timestamp. Reporting only; does
+    not feed the formal go/no-go gate criteria.
     """
     rows = conn.execute(
         """SELECT t.*, p.p_up, p.mark_ts FROM trades t
            JOIN predictions p ON p.id = t.prediction_id
-           WHERE t.status='settled' AND t.mode='paper'""").fetchall()
+           WHERE t.status='settled' AND t.mode='paper'
+           AND p.decided LIKE 'rest_%'""").fetchall()
     if not rows:
         return None
     sq_total = 0.0
@@ -117,8 +121,8 @@ def render(s: dict) -> str:
                      f"cancelled: {fq['cancelled']}   open: {fq['open']}")
         lines.append(f"    fill rate: {fr if fr is None else round(fr, 4)}")
         lines.append(f"    filled P&L: {fq['filled_pnl_cents'] / 100:+.2f} USD")
-        lines.append(f"    avg fill vs mid: "
-                     f"{avg if avg is None else round(avg, 3)}c "
+        avg_s = "n/a" if avg is None else f"{round(avg, 3)}c"
+        lines.append(f"    avg fill vs mid: {avg_s} "
                      f"(positive = paid below mid = good)")
         mb = s.get("minute_brier")
         if mb:

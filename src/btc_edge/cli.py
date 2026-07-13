@@ -21,6 +21,8 @@ def main(argv=None):
     tp = sub.add_parser("train")
     tp.add_argument("--end", help="YYYY-MM-DD; restrict training data to timestamps strictly before this UTC date (midnight cutoff)")
     tp.add_argument("--out", help="output dir for model artifacts (default: cfg.models_dir)")
+    tv = sub.add_parser("train-v2")
+    tv.add_argument("--out", help="output dir for v2 model artifacts (default: cfg.models_v2_dir)")
     bt = sub.add_parser("backtest")
     bt.add_argument("--models-dir", help="model artifacts dir (default: cfg.models_dir)")
     bt.add_argument("--price-source", default="binance", help="candles source (default: binance)")
@@ -95,6 +97,25 @@ def main(argv=None):
         out_dir = args.out or cfg.models_dir
         version = model.train(X, y, ts, out_dir)
         print(f"trained model {version} -> {out_dir}")
+    elif args.cmd == "train-v2":
+        import numpy as np
+        from . import dataset, dataset_v2, model, movestats, store
+        cfg = load_config()
+        conn = store.connect(cfg.db_path)
+        stats = movestats.load_stats("models/move_stats.json")
+        X, y, ts, meta = dataset_v2.build_v2(conn, stats)
+        print(f"dataset: n={len(X)} features={X.shape[1]}")
+        mid_idx = dataset_v2.V2_FEATURE_NAMES.index("market_mid")
+        splits = dataset.walk_forward_splits(ts, train_days=30, val_days=7) or [
+            (np.arange(int(len(X) * 0.8)), np.arange(int(len(X) * 0.8), len(X)))]
+        for tr, va in splits[:-1]:
+            p_mid = X[va, mid_idx]
+            print(f"fold val_end={dt.datetime.fromtimestamp(int(ts[va].max()), dt.UTC):%Y-%m}"
+                  f" market_mid_brier={model.brier(y[va], p_mid):.5f}")
+        out_dir = args.out or cfg.models_v2_dir
+        version = model.train(X, y, ts, out_dir, feature_names=dataset_v2.V2_FEATURE_NAMES,
+                              train_days=30, val_days=7)
+        print(f"trained v2 model {version} -> {out_dir}")
     elif args.cmd == "backtest":
         from . import model as model_mod, replay, store
         cfg = load_config()

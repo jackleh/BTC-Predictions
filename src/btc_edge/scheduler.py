@@ -45,7 +45,10 @@ def _skip(deps, mark_ts, ticker, reason, p_up=None, baseline=None):
         typical_move_bps=0.0, features_json="{}",
         model_version=deps.model.version, decided="skip", reason=reason)
 
-def _has_position(conn, ticker: str) -> bool:
+def _has_position(conn, ticker: str, mode: str | None = None) -> bool:
+    if mode is not None:
+        return conn.execute("SELECT 1 FROM trades WHERE ticker=? AND mode=? LIMIT 1",
+                            (ticker, mode)).fetchone() is not None
     return conn.execute("SELECT 1 FROM trades WHERE ticker=? LIMIT 1", (ticker,)).fetchone() is not None
 
 def run_cycle(deps: Deps, mark_ts: int) -> None:
@@ -207,8 +210,24 @@ def _cleanup_window_end(deps: Deps, market: dict, now_ts: int) -> None:
         log.info("window end: %d orders cancelled", len(remaining))
 
 def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
-    """One maker-loop body: poll prints, apply fills, then (if still flat)
-    predict and either take the taker fallback or maintain resting orders.
+    """One maker-loop body: poll fills, apply risk halts, then (if still
+    flat) predict and either take the taker fallback or maintain resting
+    orders.
+
+    LIVE MATRIX (cfg.mode == "live"): fills come only from
+    `deps.engine.poll_fills` (the paper trade-print matcher is never used
+    for live); killswitch hard-stops (real cancel-all + return, matching
+    paper's any-env killswitch semantics); a money-book breach (daily loss /
+    consecutive losses, live-only ledger) cancels every real order for this
+    ticker and stops REAL placement, but the tick still falls through and
+    continues exactly like a paper daemon would -- off-book (on_book=0) --
+    so the model record never stops; the one-position check reads live
+    trades only; normal resting-order placement diffs against
+    `engine.open_as_resting` and applies via `engine.apply`, each place
+    action first capped to 25% of that side's displayed bid depth (floor 1
+    contract; an empty side drops the place -- never be the only liquidity
+    resting at $100 scale). Paper mode (cfg.mode != "live") is completely
+    unchanged from before this branching was added.
 
     Synchronous, never raises (same hardening pattern as process_mark): the
     whole body runs under a single try/except so a bad tick can't kill the
@@ -219,6 +238,7 @@ def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
         conn = deps.conn
         ticker = market["ticker"]
         mark_ts = to_epoch(market["close_time"]) - cfg.horizon_minutes * 60
+        live = cfg.mode == "live"
 
         # Register the ACTIVE market (backfill only writes settled ones);
         # the signal endpoint's interval check needs this row. Never touch
@@ -235,8 +255,16 @@ def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
         quote = deps.kc.get_quote(ticker)
         store.insert_quote(conn, quote)
 
-        _poll_prints(deps, ticker, mark_ts)
-        _process_fills(deps, ticker, now_ts)
+        if live:
+            # Real fills only -- the paper trade-print matcher has nothing to
+            # do with real money. Real fills are always on-book (on_book=1):
+            # money that actually moved counts, regardless of this tick's
+            # halt status (a halt cancels FUTURE placement, not a fill that
+            # already landed).
+            deps.engine.poll_fills(ticker, now_ts, on_book=1)
+        else:
+            _poll_prints(deps, ticker, mark_ts)
+            _process_fills(deps, ticker, now_ts)
 
         # NOTE: the position check happens AFTER feature/model computation
         # below -- positions gate ORDERS, not evaluation. Every tick records
@@ -245,29 +273,52 @@ def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
 
         # Risk caps halt the MONEY BOOK, not the daemon. The daemon's job in
         # paper mode is to test the model under load non-stop; what a live
-        # account would halt is the flow of money. So: in LIVE mode (or on
-        # the operator's killswitch, any mode) a breach hard-stops trading.
-        # In paper mode a breach freezes the on-book ledger exactly where a
-        # live account would have frozen (Track B stays live-faithful) while
-        # quoting/filling/settling continues OFF-BOOK for the model record.
-        risk = broker_mod.risk_state_from_db(conn, utc_midnight(now_ts), cfg.killswitch_path)
+        # account would halt is the flow of money. So: the operator
+        # killswitch hard-stops in every mode. A daily-loss/consec-loss
+        # breach freezes the on-book ledger exactly where a live account
+        # would have frozen (Track B stays live-faithful) while
+        # quoting/filling/settling continues OFF-BOOK for the model record
+        # -- in LIVE mode that means real orders get cancelled and real
+        # placement stops, but (unlike killswitch) the tick does NOT return:
+        # it falls through and keeps testing the model as a paper daemon
+        # would, off-book.
+        risk = broker_mod.risk_state_from_db(conn, utc_midnight(now_ts), cfg.killswitch_path,
+                                             mode="live" if live else "paper")
         money_halted = (risk.daily_loss_cents <= -cfg.max_daily_loss_cents
                         or risk.consecutive_losses >= cfg.max_consecutive_losses)
-        if risk.killswitch or (money_halted and cfg.mode == "live"):
-            halt = ("killswitch" if risk.killswitch
-                    else "daily_loss_halt"
-                    if risk.daily_loss_cents <= -cfg.max_daily_loss_cents
-                    else "consec_loss_halt")
-            for o in store.open_paper_orders(conn, ticker):
-                store.cancel_paper_order(conn, o["id"], now_ts)
-            log.info("quote halt: %s -- orders cancelled for %s", halt, ticker)
+        if risk.killswitch:
+            if live:
+                deps.engine.cancel_all(ticker, now_ts=now_ts)
+            else:
+                for o in store.open_paper_orders(conn, ticker):
+                    store.cancel_paper_order(conn, o["id"], now_ts)
+            log.info("quote halt: killswitch -- orders cancelled for %s", ticker)
             return
+        notify_key = f"live_money_halt_notified:{ticker}"
         if money_halted:
+            if live:
+                deps.engine.cancel_all(ticker, now_ts=now_ts)
+                if store.get_state(conn, notify_key) is None:
+                    halt = ("daily_loss_halt"
+                            if risk.daily_loss_cents <= -cfg.max_daily_loss_cents
+                            else "consec_loss_halt")
+                    log.error("LIVE MONEY HALT: %s -- real orders cancelled for %s, "
+                             "continuing paper off-book", halt, ticker)
+                    store.set_state(conn, notify_key, "1")
             # Open on-book orders flip off-book: the money ledger treats them
             # as cancelled (live would have cancelled them); they keep working
             # for the model record. Idempotent across iterations.
             store.mark_open_orders_off_book(conn, ticker)
+        elif live and store.get_state(conn, notify_key) is not None:
+            # Halt cleared: reset the notify-once latch so a future halt
+            # notifies again instead of staying silent forever.
+            conn.execute("DELETE FROM state WHERE key=?", (notify_key,))
+            conn.commit()
         on_book = 0 if money_halted else 1
+        # Real (engine-backed) execution only fires in live mode while NOT
+        # halted -- a live halt continues on the paper mechanism below, on
+        # exactly the same on_book=0 footing a plain paper halt would use.
+        use_engine = live and not money_halted
 
         # Features at the last completed minute.
         t0 = now_ts // 60 * 60
@@ -294,18 +345,23 @@ def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
         # Position check: a fill (this iteration or a prior one) means we
         # already hold a position in this market -- paper orders are beliefs,
         # not commitments, so tear down anything still resting. Evaluation
-        # continues: record the view, place nothing.
-        if _has_position(conn, ticker):
+        # continues: record the view, place nothing. In live mode this reads
+        # LIVE trades only (mode="live") -- the one-position rule is about
+        # real exposure, and a stray off-book paper continuation trade for
+        # the same ticker must not gate real quoting.
+        if _has_position(conn, ticker, mode="live" if live else None):
+            if live:
+                deps.engine.cancel_all(ticker, now_ts=now_ts)
             for o in store.open_paper_orders(conn, ticker):
                 store.cancel_paper_order(conn, o["id"], now_ts)
             record_view("position_held")
             return
 
         # Taker fallback: only reachable when flat (position check above
-        # already returned otherwise). When the money book is halted (paper),
+        # already returned otherwise). When the money book is halted,
         # decide() gets a neutral RiskState so the model record continues;
-        # the resulting trade lands off-book. Killswitch/live-halt already
-        # returned above, so neutralizing here is safe.
+        # the resulting trade lands off-book. Killswitch already returned
+        # above, so neutralizing here is safe.
         d = decision_mod.decide(p_hat, quote, cfg,
                                 decision_mod.RiskState() if money_halted else risk)
         if d.action != "skip":
@@ -314,37 +370,78 @@ def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
                 features_json=json.dumps(f2), model_version=deps.model_v2.version,
                 decided=d.action, reason="taker_fallback")
             try:
-                deps.broker.execute(d, quote, pid, now_ts, on_book=on_book)
+                if live and money_halted:
+                    # Live money halt: never route a REAL taker order through
+                    # LiveBroker while halted -- the model record continues
+                    # on the paper broker instead (mode="paper", on_book=0).
+                    broker_mod.PaperBroker(conn).execute(d, quote, pid, now_ts, on_book=on_book)
+                else:
+                    deps.broker.execute(d, quote, pid, now_ts, on_book=on_book)
             except Exception:
                 log.exception("taker fallback execute failed for %s", ticker)
+            if live:
+                deps.engine.cancel_all(ticker, now_ts=now_ts)
             for o in store.open_paper_orders(conn, ticker):
                 store.cancel_paper_order(conn, o["id"], now_ts)
             return
 
         # Maker: reconcile resting orders against the current prediction.
-        open_orders = store.open_paper_orders(conn, ticker)
-        resting_orders = [quoter.RestingOrder(o["id"], o["ticker"], o["side"],
-                                              o["price_cents"], o["contracts"])
-                          for o in open_orders]
-        acts = quoter.desired_orders(p_hat, quote, resting_orders, False, cfg)
-        placed = False
-        for act in acts:
-            if act.op == "cancel":
-                store.cancel_paper_order(conn, act.order_id, now_ts)
-            elif act.op == "place":
-                placed = True
-                pid = store.insert_prediction(conn, mark_ts=t0, ticker=ticker, p_up=p_hat,
+        # Real execution (use_engine) diffs against the live engine's own
+        # resting-order view; paper mode (or a live halt continuing as
+        # paper) diffs against paper_orders exactly as before.
+        if use_engine:
+            open_orders = deps.engine.open_as_resting(ticker)
+        else:
+            open_orders = [quoter.RestingOrder(o["id"], o["ticker"], o["side"],
+                                               o["price_cents"], o["contracts"])
+                          for o in store.open_paper_orders(conn, ticker)]
+        acts = quoter.desired_orders(p_hat, quote, open_orders, False, cfg)
+
+        if use_engine:
+            # Depth cap: never be the majority of displayed liquidity on a
+            # side at $100 scale. Cap each place to 25% of that side's
+            # displayed bid size (floor 1 contract); a side with zero
+            # displayed depth drops the place entirely rather than becoming
+            # the ONLY liquidity resting there.
+            capped_acts = []
+            for act in acts:
+                if act.op == "place":
+                    bid_qty = quote.yes_bid_qty if act.side == "yes" else quote.no_bid_qty
+                    if bid_qty <= 0:
+                        continue
+                    act = dataclasses.replace(
+                        act, contracts=min(act.contracts, max(1, int(0.25 * bid_qty))))
+                capped_acts.append(act)
+            placed = any(a.op == "place" for a in capped_acts)
+
+            def _pid_for_place(act) -> int:
+                return store.insert_prediction(conn, mark_ts=t0, ticker=ticker, p_up=p_hat,
                     baseline_p=baseline, strike=strike, typical_move_bps=typical,
                     features_json=json.dumps(f2), model_version=deps.model_v2.version,
                     decided=f"rest_{act.side}", reason="")
-                store.insert_paper_order(conn, prediction_id=pid, ticker=ticker,
-                    side=act.side, price_cents=act.price_cents,
-                    contracts=act.contracts, placed_ts=now_ts, on_book=on_book)
-        if not placed:
-            # Heartbeat: no order churn this tick, but the view is recorded --
-            # "resting" when orders are working, "no_edge" when nothing is.
-            record_view("resting" if store.open_paper_orders(conn, ticker)
-                        else "no_edge")
+
+            deps.engine.apply(capped_acts, ticker, _pid_for_place, now_ts)
+            if not placed:
+                record_view("resting" if deps.engine.open_as_resting(ticker) else "no_edge")
+        else:
+            placed = False
+            for act in acts:
+                if act.op == "cancel":
+                    store.cancel_paper_order(conn, act.order_id, now_ts)
+                elif act.op == "place":
+                    placed = True
+                    pid = store.insert_prediction(conn, mark_ts=t0, ticker=ticker, p_up=p_hat,
+                        baseline_p=baseline, strike=strike, typical_move_bps=typical,
+                        features_json=json.dumps(f2), model_version=deps.model_v2.version,
+                        decided=f"rest_{act.side}", reason="")
+                    store.insert_paper_order(conn, prediction_id=pid, ticker=ticker,
+                        side=act.side, price_cents=act.price_cents,
+                        contracts=act.contracts, placed_ts=now_ts, on_book=on_book)
+            if not placed:
+                # Heartbeat: no order churn this tick, but the view is recorded --
+                # "resting" when orders are working, "no_edge" when nothing is.
+                record_view("resting" if store.open_paper_orders(conn, ticker)
+                            else "no_edge")
     except Exception:
         log.exception("quote_iteration error for %s", market.get("ticker"))
 
@@ -453,6 +550,15 @@ def _live_gate_ok(cfg) -> bool:
     env-aware gate check (see config.py) so the two can't drift apart."""
     return not (cfg.mode == "live" and cfg.env == "prod" and not cfg.gate_passed)
 
+def _balance_guard_ok(cfg, kc) -> bool:
+    """Live-mode startup balance guard: config-drift protection. If the real
+    API balance has fallen materially (>20%) below the configured
+    `bankroll_cents`, sizing math (Kelly, bankroll caps) would be computed
+    against a bankroll the account no longer actually has -- refuse to
+    start rather than risk oversized live orders. Checked for both envs
+    (demo and prod); there's no reason to skip it for demo."""
+    return kc.get_balance() >= 0.8 * cfg.bankroll_cents
+
 def live_startup_sweep(engine, conn, now_ts: int) -> None:
     """Startup crash-safety sweep for live mode: a daemon restart must leave
     no order resting unaccounted for. For every ticker with an open local
@@ -485,6 +591,8 @@ def run_daemon(cfg) -> None:
     if cfg.mode == "live":
         if not _live_gate_ok(cfg):  # survives python -O, unlike assert
             raise RuntimeError("live mode requires gate_passed")
+        if not _balance_guard_ok(cfg, kc):
+            raise RuntimeError("live balance below configured bankroll")
         br = broker_mod.LiveBroker(conn, kc)
         engine = LiveOrderEngine(conn, kc, cfg)
         live_startup_sweep(engine, conn, now_ts=int(time.time()))

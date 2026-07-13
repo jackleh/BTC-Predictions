@@ -368,7 +368,8 @@ def _risk_status(db, cfg, now) -> dict:
     day_start = now - (now % 86400)
     row = db.execute(
         "SELECT COALESCE(SUM(pnl_cents),0) s FROM trades "
-        "WHERE status='settled' AND on_book=1 AND ts>=?", (day_start,)).fetchone()
+        "WHERE status='settled' AND on_book=1 AND ts>=? AND mode=?",
+        (day_start, cfg.mode)).fetchone()
     today = row["s"]
     off_book = db.execute(
         "SELECT COUNT(*) c FROM trades WHERE on_book=0 AND ts>=?",

@@ -76,29 +76,17 @@ def test_iteration_never_raises(tmp_path):
     conn.close()
     scheduler.quote_iteration(deps, market, MARK + 90)   # must not raise
 
-def test_quote_iteration_halts_on_daily_loss_live_mode(tmp_path):
-    # LIVE mode: risk halts stop everything (real money flow). Seeded loss
-    # beyond max_daily_loss_cents -> pre-existing order cancelled, nothing new.
-    import dataclasses
-    deps, market, conn = _deps(tmp_path, 0.51)
-    deps.cfg = dataclasses.replace(Config(), mode="live", gate_passed=True)
-    pid = store.insert_prediction(conn, mark_ts=MARK - 900, ticker="OTHER", p_up=.5,
-        baseline_p=.5, strike=100.0, typical_move_bps=8.0, features_json="{}",
-        model_version="x", decided="buy_yes", reason="")
-    tid = store.insert_trade(conn, prediction_id=pid, ticker="OTHER", mode="paper",
-        side="yes", contracts=100, price_cents=60, fee_cents=0, ts=MARK - 600)
-    store.settle_trade(conn, tid, "no", -6000)
-    oid = store.insert_paper_order(conn, prediction_id=pid, ticker="M1", side="yes",
-        price_cents=47, contracts=10, placed_ts=MARK + 30)
-    scheduler.quote_iteration(deps, market, MARK + 90)
-    row = conn.execute("SELECT status FROM paper_orders WHERE id=?", (oid,)).fetchone()
-    assert row["status"] == "cancelled"
-    assert store.open_paper_orders(conn, "M1") == []
-    assert conn.execute("SELECT COUNT(*) c FROM paper_orders").fetchone()["c"] == 1
-    assert conn.execute("SELECT COUNT(*) c FROM trades").fetchone()["c"] == 1  # only seed
-    assert conn.execute(
-        "SELECT COUNT(*) c FROM predictions WHERE decided LIKE 'rest_%'"
-        " OR reason='taker_fallback'").fetchone()["c"] == 0
+# NOTE (Task 6): a prior version of this file had
+# test_quote_iteration_halts_on_daily_loss_live_mode asserting that a live
+# daily-loss breach hard-stops everything (nothing new, pre-existing order
+# just cancelled) -- the same as killswitch. The live-stack design spec
+# supersedes that: a live money-book breach cancels REAL orders and stops
+# REAL placement, but does NOT hard-stop the tick -- it continues exactly
+# like a paper daemon, off-book, so the model record never stops (see
+# test_live_money_halt_cancels_real_continues_paper_off_book below). Only
+# killswitch keeps the old hard-stop-and-return semantics (see
+# test_live_killswitch_cancels_engine_and_returns below). The obsolete test
+# was removed rather than left asserting disproven behavior.
 
 def test_quote_iteration_paper_continues_off_book_on_daily_loss(tmp_path):
     # PAPER mode: the cap freezes the MONEY book only. The daemon keeps
@@ -360,6 +348,70 @@ def test_quote_iteration_never_clobbers_settled_market(tmp_path):
     row = conn.execute("SELECT result FROM kalshi_markets WHERE ticker='M1'").fetchone()
     assert row["result"] == "yes"
 
+# --- Task 6: mode-filtered risk, live money-book, depth cap, balance guard. ---
+
+def test_live_quote_iteration_places_via_engine_with_depth_cap(tmp_path):
+    deps, market, conn = _deps(tmp_path, 0.51)     # desired yes@48x30
+    import dataclasses
+    deps.cfg = dataclasses.replace(Config(), env="demo", mode="live")
+    from helpers import FakeKC as EngineKC
+    from btc_edge.live_engine import LiveOrderEngine
+    ekc = EngineKC()
+    deps.engine = LiveOrderEngine(conn, ekc, deps.cfg)
+    # quote fixture has yes_bid_qty=200 -> cap 25% = 50 >= 30 -> uncapped
+    scheduler.quote_iteration(deps, market, MARK + 90)
+    assert len(ekc.created) == 1 and ekc.created[0][2] == 30
+    # thin book: qty 8 -> cap max(1, 2) = 2
+    deps.kc.quote = store.Quote("M1", MARK + 120, 47, 48, 52, 53, 8, 150)
+    ekc.created.clear()
+    for o in store.open_live_orders(conn, "M1"):
+        store.close_live_order(conn, o["id"], "cancelled", MARK + 115)
+    scheduler.quote_iteration(deps, market, MARK + 120)
+    assert ekc.created and ekc.created[0][2] == 2
+
+def test_live_money_halt_cancels_real_continues_paper_off_book(tmp_path):
+    deps, market, conn = _deps(tmp_path, 0.51)
+    import dataclasses
+    deps.cfg = dataclasses.replace(Config(), env="demo", mode="live")
+    from helpers import FakeKC as EngineKC
+    from btc_edge.live_engine import LiveOrderEngine
+    ekc = EngineKC()
+    deps.engine = LiveOrderEngine(conn, ekc, deps.cfg)
+    pid = store.insert_prediction(conn, mark_ts=MARK - 900, ticker="OTHER", p_up=.5,
+        baseline_p=.5, strike=100.0, typical_move_bps=8.0, features_json="{}",
+        model_version="x", decided="buy_yes", reason="")
+    tid = store.insert_trade(conn, prediction_id=pid, ticker="OTHER", mode="live",
+        side="yes", contracts=10, price_cents=60, fee_cents=0, ts=MARK - 600)
+    store.settle_trade(conn, tid, "no", -1200)      # beyond live $10 cap (=1000)
+    deps.cfg = dataclasses.replace(deps.cfg, max_daily_loss_cents=1000)
+    scheduler.quote_iteration(deps, market, MARK + 90)
+    assert ekc.created == []                        # no REAL orders while halted
+    paper = store.open_paper_orders(conn, "M1")
+    assert len(paper) == 1 and paper[0]["on_book"] == 0   # model record continues
+
+def test_live_killswitch_cancels_engine_and_returns(tmp_path):
+    # Killswitch is a hard stop in every env/mode -- unlike a money-book
+    # breach, it must cancel real orders AND return immediately (no
+    # paper-off-book continuation, no new predictions this tick).
+    import dataclasses
+    deps, market, conn = _deps(tmp_path, 0.51)
+    ks = tmp_path / "KILLSWITCH"
+    ks.touch()
+    deps.cfg = dataclasses.replace(Config(), env="demo", mode="live",
+                                   killswitch_path=str(ks))
+    from helpers import FakeKC as EngineKC
+    from btc_edge.live_engine import LiveOrderEngine
+    from btc_edge.quoter import QuoteAction
+    ekc = EngineKC()
+    deps.engine = LiveOrderEngine(conn, ekc, deps.cfg)
+    deps.engine.apply([QuoteAction(op="place", side="yes", price_cents=47, contracts=5)],
+                      "M1", lambda a: 1, MARK)
+    scheduler.quote_iteration(deps, market, MARK + 90)
+    assert store.open_live_orders(conn, "M1") == []
+    assert "k101" in ekc.cancelled
+    assert conn.execute("SELECT COUNT(*) c FROM predictions").fetchone()["c"] == 0
+    assert store.open_paper_orders(conn, "M1") == []
+
 # --- Task 5: crash safety wiring (startup/shutdown cancel-all, SIGTERM). ---
 
 def test_live_startup_sweep_cancels_ours_and_orphans(tmp_path):
@@ -418,3 +470,19 @@ def test_live_gate_ok_env_aware():
     assert scheduler._live_gate_ok(prod_gated) is True
     assert scheduler._live_gate_ok(demo_ungated) is True
     assert scheduler._live_gate_ok(paper_prod_ungated) is True
+
+def test_balance_guard_blocks_below_80pct_of_bankroll():
+    # Config drift protection: run_daemon's live startup must refuse to
+    # trade if the real account balance has fallen materially below the
+    # configured bankroll_cents (sizing math would be wrong otherwise).
+    cfg = Config()  # bankroll_cents=100_000 -> floor is 80_000
+
+    class BalanceKC:
+        def __init__(self, balance):
+            self.balance = balance
+        def get_balance(self):
+            return self.balance
+
+    assert scheduler._balance_guard_ok(cfg, BalanceKC(79_999)) is False
+    assert scheduler._balance_guard_ok(cfg, BalanceKC(80_000)) is True    # exactly at floor
+    assert scheduler._balance_guard_ok(cfg, BalanceKC(100_000)) is True

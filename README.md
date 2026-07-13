@@ -181,10 +181,14 @@ any change to `mode`/`[gate] passed`.
 - **Mode:** `paper` (config.toml `mode = "paper"`, `[gate] passed = false`).
 - **Track A gate: FAILS.** Historical replay over the ~2.2 months of
   available Kalshi settlement history (2026-05-06 onward) shows the model
-  has no edge versus Kalshi's own pricing: replay P&L is **-$6,851** over
-  May–June 2026, and the market's Brier score is better calibrated than the
-  model's. Track A requires positive P&L across ≥3 distinct months and
-  model Brier < market Brier — neither holds today.
+  has no edge versus Kalshi's own pricing. Under the current config
+  (`entry_delay_s = 75`, recomputed 2026-07-13): **-$9,807.82 over 4,205
+  trades**, model Brier 0.25082 vs market Brier **0.21989** — the market is
+  clearly better calibrated. (The earlier 5s-timing run showed -$6,851 over
+  May–June; entering a minute later makes the market's informational edge
+  even larger. Both runs preserved in `.superpowers/sdd/task-13-report.md`.)
+  Track A requires positive P&L across ≥3 distinct months and model Brier <
+  market Brier — neither holds under any tested timing.
 - **Live mode is blocked** by `[gate] passed = false` in `config.toml`
   (enforced at `Config` construction time, not just convention) — the
   daemon cannot trade real money until Track A and Track B both pass.
@@ -196,16 +200,18 @@ any change to `mode`/`[gate] passed`.
   across all market conditions.
 - **Observed at smoke-test time (2026-07-13):** all three real marks
   watched during install (09:45, 10:00, 10:15 UTC) skipped with
-  `no_market` — the model/quote path never even ran. Root cause: Kalshi's
-  next-window market doesn't appear via `GET /markets?status=open` exactly
-  at its nominal `open_time`; it showed up ~40s later in manual checks,
-  while the daemon queries at `mark_ts + entry_delay_s` (default 5s) — too
-  early. This is a real listing-latency characteristic of Kalshi's API, not
-  a crash, and it self-heals every 15 minutes, but at `entry_delay_s=5` the
-  daemon may skip most/all marks with `no_market` and rarely reach a real
-  trade decision. Recommended follow-up: bump `entry_delay_s` to ~30-45s in
-  `config.toml` (not changed here — out of scope for this task) and
-  re-verify.
+  `no_market` — Kalshi's next-window market doesn't appear via
+  `GET /markets?status=open` at its nominal `open_time`; it showed up ~40s
+  later in manual checks, while the daemon was querying at
+  `mark_ts + entry_delay_s` with the old default of 5s — too early.
+  **Resolved:** `entry_delay_s = 75` in `config.toml` (applied and daemon
+  restarted the same day). Note the knob is shared with replay/gate
+  (replay fills at the first market candle at/after `mark + entry_delay_s`),
+  so Track A numbers were recomputed under 75s — see Track A bullet above.
+  The full pipeline (features → model → baseline → live quote → decision →
+  paper broker) was separately proven end-to-end during the smoke test by
+  invoking the daemon's own `run_cycle` once the 10:15 market listed: it
+  recorded `p_up=0.471 → buy_no`, 69 contracts @ 44¢ (paper trade id=1).
 - **Known data gap:** 2026-07-01 through 2026-07-05 is missing from the
   1-minute price archive. Coinbase's public candles endpoint only serves a
   recent rolling window, so this gap is backfillable via Coinbase *only* if

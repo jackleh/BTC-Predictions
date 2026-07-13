@@ -2,8 +2,11 @@ mode = "paper"
 series_ticker = "KXBTC15M"
 # Kalshi lists each interval's market ~40s AFTER the nominal mark (observed live,
 # 2026-07-13: three consecutive marks all skipped no_market at +5s). 75s waits out
-# that listing latency with margin and matches the replay harness's effective entry
-# timing (first minute-candle at mark+60), keeping Track B comparable to Track A.
+# that listing latency with margin. NOTE: this knob is SHARED with the replay/gate
+# harness (replay.entry_ts = mark + entry_delay_s), so changing it changes which
+# historical candle replay fills at. Track A was recomputed under 75s on 2026-07-13:
+# -$9,807.82 over 4,205 trades, brier_model 0.25082 vs brier_market 0.21989 — still
+# a clear FAIL (the 5s-era numbers, -$6,851.47, are preserved in task-13's report).
 entry_delay_s = 75
 
 [gate]

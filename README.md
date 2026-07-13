@@ -355,6 +355,70 @@ Rationale:
   deployment only accumulates the Track B evidence that answers whether V2
   is worth pursuing further; it does not bypass anything.
 
+## Web UI
+
+A small local Flask app for watching the live signal and reviewing
+historical results, read-only against the daemon's own SQLite DB (opened via
+`store.connect_ro`, never written to by the web process). Flask is already
+in `pyproject.toml`'s `dependencies` (`flask>=3.1.3`, added via `uv add
+flask`) — `uv sync` installs it along with everything else, no separate
+step needed.
+
+```bash
+uv run btc-edge web --port 8080     # http://127.0.0.1:8080 (default port 8080)
+```
+
+**Signals** (`/`, the index page) shows the newest quote-loop prediction:
+ticker, strike, minutes left, quote (bid/ask/size both sides), the model's
+`p_hat` vs. market mid, the resulting action, and Kelly-sized taker/maker/flat
+contract counts for a bankroll/fraction/flat-stake you control in the page's
+controls (persisted to `localStorage`). It polls `/api/signal` every 30s.
+**This page mirrors the daemon's own live `p̂` and decision logic exactly**
+(same `kelly_contracts`/fee math, same "newest prediction row" query the
+daemon itself writes) — it does not compute an independent view. If the
+daemon is down, or the newest prediction is older than `2 * quote_loop_seconds`,
+or the market interval has closed, the page shows a **STALE** banner instead
+of numbers: there is no live signal to act on in that state, mirrored or not.
+
+**Results** (`/results`) shows the audit trail: settled trades, win rate, net
+P&L, model vs. market Brier, the fill-quality table (placed/filled/cancelled,
+fill rate, avg fill-vs-mid), the calibration table, minute-Brier (when any
+maker fills exist), and daily P&L, all from `report`'s existing functions via
+`/api/records` — no new aggregation logic, this is the same math `uv run
+btc-edge report` prints.
+
+The same page also hosts a **Simulator**: it replays an exported per-trade
+ledger against a bankroll/Kelly-fraction/fee mode you control, client-side
+(instant re-pricing as you move the controls, MLB-Predictions-style) with a
+server-side mirror at `/api/simulate` as the tested source of truth and a
+no-JS fallback. Generate the ledger first:
+
+```bash
+uv run btc-edge export-ledger       # writes <cfg.models_dir>/ledger.json
+```
+
+Until that file exists, the Results page shows a "no ledger yet" panel with
+this same command instead of the simulator. Read the caveats panel on that
+page before trusting a simulated number — in particular, verbatim:
+
+> **Candle-fill optimism** — Digging into *why* the fill rate was so high
+> (99.8%, essentially zero counterfactual P&L left on the table by unfilled
+> orders) showed this isn't a logic bug: Kalshi's 1-minute candle width on
+> `KXBTC15M` has a median of 12¢ (mean 14.5¢) on a genuinely volatile
+> underlying, so a maker order resting 1¢ inside the touch is very likely
+> triggered by *some* trade within the next minute — but replay's
+> candle-fill rule only checks whether price *traded through* the order, not
+> whether a real counterparty was willing to trade the *full size* at that
+> exact price against *this* order specifically. In other words:
+> **replay's pessimistic-by-construction fill rule is still too generous to
+> measure real adverse selection** — the honest test needs Kalshi's actual
+> trade prints, which only exist once orders are genuinely resting live.
+
+(The simulator replays the exported ledger's real recorded outcomes under
+counterfactual bankroll/Kelly parameters — it is a backtest of history you
+already have, not a forecast; sizing math is identical to what actually
+happened, not an improvement over it.)
+
 ## Current status
 
 ### V1 (taker)

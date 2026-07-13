@@ -59,6 +59,33 @@ def paper_summary(conn) -> dict:
 def _gaps(conn) -> int:
     return conn.execute("SELECT COUNT(*) c FROM gaps").fetchone()["c"]
 
+def paper_calibration(conn, bins=10) -> list:
+    """Calibration table over settled paper trades: model% vs actual% per bucket.
+
+    Reuses the same join as paper_summary (trades + predictions), computing
+    side-adjusted p: p_up for yes side, 1-p_up for no side. y=1 if trade won.
+    Returns model.calibration_table(y, p, bins) with empty bins when no trades.
+    """
+    # Import model here to avoid circular import
+    from . import model
+    import numpy as np
+
+    rows = conn.execute(
+        """SELECT t.*, p.p_up FROM trades t JOIN predictions p ON p.id=t.prediction_id
+           WHERE t.status='settled' AND t.mode='paper'""").fetchall()
+
+    y = []
+    p = []
+    for t in rows:
+        won = 1.0 if t["result"] == t["side"] else 0.0
+        p_model = t["p_up"] if t["side"] == "yes" else 1 - t["p_up"]
+        y.append(won)
+        p.append(p_model)
+
+    # calibration_table handles empty arrays gracefully, returning bins with n=0
+    return model.calibration_table(y if y else np.array([], dtype=float),
+                                    p if p else np.array([], dtype=float), bins)
+
 def fill_quality(conn) -> dict:
     """Maker-order fill-quality diagnostics from the `paper_orders` table.
 

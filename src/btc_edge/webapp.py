@@ -4,7 +4,7 @@ import time
 
 import flask
 
-from . import decision, fees, store
+from . import decision, fees, report, store
 
 # Picks the newest quote-loop-produced predictions row per the Task 2 brief's data
 # assembly rule (decided already set, or reason marks a recorded-but-not-executed cycle).
@@ -71,6 +71,32 @@ def create_app(cfg, now_fn=time.time):
             return flask.jsonify({"error": "ledger not generated"}), 404
         with open(path) as f:
             return flask.jsonify(json.load(f))
+
+    @app.route("/api/records")
+    def api_records():
+        """Results page records section: paper_summary, fill_quality, calibration, gate flags."""
+        db = _db()
+        summary = report.paper_summary(db)
+        fq = report.fill_quality(db)
+        calibration = report.paper_calibration(db)
+        # minute_brier may not exist in this branch point (added in V2 merge)
+        minute_brier = None
+        try:
+            minute_brier = report.minute_brier(db)
+        except AttributeError:
+            # minute_brier function may not exist; omit it from response
+            pass
+
+        result = {
+            **summary,  # settled, wins, pnl_cents, brier_model, brier_market, gaps, daily
+            "fill_quality": fq,
+            "calibration": calibration,
+            "gate": {"passed": cfg.gate_passed, "mode": cfg.mode},
+        }
+        if minute_brier is not None:
+            result["minute_brier"] = minute_brier
+
+        return flask.jsonify(result)
 
     return app
 

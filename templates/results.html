@@ -5,8 +5,75 @@
 {% block content %}
 <h1>Trade Results</h1>
 
+<style>
+    .stats-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+        gap: 1rem;
+        margin-bottom: 2rem;
+    }
+
+    .stat-tile {
+        background-color: var(--panel-bg);
+        border: 1px solid var(--muted);
+        border-radius: 4px;
+        padding: 1.5rem;
+        text-align: center;
+    }
+
+    .stat-tile .label {
+        color: var(--muted);
+        font-size: 0.85rem;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        margin-bottom: 0.5rem;
+    }
+
+    .stat-tile .value {
+        color: var(--ink);
+        font-size: 1.5rem;
+        font-weight: bold;
+        font-family: 'Courier New', monospace;
+    }
+
+    .stat-tile .value.positive {
+        color: #90ee90;
+    }
+
+    .stat-tile .value.negative {
+        color: #ff6b6b;
+    }
+</style>
+
+<div class="stats-grid" id="statsGrid">
+    <div class="stat-tile">
+        <div class="label">Settled Trades</div>
+        <div class="value" id="settledValue">—</div>
+    </div>
+    <div class="stat-tile">
+        <div class="label">Wins</div>
+        <div class="value" id="winsValue">—</div>
+    </div>
+    <div class="stat-tile">
+        <div class="label">Win Rate</div>
+        <div class="value" id="winRateValue">—</div>
+    </div>
+    <div class="stat-tile">
+        <div class="label">Net P&L</div>
+        <div class="value" id="pnlValue">—</div>
+    </div>
+    <div class="stat-tile">
+        <div class="label">Brier (Model)</div>
+        <div class="value" id="brierModelValue">—</div>
+    </div>
+    <div class="stat-tile">
+        <div class="label">Brier (Market)</div>
+        <div class="value" id="brierMarketValue">—</div>
+    </div>
+</div>
+
 <div class="panel">
-    <p class="label">Summary Statistics</p>
+    <p class="label">Fill Quality (Maker Orders)</p>
     <table>
         <thead>
             <tr>
@@ -14,42 +81,124 @@
                 <th>Value</th>
             </tr>
         </thead>
-        <tbody>
-            <tr>
-                <td>Total Trades</td>
-                <td>—</td>
-            </tr>
-            <tr>
-                <td>Win Rate</td>
-                <td>—</td>
-            </tr>
-            <tr>
-                <td>Profit/Loss</td>
-                <td>—</td>
-            </tr>
+        <tbody id="fillQualityBody">
+            <tr><td colspan="2">Loading...</td></tr>
         </tbody>
     </table>
 </div>
 
 <div class="panel">
-    <p class="label">Trade History</p>
+    <p class="label">Calibration (Model % vs Actual %)</p>
+    <table>
+        <thead>
+            <tr>
+                <th>Probability Range</th>
+                <th>Samples (n)</th>
+                <th>Model Mean P</th>
+                <th>Actual Win Rate</th>
+            </tr>
+        </thead>
+        <tbody id="calibrationBody">
+            <tr><td colspan="4">Loading...</td></tr>
+        </tbody>
+    </table>
+</div>
+
+<div class="panel">
+    <p class="label">Daily P&L</p>
     <table>
         <thead>
             <tr>
                 <th>Date</th>
-                <th>Ticker</th>
-                <th>Result</th>
                 <th>P&L</th>
             </tr>
         </thead>
-        <tbody>
-            <tr>
-                <td>—</td>
-                <td>—</td>
-                <td>—</td>
-                <td>—</td>
-            </tr>
+        <tbody id="dailyPnlBody">
+            <tr><td colspan="2">—</td></tr>
         </tbody>
     </table>
 </div>
+
+<script>
+async function loadRecords() {
+    try {
+        const response = await fetch('/api/records');
+        if (!response.ok) throw new Error('Failed to load records');
+        const data = await response.json();
+
+        // Update stat tiles
+        document.getElementById('settledValue').textContent = data.settled;
+        document.getElementById('winsValue').textContent = data.wins;
+
+        if (data.settled > 0) {
+            const winRate = (data.wins / data.settled * 100).toFixed(1);
+            document.getElementById('winRateValue').textContent = winRate + '%';
+        } else {
+            document.getElementById('winRateValue').textContent = '—';
+        }
+
+        const pnlUsd = (data.pnl_cents / 100).toFixed(2);
+        const pnlElem = document.getElementById('pnlValue');
+        pnlElem.textContent = '$' + pnlUsd;
+        pnlElem.className = 'value ' + (data.pnl_cents >= 0 ? 'positive' : 'negative');
+
+        if (data.brier_model !== null) {
+            document.getElementById('brierModelValue').textContent = data.brier_model.toFixed(5);
+        } else {
+            document.getElementById('brierModelValue').textContent = '—';
+        }
+
+        if (data.brier_market !== null) {
+            document.getElementById('brierMarketValue').textContent = data.brier_market.toFixed(5);
+        } else {
+            document.getElementById('brierMarketValue').textContent = '—';
+        }
+
+        // Update fill quality
+        const fq = data.fill_quality;
+        const fillQualityHtml = `
+            <tr><td>Placed</td><td>${fq.placed}</td></tr>
+            <tr><td>Filled</td><td>${fq.filled}</td></tr>
+            <tr><td>Cancelled</td><td>${fq.cancelled}</td></tr>
+            <tr><td>Open</td><td>${fq.open}</td></tr>
+            <tr><td>Fill Rate</td><td>${fq.fill_rate !== null ? (fq.fill_rate * 100).toFixed(1) + '%' : '—'}</td></tr>
+            <tr><td>Filled P&L</td><td>${fq.filled_pnl_cents !== null ? '$' + (fq.filled_pnl_cents / 100).toFixed(2) : '—'}</td></tr>
+            <tr><td>Avg Fill vs Mid</td><td>${fq.avg_fill_vs_mid_cents !== null ? fq.avg_fill_vs_mid_cents.toFixed(1) + 'c' : '—'}</td></tr>
+        `;
+        document.getElementById('fillQualityBody').innerHTML = fillQualityHtml;
+
+        // Update calibration
+        if (data.calibration && data.calibration.length > 0) {
+            let calibrationHtml = '';
+            for (const bin of data.calibration) {
+                const loPercent = (bin.lo * 100).toFixed(0);
+                const hiPercent = (bin.hi * 100).toFixed(0);
+                const pMean = bin.p_mean !== null ? (bin.p_mean * 100).toFixed(1) : '—';
+                const yRate = bin.y_rate !== null ? (bin.y_rate * 100).toFixed(1) : '—';
+                calibrationHtml += `<tr><td>${loPercent}% - ${hiPercent}%</td><td>${bin.n}</td><td>${pMean}%</td><td>${yRate}%</td></tr>`;
+            }
+            document.getElementById('calibrationBody').innerHTML = calibrationHtml;
+        }
+
+        // Update daily P&L
+        if (data.daily && data.daily.length > 0) {
+            let dailyHtml = '';
+            for (const day of data.daily) {
+                const pnl = (day.pnl_cents / 100).toFixed(2);
+                const pnlClass = day.pnl_cents >= 0 ? 'positive' : 'negative';
+                dailyHtml += `<tr><td>${day.day}</td><td class="${pnlClass}">$${pnl}</td></tr>`;
+            }
+            document.getElementById('dailyPnlBody').innerHTML = dailyHtml;
+        } else {
+            document.getElementById('dailyPnlBody').innerHTML = '<tr><td colspan="2">—</td></tr>';
+        }
+    } catch (error) {
+        console.error('Error loading records:', error);
+        document.getElementById('settledValue').textContent = 'Error';
+    }
+}
+
+// Load records on page load
+loadRecords();
+</script>
 {% endblock %}

@@ -1,31 +1,10 @@
 import dataclasses
 import logging
+from helpers import FakeKC
 from btc_edge import store
 from btc_edge.config import Config
 from btc_edge.live_engine import LiveOrderEngine
 from btc_edge.quoter import QuoteAction
-
-class FakeKC:
-    def __init__(self):
-        self.created, self.cancelled = [], []
-        self.fills, self.resting = [], []
-        self.next_id = 100
-    def create_order(self, ticker, side, count, price_cents, client_order_id):
-        self.created.append((ticker, side, count, price_cents, client_order_id))
-        self.next_id += 1
-        return {"order": {"order_id": f"k{self.next_id}", "client_order_id": client_order_id}}
-    def cancel_order(self, order_id):
-        self.cancelled.append(order_id)
-        return {"order": {"order_id": order_id, "status": "canceled"}}
-    def get_fills(self, ticker=None, min_ts=None, limit=100):
-        return {"fills": self.fills}
-    def get_orders(self, ticker=None, status=None):
-        orders = self.resting
-        if status is not None:
-            # fixtures without an explicit "status" key represent resting
-            # orders (matches every pre-existing test's assumption).
-            orders = [o for o in orders if o.get("status", "resting") == status]
-        return {"orders": orders}
 
 CFG = dataclasses.replace(Config(), env="demo")
 

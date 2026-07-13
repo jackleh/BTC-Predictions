@@ -365,7 +365,7 @@ def test_quote_iteration_never_clobbers_settled_market(tmp_path):
 def test_live_startup_sweep_cancels_ours_and_orphans(tmp_path):
     import dataclasses
     from btc_edge.live_engine import LiveOrderEngine
-    from tests.test_live_engine import FakeKC
+    from helpers import FakeKC
     conn = store.connect(str(tmp_path / "t.db"))
     kc = FakeKC()
     cfg = dataclasses.replace(Config(), env="demo", mode="live")
@@ -388,7 +388,7 @@ def test_live_startup_sweep_reaches_phantom_age_out(tmp_path):
     # cancel_all then closes it out like every other surviving open order.
     import dataclasses
     from btc_edge.live_engine import LiveOrderEngine
-    from tests.test_live_engine import FakeKC
+    from helpers import FakeKC
     conn = store.connect(str(tmp_path / "t.db"))
     kc = FakeKC()
     cfg = dataclasses.replace(Config(), env="demo", mode="live")

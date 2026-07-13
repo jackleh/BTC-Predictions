@@ -12,6 +12,8 @@ def main(argv=None):
     bp.add_argument("--end", required=True, help="YYYY-MM, last full Binance monthly archive")
     sub.add_parser("backfill-kalshi")
     sub.add_parser("movestats")
+    sub.add_parser("train")
+    sub.add_parser("backtest")
     args = ap.parse_args(argv)
     if args.cmd == "discover":
         from . import kalshi
@@ -57,3 +59,14 @@ def main(argv=None):
         print(f"_all bucket: n={allb['n']}, mean_bps={allb['mean_bps']:.2f}, "
               f"std_bps={allb['std_bps']:.2f}, mean_abs_bps={allb['mean_abs_bps']:.2f}, "
               f"p_up={allb['p_up']:.4f}")
+    elif args.cmd == "train":
+        from . import dataset, model, store
+        cfg = load_config()
+        conn = store.connect(cfg.db_path)
+        X, y, ts = dataset.build(conn)
+        print(f"dataset: n={len(X)} features={X.shape[1]}")
+        version = model.train(X, y, ts, cfg.models_dir)
+        print(f"trained model {version} -> {cfg.models_dir}")
+    elif args.cmd == "backtest":
+        # Wired in Task 13.
+        raise NotImplementedError("backtest is implemented in Task 13")

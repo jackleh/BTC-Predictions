@@ -14,6 +14,7 @@ def main(argv=None):
     sub.add_parser("movestats")
     sub.add_parser("train")
     sub.add_parser("backtest")
+    sub.add_parser("run")
     args = ap.parse_args(argv)
     if args.cmd == "discover":
         from . import kalshi
@@ -70,3 +71,6 @@ def main(argv=None):
     elif args.cmd == "backtest":
         # Wired in Task 13.
         raise NotImplementedError("backtest is implemented in Task 13")
+    elif args.cmd == "run":
+        from . import scheduler
+        scheduler.run_daemon(load_config())

@@ -14,7 +14,8 @@ from .quoter import RestingOrder, desired_orders
 from .replay import ReplayResult
 from .store import Quote
 
-def run_maker_replay(conn, model, stats: dict, cfg: Config, price_source="binance") -> ReplayResult:
+def run_maker_replay(conn, model, stats: dict, cfg: Config, price_source="binance",
+                     collect: list | None = None) -> ReplayResult:
     r = ReplayResult()
     sq_m, sq_k, n_scored = 0.0, 0.0, 0
     # Same no-leakage boundary as v1's replay (see replay.run_replay's
@@ -96,6 +97,24 @@ def run_maker_replay(conn, model, stats: dict, cfg: Config, price_source="binanc
                         # First fill wins: one position per market.
                         position = (side, order.price_cents, filled)
                         r.orders_filled += 1
+                        if collect is not None:
+                            # p_hat/quote here are whatever the most recent minute
+                            # with valid features set them to -- i.e. the values
+                            # active when this order was last placed/repriced,
+                            # even if that was an earlier minute than the fill.
+                            collect.append({
+                                "ts": minute_ts + 60,
+                                "ticker": mkt["ticker"],
+                                "minute": m + 1,
+                                "side": side,
+                                "price_cents": order.price_cents,
+                                "contracts": filled,
+                                "p_hat": round(p_hat, 4),
+                                "market_mid": round(
+                                    (quote.yes_bid + quote.yes_ask) / 200, 4),
+                                "result": mkt["result"],
+                                "won": (side == "yes") == outcome_yes,
+                            })
                         del open_orders[side]
                         break
             if position is not None:

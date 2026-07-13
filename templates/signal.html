@@ -1,0 +1,307 @@
+{% extends "base.html" %}
+
+{% block title %}Signals - BTC-Edge{% endblock %}
+
+{% block content %}
+<h1>Live Signal</h1>
+
+<div id="stale-banner" class="banner banner-stale" style="display:none">
+    STALE — daemon data is old or the market interval has closed. No actionable signal.
+</div>
+
+<div class="panel">
+    <p class="label">Controls</p>
+    <div class="controls">
+        <label>Bankroll ($)
+            <input type="number" id="bankroll" min="0" step="1" value="1000">
+        </label>
+        <label>Kelly fraction
+            <input type="number" id="fraction" min="0" max="1" step="0.05" value="0.25">
+        </label>
+        <label>Flat stake ($)
+            <input type="number" id="flat" min="0" step="1" value="50">
+        </label>
+    </div>
+</div>
+
+<div class="panel">
+    <p class="label">Market</p>
+    <div class="grid">
+        <p><span class="label">Ticker</span><br><span id="ticker">—</span></p>
+        <p><span class="label">Strike</span><br><span id="strike">—</span></p>
+        <p><span class="label">Minutes left</span><br><span id="minutes-left">—</span></p>
+        <p><span class="label">Data age</span><br><span id="age">—</span></p>
+    </div>
+</div>
+
+<div class="panel">
+    <p class="label">Quote</p>
+    <table>
+        <thead>
+            <tr><th></th><th>Bid</th><th>Ask</th><th>Bid size</th></tr>
+        </thead>
+        <tbody>
+            <tr><td>YES</td><td id="yes-bid">—</td><td id="yes-ask">—</td><td id="yes-bid-qty">—</td></tr>
+            <tr><td>NO</td><td id="no-bid">—</td><td id="no-ask">—</td><td id="no-bid-qty">—</td></tr>
+        </tbody>
+    </table>
+</div>
+
+<div class="panel">
+    <p class="label">Signal</p>
+    <p class="signal-action" id="signal-action">—</p>
+    <p id="signal-reason">—</p>
+    <p><span class="label">Model p̂</span> <span id="p-hat">—</span>
+       &nbsp;&nbsp; <span class="label">Market mid</span> <span id="market-mid">—</span></p>
+    <p class="model-version" id="model-version"></p>
+</div>
+
+<div class="panel">
+    <p class="label">Sizing</p>
+    <div class="grid sizing-grid">
+        <div class="sizing-col">
+            <p class="label">Taker (cross the spread)</p>
+            <p>Side <span id="taker-side">—</span></p>
+            <p>Price <span id="taker-price">—</span></p>
+            <p>Fee <span id="taker-fee">—</span></p>
+            <p>Contracts <span id="taker-contracts">—</span></p>
+            <p>Cost <span id="taker-cost">—</span></p>
+            <p class="capped" id="taker-capped"></p>
+        </div>
+        <div class="sizing-col">
+            <p class="label">Maker (rest at improved price)</p>
+            <p>Side <span id="maker-side">—</span></p>
+            <p>Price <span id="maker-price">—</span></p>
+            <p>Contracts <span id="maker-contracts">—</span></p>
+            <p>Cost <span id="maker-cost">—</span></p>
+            <p class="capped" id="maker-capped"></p>
+        </div>
+        <div class="sizing-col">
+            <p class="label">Flat stake</p>
+            <p>Contracts <span id="flat-contracts">—</span></p>
+        </div>
+    </div>
+</div>
+
+<div class="panel gate-footer" id="gate-footer">—</div>
+
+<style>
+    .banner {
+        padding: 1rem 1.5rem;
+        margin-bottom: 1.5rem;
+        border-radius: 4px;
+        font-weight: bold;
+        letter-spacing: 0.05em;
+    }
+
+    .banner-stale {
+        background-color: #3a2020;
+        border: 1px solid #b85c5c;
+        color: #ff9a9a;
+    }
+
+    @media (prefers-color-scheme: light) {
+        .banner-stale {
+            background-color: #fde8e8;
+            border-color: #c0392b;
+            color: #922b21;
+        }
+    }
+
+    .controls {
+        display: flex;
+        gap: 2rem;
+        flex-wrap: wrap;
+    }
+
+    .controls label {
+        display: flex;
+        flex-direction: column;
+        gap: 0.25rem;
+        color: var(--muted);
+        font-size: 0.85rem;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+    }
+
+    .controls input {
+        background-color: var(--surface);
+        color: var(--ink);
+        border: 1px solid var(--muted);
+        border-radius: 4px;
+        padding: 0.5rem;
+        font-family: inherit;
+        font-size: 1rem;
+        width: 10rem;
+    }
+
+    .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+        gap: 1rem;
+    }
+
+    .sizing-grid {
+        grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    }
+
+    .sizing-col p {
+        margin-bottom: 0.35rem;
+    }
+
+    .signal-action {
+        font-size: 1.5rem;
+        font-weight: bold;
+        margin-bottom: 0.5rem;
+    }
+
+    .capped {
+        color: #e0a94e;
+        font-size: 0.85rem;
+    }
+
+    .model-version {
+        color: var(--muted);
+        font-size: 0.75rem;
+        margin-top: 0.15rem;
+    }
+
+    .gate-footer {
+        text-align: center;
+        font-weight: bold;
+        letter-spacing: 0.05em;
+    }
+
+    .gate-footer.paper {
+        color: #e0a94e;
+    }
+
+    .gate-footer.live {
+        color: #6fbf73;
+    }
+</style>
+
+<script>
+(function () {
+    "use strict";
+
+    const REFRESH_MS = 30000;
+    const bankrollInput = document.getElementById("bankroll");
+    const fractionInput = document.getElementById("fraction");
+    const flatInput = document.getElementById("flat");
+
+    function loadPersisted() {
+        const saved = {
+            bankroll: localStorage.getItem("btc-edge:bankroll"),
+            fraction: localStorage.getItem("btc-edge:fraction"),
+            flat: localStorage.getItem("btc-edge:flat"),
+        };
+        if (saved.bankroll !== null) bankrollInput.value = saved.bankroll;
+        if (saved.fraction !== null) fractionInput.value = saved.fraction;
+        if (saved.flat !== null) flatInput.value = saved.flat;
+    }
+
+    function persist() {
+        localStorage.setItem("btc-edge:bankroll", bankrollInput.value);
+        localStorage.setItem("btc-edge:fraction", fractionInput.value);
+        localStorage.setItem("btc-edge:flat", flatInput.value);
+    }
+
+    function fmtPct(x) {
+        return (x * 100).toFixed(1) + "%";
+    }
+
+    function fmtCents(c) {
+        return c + "¢";
+    }
+
+    function setText(id, text) {
+        document.getElementById(id).textContent = text;
+    }
+
+    function renderStale(age_s) {
+        document.getElementById("stale-banner").style.display = "block";
+        setText("age", age_s === null || age_s === undefined ? "—" : age_s + "s");
+    }
+
+    function renderFresh(data) {
+        document.getElementById("stale-banner").style.display = "none";
+
+        setText("ticker", data.ticker);
+        setText("strike", data.strike);
+        setText("minutes-left", data.minutes_left.toFixed(1));
+        setText("age", data.age_s + "s");
+
+        setText("yes-bid", fmtCents(data.quote.yes_bid));
+        setText("yes-ask", fmtCents(data.quote.yes_ask));
+        setText("yes-bid-qty", data.quote.yes_bid_qty);
+        setText("no-bid", fmtCents(data.quote.no_bid));
+        setText("no-ask", fmtCents(data.quote.no_ask));
+        setText("no-bid-qty", data.quote.no_bid_qty);
+
+        setText("signal-action", data.signal.action.toUpperCase().replace("_", " "));
+        setText("signal-reason", data.signal.reason);
+        setText("p-hat", fmtPct(data.p_hat));
+        setText("market-mid", fmtPct(data.market_mid));
+        setText("model-version", "model: " + data.model_version);
+
+        const taker = data.sizing.taker;
+        setText("taker-side", taker.side.toUpperCase());
+        setText("taker-price", fmtCents(taker.price));
+        setText("taker-fee", fmtCents(taker.fee));
+        setText("taker-contracts", taker.contracts);
+        setText("taker-cost", fmtCents(taker.cost_cents));
+        setText("taker-capped", taker.capped_by ? "capped by " + taker.capped_by : "");
+
+        const maker = data.sizing.maker;
+        setText("maker-side", maker.side.toUpperCase());
+        setText("maker-price", fmtCents(maker.price));
+        setText("maker-contracts", maker.contracts);
+        setText("maker-cost", fmtCents(maker.cost_cents));
+        setText("maker-capped", maker.capped_by ? "capped by " + maker.capped_by : "");
+
+        setText("flat-contracts", data.sizing.flat.contracts);
+
+        const footer = document.getElementById("gate-footer");
+        if (data.gate.passed) {
+            footer.textContent = "LIVE MODE — gate passed (mode: " + data.gate.mode + ")";
+            footer.className = "panel gate-footer live";
+        } else {
+            footer.textContent = "PAPER MODE — live gate not passed";
+            footer.className = "panel gate-footer paper";
+        }
+    }
+
+    function refresh() {
+        const params = new URLSearchParams({
+            bankroll: bankrollInput.value || "0",
+            fraction: fractionInput.value || "0",
+            flat: flatInput.value || "0",
+        });
+        fetch("/api/signal?" + params.toString())
+            .then((r) => r.json())
+            .then((data) => {
+                if (data.stale) {
+                    renderStale(data.age_s);
+                } else {
+                    renderFresh(data);
+                }
+            })
+            .catch(() => {
+                renderStale(null);
+            });
+    }
+
+    [bankrollInput, fractionInput, flatInput].forEach((el) => {
+        el.addEventListener("change", () => {
+            persist();
+            refresh();
+        });
+    });
+
+    loadPersisted();
+    refresh();
+    setInterval(refresh, REFRESH_MS);
+})();
+</script>
+{% endblock %}

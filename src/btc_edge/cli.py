@@ -42,7 +42,12 @@ def main(argv=None):
                     help="evaluate the v2 maker strategy: Track A via run_maker_replay "
                          "against the v2 (market-anchored) model instead of v1's taker replay; "
                          "Track B (paper_summary) is unchanged")
+    el = sub.add_parser("export-ledger")
+    el.add_argument("--out", help="output path for the ledger JSON "
+                    "(default: <cfg.models_dir>/ledger.json)")
     sub.add_parser("run")
+    wp = sub.add_parser("web")
+    wp.add_argument("--port", type=int, default=8080, help="port to listen on (default: 8080)")
     args = ap.parse_args(argv)
     if args.cmd == "discover":
         from . import kalshi
@@ -160,7 +165,7 @@ def main(argv=None):
     elif args.cmd == "report":
         from . import report, store
         cfg = load_config()
-        conn = store.connect(cfg.db_path)
+        conn = store.connect_ro(cfg.db_path)
         summary = report.paper_summary(conn)
         if conn.execute("SELECT 1 FROM paper_orders LIMIT 1").fetchone():
             summary["fill_quality"] = report.fill_quality(conn)
@@ -170,7 +175,7 @@ def main(argv=None):
         import os
         from . import model as model_mod, report, replay, store
         cfg = load_config()
-        conn = store.connect(cfg.db_path)
+        conn = store.connect_ro(cfg.db_path)
         paper = report.paper_summary(conn)
         if args.v2:
             from . import movestats, replay_v2
@@ -203,6 +208,38 @@ def main(argv=None):
             for r in gate_eval["reasons"]:
                 print(f"  - {r}")
         exit(0 if gate_eval["overall"] else 1)
+    elif args.cmd == "export-ledger":
+        import os
+        from . import model as model_mod, movestats, replay_v2, store
+        cfg = load_config()
+        conn = store.connect_ro(cfg.db_path)
+        m = model_mod.load(cfg.models_v2_dir)
+        stats = movestats.load_stats("models/move_stats.json")
+        records = []
+        # Mirrors Task 9's checkpoint invocation: models/v2 model, both
+        # price-source legs (binance then coinbase).
+        for leg in ("binance", "coinbase"):
+            collected = []
+            result = replay_v2.run_maker_replay(
+                conn, m, stats, cfg, price_source=leg, collect=collected)
+            for rec in collected:
+                rec["leg"] = leg
+            records.extend(collected)
+            print(f"leg={leg}: trades={result.trades} orders_filled={result.orders_filled} "
+                  f"records={len(collected)}")
+        records.sort(key=lambda rec: rec["ts"])
+        out_path = args.out or os.path.join(cfg.models_dir, "ledger.json")
+        os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+        payload = {"generated_ts": int(time.time()), "model_version": m.version,
+                   "records": records}
+        with open(out_path, "w") as f:
+            json.dump(payload, f, indent=2)
+        print(f"ledger written: {out_path} ({len(records)} records)")
+    elif args.cmd == "web":
+        from . import webapp
+        cfg = load_config()
+        app = webapp.create_app(cfg)
+        app.run(host="127.0.0.1", port=args.port)
     elif args.cmd == "run":
         from . import scheduler
         scheduler.run_daemon(load_config())

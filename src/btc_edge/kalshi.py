@@ -116,23 +116,31 @@ class KalshiClient:
 
     def create_order(self, ticker: str, side: str, count: int, price_cents: int,
                      client_order_id: str) -> dict:
-        # LIVE-VERIFIED 2026-07-13 against the demo API (see config.toml discovery notes; this
-        # closes the oldest open item in the project). The previously-assumed V1 body (POST
-        # /portfolio/orders, action="buy"/side="yes"|"no", yes_price/no_price as integer CENTS)
-        # is DEAD: POSTing it now returns 410 {"error":{"code":"deprecated_v1_order_endpoint",
+        # LIVE-VERIFIED (bid/YES direction, 2026-07-13) against the demo API (see config.toml
+        # discovery notes; this closes the oldest open item in the project). The previously-
+        # assumed V1 body (POST /portfolio/orders, action="buy"/side="yes"|"no",
+        # yes_price/no_price as integer CENTS) is DEAD: POSTing it now returns 410
+        # {"error":{"code":"deprecated_v1_order_endpoint",
         # "details":"https://docs.kalshi.com/api-reference/orders/create-order-v2"}}. The real,
-        # live-confirmed create surface is POST /portfolio/events/orders with a "V2" body: "side"
-        # is "bid" (buy YES) or "ask" (sell YES) -- there is no separate NO side, so buying NO is
-        # expressed as selling YES at the complementary price (same 100-minus convention already
-        # used by get_quote/parse_fill for yes/no complements); "count"/"price" are fixed-point
-        # STRINGS, not ints. Confirmed schema-valid live: this exact shape against a real open
-        # KXBTC15M demo market returned 400 {"error":{"code":"insufficient_balance"}} -- Kalshi
-        # validates the request body BEFORE checking balance, so this is proof the shape is
-        # accepted, not a body-shape error. Full order-lifecycle verification (a resting order's
-        # exact shape, a real fill) is BLOCKED on funding the demo account: Kalshi only supports
-        # demo funding via a browser payment/KYC flow (test debit card or Plaid sandbox login),
-        # and entering financial/card details into any form -- test or real -- is an action this
-        # agent will not perform. See config.toml "residual gap" note; re-run once funded.
+        # live-confirmed create surface is POST /portfolio/events/orders with a "V2" body:
+        # "count"/"price" are fixed-point STRINGS, not ints. Confirmed schema-valid live FOR THE
+        # side="bid" (buy YES) DIRECTION ONLY: that exact shape against a real open KXBTC15M
+        # demo market returned 400 {"error":{"code":"insufficient_balance"}} -- Kalshi validates
+        # the request body BEFORE checking balance, so this is proof the bid shape is accepted,
+        # not a body-shape error.
+        #
+        # INFERRED, UNVERIFIED: the ask side + 100-minus-price complement mapping for NO
+        # purchases. Kalshi's V2 docs say side "ask" means "sell YES" and expose no separate NO
+        # side, so buying NO is expressed here as selling YES at the complementary price (the
+        # same 100-minus convention get_quote/parse_fill/parse_print already use for yes/no
+        # complements) -- but NO ask-side order was ever actually POSTed live (both live probes
+        # sent side="bid" only). Verify on a funded demo account before any live NO order.
+        #
+        # Full order-lifecycle verification (a resting order's exact shape, a real fill) is
+        # BLOCKED on funding the demo account: Kalshi only supports demo funding via a browser
+        # payment/KYC flow (test debit card or Plaid sandbox login), and entering financial/card
+        # details into any form -- test or real -- is an action this agent will not perform.
+        # See config.toml "residual gap" notes; re-run once funded.
         v2_side = "bid" if side == "yes" else "ask"
         v2_price_cents = price_cents if side == "yes" else 100 - price_cents
         body = {"ticker": ticker, "side": v2_side, "count": f"{count:.2f}",

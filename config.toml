@@ -191,13 +191,16 @@ passed = false
 #   YES) -- there is no separate "no" book side, so buying NO is expressed as selling YES at
 #   the complementary price (100 - price_cents), matching the 100-minus convention already
 #   used elsewhere (get_quote, parse_fill, parse_print) for yes/no complements; count/price
-#   are fixed-point STRINGS ("1.00" / "0.0200"), not ints. time_in_force is hardcoded to
+#   are fixed-point STRINGS ("1.00" / "0.0200"), not ints. NOTE: only the bid/YES direction
+#   was actually POSTed live -- the ask/NO complement mapping is INFERRED from the docs'
+#   "ask means sell YES" wording plus this module's complement convention, see residual gap
+#   2 below. time_in_force is hardcoded to
 #   "good_till_canceled" and self_trade_prevention_type to "taker_at_cross" (both required by
 #   V2, neither present in the brief's original 5-arg create_order() signature, which is
 #   unchanged) as the closest match to the original V1 body's implicit "rest until
 #   canceled/filled, no special self-trade handling" semantics.
 #
-# RESIDUAL GAP (disclosed, not swept under the rug): the demo account's balance is $0
+# RESIDUAL GAPS (disclosed, not swept under the rug): the demo account's balance is $0
 #   (GET /portfolio/balance -> {"balance": 0, "balance_breakdown": [{"balance": "0.0000",
 #   "exchange_index": 0}], "balance_dollars": "0.0000", "portfolio_value": 0, "updated_ts":
 #   <epoch>}), and it has NO prior orders/fills/positions (GET /portfolio/orders ->
@@ -211,17 +214,26 @@ passed = false
 #   action this agent will not perform under its operating rules, so the brief's Step 5
 #   sequence (place a resting far-from-touch order, observe it in get_orders, cancel it, then
 #   place a crossing order to capture a real fill) could NOT be completed end-to-end.
-#   CONSEQUENCE: parse_fill()'s field adaptation below (outcome_side over deprecated "side",
-#   direct no_price_dollars read, fill_id/trade_id and created_time/ts fallbacks) and
+#   GAP 1 -- fill/order object field names: parse_fill()'s field adaptation below
+#   (outcome_side over deprecated "side", direct no_price_dollars read, fill_id/trade_id and
+#   created_time/ts fallbacks) and
 #   get_orders()'s individual order-object field names are adapted from Kalshi's V2 API docs
 #   (docs.kalshi.com/api-reference/portfolio/get-fills, .../get-orders) -- NOT independently
 #   observed on a real fill/order, since none exist on this account. All fallbacks are
 #   defensive (prefer the new field, fall back to the old/bare name), matching this file's
 #   established "_dollars"/"_fp" migration-tolerance pattern, specifically so that if the
 #   docs are wrong in some detail, parsing degrades gracefully rather than KeyErrors.
+#   GAP 2 -- NO-side (ask + complement) order mapping: only the bid/YES direction of
+#   create_order() was ever actually POSTed live (both live probes sent side="bid"). The
+#   ask side + 100-minus-price complement mapping for buying NO is INFERRED from the docs'
+#   "ask means sell YES" wording plus this module's established complement convention -- no
+#   ask-side order has ever been accepted (or even schema-validated) by the real API. Same
+#   funded-rerun action item as GAP 1: verify on a funded demo account before any live NO
+#   order is placed.
 #   ACTION NEEDED before this is fully trusted for real live trading: a human funds the demo
 #   account once (2-minute browser flow, ~$1 of fake money is plenty for 1-contract test
-#   orders), then re-run the Step 5 sequence to capture a real resting-order shape and a real
+#   orders), then re-run the Step 5 sequence -- including at least one NO-side (ask) order --
+#   to capture a real resting-order shape and a real
 #   fill and confirm/correct parse_fill() and get_orders()'s per-object field names against
 #   reality rather than docs.
 #

@@ -3,11 +3,12 @@ import dataclasses
 import datetime as dt
 import json
 import logging
+import math
 import time
 from typing import Callable
 from . import broker as broker_mod
 from . import decision as decision_mod
-from . import features, movestats, store
+from . import features, fills, kalshi, movestats, quoter, store
 from .backfill import to_epoch
 
 log = logging.getLogger("btc_edge")
@@ -34,12 +35,16 @@ def utc_midnight(ts: int) -> int:
 class Deps:
     conn: object; cfg: object; kc: object; model: object; stats: dict
     broker: object; kraken_close: Callable; now: Callable[[], int]
+    model_v2: object = None
 
 def _skip(deps, mark_ts, ticker, reason, p_up=None, baseline=None):
     store.insert_prediction(deps.conn, mark_ts=mark_ts, ticker=ticker or "",
         p_up=p_up or 0.0, baseline_p=baseline or 0.0, strike=0.0,
         typical_move_bps=0.0, features_json="{}",
         model_version=deps.model.version, decided="skip", reason=reason)
+
+def _has_position(conn, ticker: str) -> bool:
+    return conn.execute("SELECT 1 FROM trades WHERE ticker=? LIMIT 1", (ticker,)).fetchone() is not None
 
 def run_cycle(deps: Deps, mark_ts: int) -> None:
     cfg = deps.cfg
@@ -60,6 +65,8 @@ def run_cycle(deps: Deps, mark_ts: int) -> None:
     if market is None:
         return _skip(deps, mark_ts, None, "no_market")
     ticker = market["ticker"]
+    if _has_position(deps.conn, ticker):
+        return _skip(deps, mark_ts, ticker, "position_exists")
     quote = deps.kc.get_quote(ticker)
     store.insert_quote(deps.conn, quote)
     p_up = deps.model.predict_p_up(feats)
@@ -70,17 +77,224 @@ def run_cycle(deps: Deps, mark_ts: int) -> None:
     risk = broker_mod.risk_state_from_db(deps.conn, utc_midnight(mark_ts),
                                          cfg.killswitch_path)
     d = decision_mod.decide(p_up, quote, cfg, risk)
+    # Maker mode: run_cycle keeps recording its per-mark decision (the v1
+    # diagnostic record) but never executes -- the quote loop is the ONLY
+    # trader (its taker fallback covers big-edge cases with the v2 model).
+    # Without this, run_cycle's fixed-timing taker entry (mark+entry_delay_s)
+    # reliably claimed the position before the quote loop could rest an order
+    # (observed live 2026-07-13), defeating the maker strategy entirely.
+    suppressed = d.action != "skip" and cfg.execution == "maker"
+    reason = "maker_mode_no_exec" if suppressed else d.reason
     pid = store.insert_prediction(deps.conn, mark_ts=mark_ts, ticker=ticker,
         p_up=p_up, baseline_p=baseline, strike=float(strike),
         typical_move_bps=typical, features_json=json.dumps(feats),
-        model_version=deps.model.version, decided=d.action, reason=d.reason)
+        model_version=deps.model.version, decided=d.action, reason=reason)
     log.info("mark=%s p_up=%.3f baseline=%.3f strike=%s typical=%.1fbps -> %s %s",
-             mark_ts, p_up, baseline, strike, typical, d.action, d.reason)
-    if d.action != "skip":
+             mark_ts, p_up, baseline, strike, typical, d.action, reason)
+    if d.action != "skip" and not suppressed:
         try:
             deps.broker.execute(d, quote, pid, deps.now())
         except Exception:
             log.exception("broker execute failed at %s", mark_ts)
+
+def _v2_features(deps: Deps, market: dict, t0: int,
+                  closes: list[tuple[int, float]], quote) -> tuple[dict, float, int] | None:
+    """Build the v2 feature dict for a completed minute t0.
+
+    Mirrors dataset_v2.build_v2's per-minute feature construction (same
+    delta/minutes_left/baseline_p formulas) so the live model sees inputs
+    shaped like training data. market_mid is taken from the live quote
+    (not a persisted kalshi_candles row -- there is no "current" candle row
+    yet at prediction time) which is the live analogue of the training-time
+    candle mid.
+
+    Returns (f2, strike, hour), or None if features couldn't be built. hour
+    is returned for callers that also need a plain (non-delta-adjusted)
+    baseline/typical for the predictions row, matching v1's convention.
+    """
+    feats = features.build_features(closes)
+    if feats is None:
+        return None
+    px = closes[-1][1]
+    strike = market.get("floor_strike") or px
+    delta_bps = 1e4 * math.log(px / strike) if strike > 0 and px > 0 else 0.0
+    minutes_left = (to_epoch(market["close_time"]) - t0) / 60
+    hour = dt.datetime.fromtimestamp(t0, dt.UTC).hour
+    f2 = dict(feats)
+    f2["delta_bps"] = delta_bps
+    f2["minutes_left"] = minutes_left
+    f2["market_mid"] = (quote.yes_bid + quote.yes_ask) / 200
+    f2["baseline_p"] = movestats.baseline_prob(deps.stats, hour, -delta_bps, minutes_left)
+    return f2, float(strike), hour
+
+def _poll_prints(deps: Deps, ticker: str, mark_ts: int) -> None:
+    """Poll trade prints since our last checkpoint (defaulting to the
+    market's open) so fills.print_fill has fresh data to work with."""
+    conn = deps.conn
+    state_key = f"prints_ts:{ticker}"
+    last = store.get_state(conn, state_key)
+    last = int(last) if last is not None else mark_ts
+    out = deps.kc.get_trades(ticker, min_ts=last)
+    parsed = [kalshi.parse_print(t) for t in out.get("trades", [])]
+    if parsed:
+        store.insert_trade_prints(conn, parsed)
+        store.set_state(conn, state_key, str(max(p[2] for p in parsed)))
+
+def _process_fills(deps: Deps, ticker: str, now_ts: int) -> None:
+    """Apply fills against orders resting for `ticker`, from prints already
+    polled into `trade_prints` (by `_poll_prints`, called by the caller).
+
+    Any newly-filled quantity -- partial or complete -- cancels the resting
+    order on the opposite side: one position per market, so once either
+    side starts filling the other side must stop being live. (FIX 4: the
+    sibling cancel previously only fired on a COMPLETE fill, so a partial
+    fill left the opposite side's order open within the same iteration --
+    risking two opposing positions if it also filled before the next
+    position-teardown check.)
+    """
+    conn = deps.conn
+    open_orders = store.open_paper_orders(conn, ticker)
+    skip_ids = set()
+    for order in open_orders:
+        if order["id"] in skip_ids:
+            continue
+        resting = quoter.RestingOrder(order["id"], order["ticker"], order["side"],
+                                      order["price_cents"], order["contracts"])
+        prints = store.prints_since(conn, ticker, order["placed_ts"])
+        newly = fills.print_fill(resting, prints, order["filled_contracts"])
+        if newly > 0:
+            broker_mod.apply_paper_fill(conn, order, newly, now_ts)
+            # One position per market: ANY fill on one side -- partial or
+            # complete -- cancels the resting order on the other side.
+            for sib in open_orders:
+                if sib["side"] != order["side"] and sib["id"] not in skip_ids:
+                    store.cancel_paper_order(conn, sib["id"], now_ts)
+                    skip_ids.add(sib["id"])
+
+def _cleanup_window_end(deps: Deps, market: dict, now_ts: int) -> None:
+    """End-of-quote-window cleanup for orders still resting on `market`.
+
+    Live orders resting past `quote_window_end_s` were previously orphaned:
+    `_quote_tick` only calls `quote_iteration` inside the window, and `mark`
+    doesn't roll to the next interval until `now` crosses `mark+900`, so
+    minutes 13-15 of every interval had no polling at all -- any still-open
+    order stayed open until the daemon restarted. Poll prints once more (a
+    fill can land in the final seconds), process it, then cancel whatever's
+    left -- there's no more window left to fill it in.
+    """
+    conn = deps.conn
+    ticker = market["ticker"]
+    if not store.open_paper_orders(conn, ticker):
+        return
+    mark_ts = to_epoch(market["close_time"]) - deps.cfg.horizon_minutes * 60
+    _poll_prints(deps, ticker, mark_ts)
+    _process_fills(deps, ticker, now_ts)
+    remaining = store.open_paper_orders(conn, ticker)
+    for o in remaining:
+        store.cancel_paper_order(conn, o["id"], now_ts)
+    if remaining:
+        log.info("window end: %d orders cancelled", len(remaining))
+
+def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
+    """One maker-loop body: poll prints, apply fills, then (if still flat)
+    predict and either take the taker fallback or maintain resting orders.
+
+    Synchronous, never raises (same hardening pattern as process_mark): the
+    whole body runs under a single try/except so a bad tick can't kill the
+    daemon's event loop.
+    """
+    try:
+        cfg = deps.cfg
+        conn = deps.conn
+        ticker = market["ticker"]
+        mark_ts = to_epoch(market["close_time"]) - cfg.horizon_minutes * 60
+
+        quote = deps.kc.get_quote(ticker)
+        store.insert_quote(conn, quote)
+
+        _poll_prints(deps, ticker, mark_ts)
+        _process_fills(deps, ticker, now_ts)
+
+        # Position check: a fill (this iteration or a prior one) means we
+        # already hold a position in this market -- paper orders are beliefs,
+        # not commitments, so tear down anything still resting and stop.
+        if _has_position(conn, ticker):
+            for o in store.open_paper_orders(conn, ticker):
+                store.cancel_paper_order(conn, o["id"], now_ts)
+            return
+
+        # Risk halts gate the MAKER path too, not just the taker fallback
+        # (spec: ALL v1 halts -- daily loss, consecutive losses, killswitch --
+        # apply unchanged). Without this, decide()'s halt only stopped the
+        # fallback, and resting orders kept being placed while halted
+        # (observed live 2026-07-13: rest_no placed during daily_loss_halt).
+        # Cancel anything resting and stop; log only, no prediction-row spam.
+        risk = broker_mod.risk_state_from_db(conn, utc_midnight(now_ts), cfg.killswitch_path)
+        if (risk.killswitch
+                or risk.daily_loss_cents <= -cfg.max_daily_loss_cents
+                or risk.consecutive_losses >= cfg.max_consecutive_losses):
+            halt = ("killswitch" if risk.killswitch
+                    else "daily_loss_halt"
+                    if risk.daily_loss_cents <= -cfg.max_daily_loss_cents
+                    else "consec_loss_halt")
+            for o in store.open_paper_orders(conn, ticker):
+                store.cancel_paper_order(conn, o["id"], now_ts)
+            log.info("quote halt: %s -- orders cancelled for %s", halt, ticker)
+            return
+
+        # Features at the last completed minute.
+        t0 = now_ts // 60 * 60
+        closes = store.recent_closes(conn, "coinbase", t0, 61)
+        if len(closes) < 61 or closes[-1][0] != t0:
+            t0 -= 60
+            closes = store.recent_closes(conn, "coinbase", t0, 61)
+            if len(closes) < 61 or closes[-1][0] != t0:
+                return  # stale; no prediction row spam
+        built = _v2_features(deps, market, t0, closes, quote)
+        if built is None:
+            return
+        f2, strike, hour = built
+        p_hat = deps.model_v2.predict_p_up(f2)
+        baseline = movestats.baseline_prob(deps.stats, hour)  # plain, as in v1 run_cycle
+        typical = movestats.typical_move_bps(deps.stats, hour)
+
+        # Taker fallback: only reachable when flat (position check above
+        # already returned otherwise), so no separate has_position guard
+        # here; `risk` was computed by the halt gate above (halted states
+        # already returned, but decide() re-checks harmlessly).
+        d = decision_mod.decide(p_hat, quote, cfg, risk)
+        if d.action != "skip":
+            pid = store.insert_prediction(conn, mark_ts=t0, ticker=ticker, p_up=p_hat,
+                baseline_p=baseline, strike=strike, typical_move_bps=typical,
+                features_json=json.dumps(f2), model_version=deps.model_v2.version,
+                decided=d.action, reason="taker_fallback")
+            try:
+                deps.broker.execute(d, quote, pid, now_ts)
+            except Exception:
+                log.exception("taker fallback execute failed for %s", ticker)
+            for o in store.open_paper_orders(conn, ticker):
+                store.cancel_paper_order(conn, o["id"], now_ts)
+            return
+
+        # Maker: reconcile resting orders against the current prediction.
+        open_orders = store.open_paper_orders(conn, ticker)
+        resting_orders = [quoter.RestingOrder(o["id"], o["ticker"], o["side"],
+                                              o["price_cents"], o["contracts"])
+                          for o in open_orders]
+        acts = quoter.desired_orders(p_hat, quote, resting_orders, False, cfg)
+        for act in acts:
+            if act.op == "cancel":
+                store.cancel_paper_order(conn, act.order_id, now_ts)
+            elif act.op == "place":
+                pid = store.insert_prediction(conn, mark_ts=t0, ticker=ticker, p_up=p_hat,
+                    baseline_p=baseline, strike=strike, typical_move_bps=typical,
+                    features_json=json.dumps(f2), model_version=deps.model_v2.version,
+                    decided=f"rest_{act.side}", reason="")
+                store.insert_paper_order(conn, prediction_id=pid, ticker=ticker,
+                    side=act.side, price_cents=act.price_cents,
+                    contracts=act.contracts, placed_ts=now_ts)
+    except Exception:
+        log.exception("quote_iteration error for %s", market.get("ticker"))
 
 async def _collector_loop(deps: Deps):
     import httpx
@@ -131,15 +345,63 @@ async def _reconcile_loop(deps: Deps):
             log.exception("reconcile error")
         await asyncio.sleep(60)
 
+@dataclasses.dataclass
+class _QuoteLoopState:
+    cached_mark: int | None = None
+    cached_market: dict | None = None
+
+def _quote_tick(deps: Deps, state: _QuoteLoopState, now_ts: int) -> None:
+    """One `_quote_loop` iteration, factored out for unit testing (an async
+    `while True` loop can't be driven a step at a time otherwise).
+
+    FIX 2: `cached_mark`/`cached_market` are only set TOGETHER, once the
+    market lookup actually finds a market -- previously `cached_mark` was
+    set unconditionally BEFORE the lookup, so a not-yet-listed market got
+    cached as None for the market's entire interval and was never retried.
+    Here, while `state.cached_mark != mark` the lookup re-runs every tick
+    until it succeeds.
+    """
+    cfg = deps.cfg
+    if cfg.execution != "maker":
+        return
+    mark = next_mark(now_ts) - 900
+    if mark != state.cached_mark:
+        markets = deps.kc.get_markets(series_ticker=cfg.series_ticker,
+                                      status="open")["markets"]
+        market = find_active_market(markets, mark + 900)
+        if market is not None:
+            state.cached_mark = mark
+            state.cached_market = market
+    have_current_market = state.cached_mark == mark and state.cached_market is not None
+    if mark + cfg.quote_window_start_s <= now_ts <= mark + cfg.quote_window_end_s:
+        if have_current_market:
+            quote_iteration(deps, state.cached_market, now_ts)
+    elif now_ts > mark + cfg.quote_window_end_s and state.cached_market is not None:
+        # FIX 3: minutes 13-15 (past quote_window_end_s, before the next
+        # interval's mark) previously had no polling at all -- resting
+        # orders from this interval were orphaned until daemon restart.
+        _cleanup_window_end(deps, state.cached_market, now_ts)
+
+async def _quote_loop(deps: Deps):
+    cfg = deps.cfg
+    state = _QuoteLoopState()
+    while True:
+        try:
+            _quote_tick(deps, state, deps.now())
+        except Exception:
+            log.exception("quote loop error")
+        await asyncio.sleep(cfg.quote_loop_seconds)
+
 def run_daemon(cfg) -> None:
     import httpx
-    from . import kalshi, model as model_mod, prices
+    from . import model as model_mod, prices
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
     conn = store.connect(cfg.db_path)
     kc = kalshi.from_config(cfg)
     m = model_mod.load(cfg.models_dir)
     stats = movestats.load_stats(f"{cfg.models_dir}/move_stats.json")
+    model_v2 = model_mod.load(cfg.models_v2_dir) if cfg.execution == "maker" else None
     if cfg.mode == "live":
         if not cfg.gate_passed:  # survives python -O, unlike assert
             raise RuntimeError("live mode requires gate_passed")
@@ -147,12 +409,19 @@ def run_daemon(cfg) -> None:
     else:
         br = broker_mod.PaperBroker(conn)
     kraken_client = httpx.Client(timeout=10.0)
+    # Startup hygiene: paper orders are beliefs, not commitments -- any still
+    # marked open from a prior run reflect stale predictions, not live intent.
+    conn.execute("UPDATE paper_orders SET status='cancelled', closed_ts=? WHERE status='open'",
+                 (int(time.time()),))
+    conn.commit()
     deps = Deps(conn=conn, cfg=cfg, kc=kc, model=m, stats=stats, broker=br,
                 kraken_close=lambda: prices.fetch_kraken_last_close(kraken_client),
-                now=lambda: int(time.time()))
+                now=lambda: int(time.time()), model_v2=model_v2)
     log.info("btc-edge daemon starting: mode=%s model=%s", cfg.mode, m.version)
 
     async def main():
-        await asyncio.gather(_collector_loop(deps), _mark_loop(deps),
-                             _reconcile_loop(deps))
+        loops = [_collector_loop(deps), _mark_loop(deps), _reconcile_loop(deps)]
+        if cfg.execution == "maker":
+            loops.append(_quote_loop(deps))
+        await asyncio.gather(*loops)
     asyncio.run(main())

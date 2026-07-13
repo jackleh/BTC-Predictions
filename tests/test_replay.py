@@ -18,7 +18,7 @@ def _seed(tmp_path, result="yes"):
     store.insert_candles(conn, rows)
     store.upsert_kalshi_market(conn, ticker="M1", series="KXBTC15M", open_ts=mark,
         close_ts=close_ts, strike=100.0, result=result, raw_json="{}")
-    store.insert_kalshi_candles(conn, [("M1", mark + 60, 48, 52, 50, 10)])
+    store.insert_kalshi_candles(conn, [("M1", mark + 60, 48, 52, 50, 10, None, None)])
     return conn
 
 def test_replay_win(tmp_path):
@@ -46,7 +46,7 @@ def test_replay_close_ts_span_is_min_max_of_scored_markets(tmp_path):
     store.insert_candles(conn, rows2)
     store.upsert_kalshi_market(conn, ticker="M2", series="KXBTC15M", open_ts=mark2,
         close_ts=close_ts2, strike=100.0, result="yes", raw_json="{}")
-    store.insert_kalshi_candles(conn, [("M2", mark2 + 60, 48, 52, 50, 10)])
+    store.insert_kalshi_candles(conn, [("M2", mark2 + 60, 48, 52, 50, 10, None, None)])
     r = replay.run_replay(conn, StubModel(0.60), Config())
     assert r.brier_model is not None  # both markets reached scoring
     assert r.first_close_ts == 1783868400 + 900

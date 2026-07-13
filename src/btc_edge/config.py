@@ -26,6 +26,14 @@ class Config:
     gate_passed: bool = False
     kalshi_key_id: str = ""
     kalshi_private_key_path: str = ""
+    execution: str = "maker"
+    maker_margin_cents: float = 2.0
+    quote_loop_seconds: int = 30
+    quote_window_start_s: int = 60
+    quote_window_end_s: int = 780
+    replay_fill_volume_fraction: float = 0.10
+    snapshot_seconds: int = 20
+    models_v2_dir: str = "models/v2"
 
 def load_config(path: str | None = None) -> Config:
     raw: dict = {}
@@ -43,4 +51,6 @@ def load_config(path: str | None = None) -> Config:
         raise ValueError("mode=live requires [gate] passed=true (both validation tracks)")
     if cfg.mode not in ("paper", "live"):
         raise ValueError(f"unknown mode {cfg.mode!r}")
+    if cfg.execution not in ("maker", "taker"):
+        raise ValueError(f"unknown execution {cfg.execution!r}")
     return cfg

@@ -31,6 +31,11 @@ class FakeModel:
         return 0.60
 
 def test_run_cycle_trades(tmp_path):
+    # execution="taker": v1 behavior -- run_cycle itself executes the trade.
+    # (Under the default execution="maker", run_cycle records but does not
+    # execute; see test_scheduler_v2.test_run_cycle_maker_mode_records_but_
+    # does_not_execute.)
+    import dataclasses
     import math
     conn = store.connect(str(tmp_path / "t.db"))
     mark = 1783868400
@@ -41,7 +46,8 @@ def test_run_cycle_trades(tmp_path):
     stats = {"horizon_min": 15, "buckets": {"_all": {"n": 1000, "mean_bps": 0.0,
              "std_bps": 10.0, "mean_abs_bps": 8.0, "p_up": 0.5}}}
     from btc_edge.broker import PaperBroker
-    deps = scheduler.Deps(conn=conn, cfg=Config(), kc=FakeKC(), model=FakeModel(),
+    deps = scheduler.Deps(conn=conn, cfg=dataclasses.replace(Config(), execution="taker"),
+                          kc=FakeKC(), model=FakeModel(),
                           stats=stats, broker=PaperBroker(conn),
                           kraken_close=lambda: (mark, rows[-1].close),
                           now=lambda: mark + 5)
@@ -62,6 +68,9 @@ def test_process_mark_survives_store_error(tmp_path):
     scheduler.process_mark(deps, 900)  # must not raise despite closed connection
 
 def test_execute_failure_leaves_single_prediction_row(tmp_path):
+    # execution="taker" so run_cycle actually reaches broker.execute (under
+    # the default "maker" it would be suppressed and never hit the broker).
+    import dataclasses
     import math
     conn = store.connect(str(tmp_path / "t.db"))
     mark = 1783868400
@@ -76,7 +85,8 @@ def test_execute_failure_leaves_single_prediction_row(tmp_path):
         def execute(self, decision, quote, prediction_id, ts):
             raise RuntimeError("boom")
 
-    deps = scheduler.Deps(conn=conn, cfg=Config(), kc=FakeKC(), model=FakeModel(),
+    deps = scheduler.Deps(conn=conn, cfg=dataclasses.replace(Config(), execution="taker"),
+                          kc=FakeKC(), model=FakeModel(),
                           stats=stats, broker=ExplodingBroker(),
                           kraken_close=lambda: (mark, rows[-1].close),
                           now=lambda: mark + 5)

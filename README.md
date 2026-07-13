@@ -13,6 +13,11 @@ and logs any missed marks. Everything is local: SQLite for storage, no
 external services besides Coinbase/Kraken/Binance (price data) and Kalshi
 (quotes, market data, order placement).
 
+A second strategy, **V2 (market-anchored maker)**, runs alongside/in place
+of the above depending on `config.toml`'s `execution` setting — see
+[V2: market-anchored maker strategy](#v2-market-anchored-maker-strategy)
+below.
+
 ## Setup
 
 ```bash
@@ -66,6 +71,16 @@ uv run btc-edge movestats
 # Walk-forward train + isotonic-calibrate the model into models/
 uv run btc-edge train
 ```
+
+**Ops note:** `backfill-kalshi` (both the normal top-up and
+`--refresh-candles`) checkpoints its own WAL (`PRAGMA
+wal_checkpoint(TRUNCATE)`) when it finishes, but avoid running a bulk
+`backfill-kalshi` against the **live** DB (`data/btc_edge.db`) while the
+daemon is running — a V2 Task 3 incident saw a live refresh's write volume
+grow the WAL to 395MB mid-run, causing ~20 `database is locked` errors and
+one skipped daemon mark before the WAL was manually checkpointed. Prefer
+running bulk backfills against a copy of the DB, or during a window when the
+daemon is stopped.
 
 Sanity-check before going further:
 
@@ -130,8 +145,11 @@ rm KILLSWITCH       # resume
 
 ```bash
 uv run btc-edge report   # paper-trading summary: span, settled trades, wins,
-                          # net P&L, Brier (model vs market), missed marks
+                          # net P&L, Brier (model vs market), missed marks, and
+                          # (once any paper_orders exist) a fill-quality section
 uv run btc-edge gate     # evaluates both validation tracks; exits 0 iff overall=true
+uv run btc-edge gate --v2  # same, but Track A runs the v2 maker replay
+                            # (models/v2) instead of v1's taker replay
 ```
 
 ### Going live
@@ -141,7 +159,8 @@ Live mode requires **both** validation tracks to pass:
 - **Track A** (historical replay): positive P&L over a replay span of ≥90
   days (`last_close_ts - first_close_ts`, not a count of calendar-month
   buckets) and model Brier score better than the market's, using `uv run
-  btc-edge replay`.
+  btc-edge replay` (v1 taker) or `uv run btc-edge replay-v2` / `gate --v2`
+  (v2 maker) — same criteria, same `evaluate_gate` logic either way.
 - **Track B** (paper trading): ≥7 days/150 settled trades (if Track A was
   "strong" — every month profitable) or ≥14 days/300 settled trades
   otherwise, with positive paper P&L and model Brier better than market.
@@ -188,6 +207,20 @@ sufficient. Before ever setting `mode = "live"` against real money, also:
    assuming every order fills in full at the requested price/size —
    `_reconcile_loop` today only checks market *result*, not actual fill
    quantity/price.
+6. ~~Resolve the `_mark_loop`/`_quote_loop` race~~ — **FIXED 2026-07-13**
+   (found live during the V2 Task 10 deploy smoke; fixed same day,
+   controller-authorized). `run_daemon` runs `_mark_loop` (v1's `run_cycle`)
+   *in addition to* `_quote_loop` in maker mode, and `run_cycle`'s
+   fixed-timing taker entry at `mark + entry_delay_s` (75s — only 15s after
+   the quote window opens) reliably claimed each market's one position
+   before the quote loop could rest an order, so `execution = "maker"`
+   never actually quoted. Fix: in maker mode, `run_cycle` still records its
+   per-mark prediction row (the v1 diagnostic record, `decided` unchanged)
+   but sets `reason = "maker_mode_no_exec"` and never calls
+   `broker.execute` — the quote loop is the only trader in maker mode (its
+   taker fallback covers big-edge cases, using the v2 model). v1 behavior is
+   preserved under `execution = "taker"`. Kept in this list as a record of
+   the failure mode; re-verify the suppression before any live flip.
 
 ### Sleep caveat
 
@@ -208,7 +241,123 @@ model is worth automating further). Suggested cadence: run
 entry of your own, then re-check `uv run btc-edge gate` before considering
 any change to `mode`/`[gate] passed`.
 
+## V2: market-anchored maker strategy
+
+V1's taker-only strategy showed no edge (see the Track A numbers under
+[Current status](#current-status)): fees plus spread-crossing ate the whole
+model edge, and autopsy of captured markets showed Kalshi's own pricing is
+already well-calibrated early in each interval. V2 keeps v1's model/pipeline
+architecture but changes three things at once (full design:
+`docs/superpowers/specs/2026-07-13-btc-edge-v2-maker-design.md`):
+
+1. **Maker execution.** Kalshi charges zero fees on resting orders. A
+   continuous quote loop (`_quote_loop` in `scheduler.py`, active whenever
+   `config.toml`'s `execution = "maker"`) runs every `quote_loop_seconds`
+   (default 30s) from `mark+quote_window_start_s` to `mark+quote_window_end_s`
+   (default minutes 1–13 of each interval), resting a single YES or NO order
+   at a price that clears `maker_margin_cents` versus the model's estimate,
+   joining or improving the best bid by 1¢. A taker fallback (v1's `decide()`
+   path) still fires if edge vs. the current ask clears `min_ev_cents`
+   outright. At most one resting order per side per market; any fill cancels
+   the sibling order (one position per market).
+2. **A market-anchored model** (`train-v2` → `models/v2/`). One sample per
+   *minute* of each settled market (not one per market), with v1's price
+   features plus `delta_bps` (price vs. strike), `minutes_left`,
+   `market_mid` (the Kalshi quote itself, as an input), and `baseline_p`.
+   Because the market price is an input feature, this model only has to
+   learn the *correction* to Kalshi's own pricing, not predict from scratch.
+3. **Honest, pessimistic fill simulation**, both live and in replay. Live:
+   a resting paper order only fills against real printed trades
+   (`trade_prints` table, polled from Kalshi's `/markets/trades` endpoint)
+   at or through its price — no imagined fills. Replay: `kalshi_candles` now
+   carries per-minute `yes_low`/`yes_high`; a resting order fills only if the
+   *next* minute's candle (never its own placement minute) traded through
+   it, sized to a configurable fraction (default 10%) of that candle's
+   volume.
+
+### New commands
+
+```bash
+uv run btc-edge train-v2          # walk-forward train the anchored model -> models/v2/
+uv run btc-edge replay-v2         # Track-A-style maker replay: pessimistic candle
+                                   # fills, P&L + Brier + fill-rate + counterfactual
+                                   # P&L of orders that never filled
+uv run btc-edge gate --v2         # live-money gate, Track A via the v2 maker replay
+                                   # (Track B/paper_summary is unchanged either way)
+```
+
+### Fill-quality report
+
+Once any `paper_orders` rows exist, `uv run btc-edge report` prints a
+fill-quality section (`report.fill_quality`):
+
+- `placed` / `filled` / `cancelled` / `open` — order-lifecycle counts and
+  `fill_rate = filled / placed`.
+- `filled_pnl_cents` — settled P&L of trades that originated from a maker
+  fill (`predictions.decided LIKE 'rest_%'`), separate from any taker-path
+  trades in the same `trades` table.
+- `avg_fill_vs_mid_cents` — each filled order's price vs. the `quotes` mid
+  nearest its fill time, averaged; **positive means we paid below mid**
+  (good execution). This is the live, honest counterpart to replay's
+  candle-fill simulation — it is the number that actually measures adverse
+  selection, since live fills require a real counter-trade to have printed.
+- `minute_brier` (`report.minute_brier`) — reporting-only (does not feed the
+  gate): Brier of each settled paper trade's side-adjusted `p_up` vs.
+  outcome, bucketed by `minute = (trade.ts − prediction.mark_ts) // 60`
+  (minutes elapsed between the order's placement-time prediction row and the
+  trade's settlement). Lets you see whether fills that took longer to
+  trigger (price had to move further, plausibly more adverse) score worse
+  than fast fills.
+
+### Why paper-deployed despite a NO-GO checkpoint
+
+The V2 design's mid-build checkpoint (after the anchored model + maker
+replay landed, before any live quoter code) required **both** replay P&L
+positive **and** `brier_model < brier_market` on the same replay window
+before proceeding. The real checkpoint run (`task-9-v2-report.md`) came back
+**mixed**: combined replay P&L was **+$4,412.95 over 1,049 maker trades**
+(win rate 56.6%), but `brier_model` (0.23676) was **not** better than
+`brier_market` (0.23125) — a formal **NO-GO** on the letter of the
+criterion. (Historical note: these figures were computed under the
+pre-final-review replay fill boundary; the boundary was tightened
+afterward — fills now cut at `close_ts − 120` to match what the live loop
+can observe — so a rerun of `replay-v2` today produces slightly fewer
+fills than the recorded checkpoint numbers.)
+
+Digging into *why* the fill rate was so high (99.8%, essentially zero
+counterfactual P&L left on the table by unfilled orders) showed this isn't
+a logic bug: Kalshi's 1-minute candle width on `KXBTC15M` has a median of
+12¢ (mean 14.5¢) on a genuinely volatile underlying, so a maker order
+resting 1¢ inside the touch is very likely triggered by *some* trade within
+the next minute — but replay's candle-fill rule only checks whether price
+*traded through* the order, not whether a real counterparty was willing to
+trade the *full size* at that exact price against *this* order specifically.
+In other words: **replay's pessimistic-by-construction fill rule is still
+too generous to measure real adverse selection** — the honest test needs
+Kalshi's actual trade prints, which only exist once orders are genuinely
+resting live.
+
+Given that, the controller/user made an explicit, documented decision
+(2026-07-13, recorded in `.superpowers/sdd/progress.md` and
+`.superpowers/sdd/task-9-v2-report.md`): **deploy the paper maker anyway.**
+Rationale:
+- It is paper money — no real capital is at risk either way.
+- Track B (live paper trading with the honest print-based fill engine,
+  §"Honest fill simulation" above) is *specifically designed* to answer the
+  exact question the replay's fill model can't: does this strategy earn a
+  real edge net of genuine adverse selection?
+- **The live-money gate is completely unchanged.** `report.evaluate_gate`'s
+  logic and thresholds (Track A: ≥90-day span, positive P&L, model Brier <
+  market Brier; Track B: ≥7d/150 or ≥14d/300 settled fills, same P&L/Brier
+  bars) are untouched by this decision — `[gate] passed` still requires
+  both tracks to formally pass, so this decision cannot let money go live
+  without independently satisfying the same bar v1 was held to. Paper
+  deployment only accumulates the Track B evidence that answers whether V2
+  is worth pursuing further; it does not bypass anything.
+
 ## Current status
+
+### V1 (taker)
 
 - **Mode:** `paper` (config.toml `mode = "paper"`, `[gate] passed = false`).
 - **Track A gate: FAILS.** Historical replay over the ~2.2 months of
@@ -260,3 +409,59 @@ any change to `mode`/`[gate] passed`.
   partial-month gaps either. Downstream code (dataset building, replay) is
   gap-tolerant (it doesn't assume contiguous history), so this doesn't block
   operation, just shrinks the effective training/replay window slightly.
+
+### V2 (maker)
+
+- **Checkpoint verdict (Task 9, 2026-07-13): formal NO-GO.** Combined maker
+  replay P&L was **+$4,412.95 over 1,049 trades** (56.6% win rate), but
+  `brier_model` (0.23676) was **not** better than `brier_market` (0.23125) —
+  fails the second spec criterion (both required). The 99.8% replay fill
+  rate (essentially zero counterfactual P&L left by unfilled orders) turned
+  out to be a genuine property of Kalshi's 1-minute candle width on this
+  series (median 12¢) rather than a bug, but it also means replay's
+  candle-fill rule can't measure real adverse selection — only live trade
+  prints can.
+- **Deployed anyway (controller/user decision, 2026-07-13):** paper only,
+  no real money; Track B's live print-based fill engine is specifically the
+  honest test replay's fill model can't provide; **the live-money gate
+  (`[gate] passed`, Track A/B thresholds) is completely unchanged** by this
+  decision — see [Why paper-deployed despite a NO-GO checkpoint](#why-paper-deployed-despite-a-no-go-checkpoint).
+- **Deploy + smoke (2026-07-13):** `launchctl kickstart` picked up all V2
+  code (quote loop, `model_v2`, print polling — the prior process predated
+  V2 Task 8). Watched two consecutive 15-minute intervals. Quote-loop
+  activity confirmed: `quotes` snapshots with qty columns updating every
+  ~30s, `trade_prints` growing continuously from live `/markets/trades`
+  polling, zero exceptions in `logs/daemon.err` post-restart.
+- **Finding (fixed same day): no `rest_yes`/`rest_no` maker order was
+  placed in the first two watched intervals.** v1's `_mark_loop`
+  (`run_cycle`, taker path) originally ran its trade unconditionally
+  *alongside* `_quote_loop` in maker mode, and with `entry_delay_s=75` only
+  15s after `quote_window_start_s=60`, `run_cycle` reliably claimed the
+  one-position-per-market slot before the quote loop could rest an order
+  (e.g. interval 14:45–15:00 UTC: `run_cycle` fired `buy_no` at
+  mark+75s=14:46:16; `quote_iteration`'s one earlier tick at 14:46:06 wrote
+  no order). **Fixed (controller-authorized, same day):** `run_cycle` in
+  maker mode now records its per-mark prediction row with
+  `reason="maker_mode_no_exec"` and never executes — the quote loop is the
+  only trader in maker mode. See "Before ever flipping to live" item 6 for
+  the full writeup. Note: v1-style taker trades recorded *before* this fix
+  (2026-07-13 and earlier) are in the `trades` table alongside maker fills;
+  `report.fill_quality`'s `filled_pnl_cents` already filters to
+  `rest_%`-originated trades only, but `paper_summary`'s headline Track B
+  numbers include both.
+- **First real maker fill (2026-07-13 15:16 UTC, post-fix):** the quote
+  loop rested `no` @ 56¢ × 61 on `KXBTC15M-26JUL131130-30` (prediction
+  `rest_no`, v2 model p_up=0.379) and it fully filled 30 seconds later
+  against real trade prints — a zero-fee maker trade, the first honest
+  Track B fill. `uv run btc-edge report` now includes the fill-quality
+  section automatically (it appears whenever `paper_orders` is non-empty).
+- **Second same-day fix (controller-authorized): risk halts now gate the
+  maker path.** The same smoke evidence showed that first order was placed
+  while the account was *daily-loss-halted*: `quote_iteration` routed only
+  its taker fallback through `decide()`'s risk halts, so maker placements
+  bypassed daily-loss/consecutive-loss/killswitch entirely — violating the
+  design spec's "all v1 risk halts apply unchanged". `quote_iteration` now
+  checks `risk_state_from_db` before quoting; when halted it cancels any
+  resting orders for the market, logs `quote halt: <reason>`, and places
+  nothing (log only, no prediction-row spam).
+

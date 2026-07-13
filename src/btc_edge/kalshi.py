@@ -12,6 +12,21 @@ def _dollars_to_cents(price_dollars: str) -> int:
     possibly subpenny like '0.0010') to whole cents, rounding half up."""
     return int((Decimal(price_dollars) * 100).to_integral_value(rounding=ROUND_HALF_UP))
 
+def _fp_to_int(s) -> int:
+    """Convert a Kalshi fixed-point count string (e.g. '250' or '250.00') to an int
+    contract count, flooring any fractional remainder."""
+    return int(Decimal(str(s)))
+
+def _best_level(levels) -> tuple[int, int]:
+    """Return (price_cents, qty) for the best (max-price) level of an orderbook_fp side,
+    clamped to 99 cents (see get_quote's clamp comment). Empty side -> (0, 0). Levels are
+    not guaranteed sorted, so this scans for the extremum rather than assuming the last
+    element is best (matches get_quote's original bid-selection convention)."""
+    if not levels:
+        return 0, 0
+    price_dollars, count = max(levels, key=lambda lvl: _dollars_to_cents(lvl[0]))
+    return min(_dollars_to_cents(price_dollars), 99), _fp_to_int(count)
+
 def sign_pss(private_key, ts_ms: str, method: str, path: str) -> str:
     msg = f"{ts_ms}{method}{path}".encode()
     sig = private_key.sign(
@@ -73,11 +88,19 @@ class KalshiClient:
         # ROUND_HALF_UP, yielding a bid of 100 and a complementary ask of 0 -- outside the
         # app-wide invariant that Kalshi prices are integer cents 1-99. With the clamp,
         # asks derived as 100 - bid stay in [1, 100]. (Empty side keeps bid 0 / ask 100.)
-        yes_bid = min(max((_dollars_to_cents(lvl[0]) for lvl in yes), default=0), 99)
-        no_bid = min(max((_dollars_to_cents(lvl[0]) for lvl in no), default=0), 99)
+        yes_bid, yes_bid_qty = _best_level(yes)
+        no_bid, no_bid_qty = _best_level(no)
         return Quote(ticker, int(time.time()), yes_bid,
                      100 - no_bid if no_bid else 100,
-                     no_bid, 100 - yes_bid if yes_bid else 100)
+                     no_bid, 100 - yes_bid if yes_bid else 100,
+                     yes_bid_qty=yes_bid_qty, no_bid_qty=no_bid_qty)
+
+    def get_trades(self, ticker: str, min_ts: int | None = None,
+                   cursor: str | None = None, limit: int = 100) -> dict:
+        params = {"ticker": ticker, "limit": limit}
+        if min_ts: params["min_ts"] = min_ts
+        if cursor: params["cursor"] = cursor
+        return self._get("/markets/trades", params)
 
     def get_candlesticks(self, series: str, ticker: str, start_ts: int, end_ts: int,
                          period_interval: int = 1) -> list[dict]:
@@ -103,6 +126,30 @@ class KalshiClient:
 
     def get_balance(self) -> int:
         return int(self._get("/portfolio/balance")["balance"])
+
+def parse_print(t: dict) -> tuple:
+    """One /markets/trades trade dict -> (trade_id, ticker, ts, yes_price_cents, count,
+    taker_side), matching the trade_prints table column order.
+
+    Live shape (confirmed 2026-07-13, see config.toml discovery notes): the price field
+    is "yes_price_dollars" (a dollar string), NOT the bare "yes_price" originally assumed --
+    same "_dollars"/"_fp" migration pattern as get_quote's orderbook_fp. We fall back to
+    "yes_price" for forward/backward compatibility in case older payloads use it. Similarly
+    "count_fp" (fixed-point, occasionally fractional e.g. "4.98") is the live count field;
+    "count" is kept as a fallback.
+
+    taker_side is the outcome the AGGRESSOR bought: "yes" = an aggressive YES buyer
+    (equivalently a NO-seller hitting no bids); "no" = an aggressive NO buyer (equivalently
+    a YES-seller hitting yes bids). Confirmed live 2026-07-13 by taker_book_side/
+    taker_outcome_side always agreeing with taker_side across 100 sampled trades, and by
+    yes_price being higher on "yes"-taker trades than "no"-taker trades in the same window
+    (aggressive yes buying pushes yes price up; aggressive no buying pushes it down)."""
+    from .backfill import to_epoch
+    yp = t.get("yes_price_dollars", t.get("yes_price"))
+    price = _dollars_to_cents(yp) if isinstance(yp, str) else int(yp)
+    count = _fp_to_int(t.get("count_fp", t.get("count", 0)))
+    return (str(t["trade_id"]), t["ticker"], to_epoch(t["created_time"]),
+            price, count, t.get("taker_side"))
 
 def from_config(cfg) -> KalshiClient:
     pem = None

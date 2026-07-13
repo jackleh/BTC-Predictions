@@ -10,6 +10,8 @@ class Candle:
 @dataclasses.dataclass(frozen=True)
 class Quote:
     ticker: str; ts: int; yes_bid: int; yes_ask: int; no_bid: int; no_ask: int
+    yes_bid_qty: int = 0
+    no_bid_qty: int = 0
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS candles(
@@ -39,7 +41,26 @@ CREATE TABLE IF NOT EXISTS trades(
   status TEXT NOT NULL DEFAULT 'open', result TEXT, pnl_cents INTEGER);
 CREATE TABLE IF NOT EXISTS gaps(mark_ts INTEGER PRIMARY KEY, noted_ts INTEGER);
 CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS paper_orders(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  prediction_id INTEGER, ticker TEXT NOT NULL, side TEXT NOT NULL,
+  price_cents INTEGER NOT NULL, contracts INTEGER NOT NULL,
+  filled_contracts INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'open',
+  placed_ts INTEGER NOT NULL, closed_ts INTEGER);
+CREATE TABLE IF NOT EXISTS trade_prints(
+  trade_id TEXT PRIMARY KEY, ticker TEXT NOT NULL, ts INTEGER NOT NULL,
+  yes_price INTEGER NOT NULL, count INTEGER NOT NULL, taker_side TEXT);
 """
+
+def _migrate(conn) -> None:
+    def cols(table):
+        return {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+    for table, col in (("quotes", "yes_bid_qty"), ("quotes", "no_bid_qty"),
+                       ("kalshi_candles", "yes_low"), ("kalshi_candles", "yes_high")):
+        if col not in cols(table):
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} INTEGER")
+    conn.commit()
 
 def connect(db_path: str) -> sqlite3.Connection:
     os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
@@ -47,6 +68,7 @@ def connect(db_path: str) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(_SCHEMA)
+    _migrate(conn)
     return conn
 
 def insert_candles(conn, candles: list[Candle]) -> int:
@@ -63,7 +85,10 @@ def recent_closes(conn, source: str, end_ts: int, n: int) -> list[tuple[int, flo
     return [(r["ts"], r["close"]) for r in reversed(rows)]
 
 def insert_quote(conn, q: Quote) -> None:
-    conn.execute("INSERT OR REPLACE INTO quotes VALUES(?,?,?,?,?,?)", dataclasses.astuple(q))
+    conn.execute(
+        """INSERT OR REPLACE INTO quotes
+           (ticker, ts, yes_bid, yes_ask, no_bid, no_ask, yes_bid_qty, no_bid_qty)
+           VALUES(?,?,?,?,?,?,?,?)""", dataclasses.astuple(q))
     conn.commit()
 
 def insert_prediction(conn, *, mark_ts, ticker, p_up, baseline_p, strike,
@@ -112,6 +137,47 @@ def upsert_kalshi_market(conn, *, ticker, series, open_ts, close_ts, strike, res
     conn.commit()
 
 def insert_kalshi_candles(conn, rows: list[tuple]) -> int:
-    cur = conn.executemany("INSERT OR IGNORE INTO kalshi_candles VALUES(?,?,?,?,?,?)", rows)
+    cur = conn.executemany(
+        "INSERT OR IGNORE INTO kalshi_candles"
+        "(ticker, ts, yes_bid, yes_ask, yes_close, volume, yes_low, yes_high) "
+        "VALUES(?,?,?,?,?,?,?,?)", rows)
     conn.commit()
     return cur.rowcount
+
+def insert_paper_order(conn, *, prediction_id, ticker, side, price_cents,
+                       contracts, placed_ts) -> int:
+    cur = conn.execute(
+        """INSERT INTO paper_orders(prediction_id,ticker,side,price_cents,contracts,placed_ts)
+           VALUES(?,?,?,?,?,?)""",
+        (prediction_id, ticker, side, price_cents, contracts, placed_ts))
+    conn.commit()
+    return cur.lastrowid
+
+def cancel_paper_order(conn, order_id: int, ts: int) -> None:
+    conn.execute("UPDATE paper_orders SET status='cancelled', closed_ts=? "
+                 "WHERE id=? AND status='open'", (ts, order_id))
+    conn.commit()
+
+def record_order_fill(conn, order_id: int, add_contracts: int, ts: int) -> None:
+    conn.execute("UPDATE paper_orders SET filled_contracts = MIN(filled_contracts + ?, contracts) "
+                 "WHERE id=? AND status='open'", (add_contracts, order_id))
+    conn.execute("""UPDATE paper_orders SET status='filled', closed_ts=?
+                    WHERE id=? AND status='open' AND filled_contracts >= contracts""",
+                 (ts, order_id))
+    conn.commit()
+
+def open_paper_orders(conn, ticker: str | None = None):
+    if ticker:
+        return conn.execute("SELECT * FROM paper_orders WHERE status='open' AND ticker=?",
+                            (ticker,)).fetchall()
+    return conn.execute("SELECT * FROM paper_orders WHERE status='open'").fetchall()
+
+def insert_trade_prints(conn, rows: list[tuple]) -> int:
+    cur = conn.executemany("INSERT OR IGNORE INTO trade_prints VALUES(?,?,?,?,?,?)", rows)
+    conn.commit()
+    return cur.rowcount
+
+def prints_since(conn, ticker: str, after_ts: int):
+    return conn.execute(
+        "SELECT * FROM trade_prints WHERE ticker=? AND ts>? ORDER BY ts",
+        (ticker, after_ts)).fetchall()

@@ -16,6 +16,10 @@ class ReplayResult:
     skipped: dict = dataclasses.field(default_factory=dict)
     first_close_ts: int = 0
     last_close_ts: int = 0
+    # v2 maker-replay fields (unused/zero for v1's taker replay).
+    orders_placed: int = 0
+    orders_filled: int = 0
+    unfilled_counterfactual_cents: int = 0
 
 def run_replay(conn, model, cfg, price_source="binance") -> ReplayResult:
     r = ReplayResult()

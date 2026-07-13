@@ -36,6 +36,25 @@ def _size(p_win, price_cents, cfg: Config) -> int:
     bankroll_cap = int(cfg.max_bankroll_pct * cfg.bankroll_cents) // (price_cents + fee1)
     return max(0, min(n, cfg.max_contracts, bankroll_cap))
 
+def size_for(p_win, price_cents, cfg: Config, fee1_cents: int = 0) -> int:
+    """Public fee-parameterized sizing for makers (and other callers).
+
+    Args:
+        p_win: Winning probability (0-1)
+        price_cents: Price in cents
+        cfg: Configuration
+        fee1_cents: Fee in cents (default 0 for maker, set to taker fee for taker paths)
+
+    Returns:
+        Sized contracts
+    """
+    if price_cents + fee1_cents <= 0:
+        return 0
+    n = (kelly_contracts(p_win, price_cents, fee1_cents, cfg.bankroll_cents, cfg.kelly_fraction)
+         if cfg.kelly_sizing else cfg.flat_contracts)
+    cap = int(cfg.max_bankroll_pct * cfg.bankroll_cents) // max(1, price_cents + fee1_cents)
+    return max(0, min(n, cfg.max_contracts, cap))
+
 def decide(p_up: float, quote: Quote, cfg: Config, risk: RiskState) -> Decision:
     if risk.killswitch:
         return Decision("skip", reason="killswitch")

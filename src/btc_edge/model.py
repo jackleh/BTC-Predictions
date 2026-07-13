@@ -28,10 +28,12 @@ def calibration_table(y, p, bins=10):
                     "y_rate": float(y[m].mean()) if m.any() else None})
     return out
 
-def train(X, y, ts, out_dir: str) -> str:
+def train(X, y, ts, out_dir: str, feature_names=None, train_days=540, val_days=30) -> str:
     os.makedirs(out_dir, exist_ok=True)
-    splits = walk_forward_splits(ts) or [(np.arange(int(len(X) * 0.8)),
-                                          np.arange(int(len(X) * 0.8), len(X)))]
+    feature_names = feature_names if feature_names is not None else F.FEATURE_NAMES
+    fallback = [(np.arange(int(len(X) * 0.8)), np.arange(int(len(X) * 0.8), len(X)))]
+    splits = (walk_forward_splits(ts, train_days=train_days, val_days=val_days)
+              if train_days > 0 and val_days > 0 else []) or fallback
     for tr, va in splits[:-1]:
         clf = xgb.XGBClassifier(**_PARAMS).fit(X[tr], y[tr])
         p = clf.predict_proba(X[va])[:, 1]
@@ -45,7 +47,7 @@ def train(X, y, ts, out_dir: str) -> str:
     clf.save_model(os.path.join(out_dir, "model.json"))
     joblib.dump(iso, os.path.join(out_dir, "calib.joblib"))
     with open(os.path.join(out_dir, "meta.json"), "w") as f:
-        json.dump({"feature_names": F.FEATURE_NAMES,
+        json.dump({"feature_names": feature_names,
                    "train_end_ts": int(ts[va].max()), "version": version}, f)
     return version
 

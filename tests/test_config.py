@@ -35,3 +35,20 @@ def test_live_requires_gate(tmp_path):
         assert False, "expected ValueError"
     except ValueError as e:
         assert "gate" in str(e)
+
+def test_v2_defaults_and_execution_validation(tmp_path):
+    cfg = load_config(str(tmp_path / "missing.toml"))
+    assert cfg.execution == "maker"
+    assert cfg.maker_margin_cents == 2.0
+    assert cfg.quote_loop_seconds == 30
+    assert (cfg.quote_window_start_s, cfg.quote_window_end_s) == (60, 780)
+    assert cfg.replay_fill_volume_fraction == 0.10
+    assert cfg.snapshot_seconds == 20
+    assert cfg.models_v2_dir == "models/v2"
+    p = tmp_path / "bad.toml"
+    p.write_text('execution = "yolo"\n')
+    try:
+        load_config(str(p))
+        assert False, "expected ValueError"
+    except ValueError as e:
+        assert "execution" in str(e)

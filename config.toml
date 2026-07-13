@@ -8,6 +8,7 @@ series_ticker = "KXBTC15M"
 # -$9,807.82 over 4,205 trades, brier_model 0.25082 vs brier_market 0.21989 — still
 # a clear FAIL (the 5s-era numbers, -$6,851.47, are preserved in task-13's report).
 entry_delay_s = 75
+execution = "maker"
 
 [gate]
 passed = false
@@ -62,3 +63,64 @@ passed = false
 # history, and the shortened-paper option waits until >= 3 months have accumulated.
 # Backfill is idempotent (re-runs skip markets that already have candles); re-run
 # `btc-edge backfill-kalshi` periodically to extend coverage forward.
+
+# --- Kalshi trade-prints discovery (V2 Task 2, verified 2026-07-13 against
+# --- api.elections.kalshi.com/trade-api/v2 with real credentials, read-only calls) ---
+# - GET /markets/trades?ticker=... CONFIRMED to exist and returns {"trades": [...], "cursor": ...}.
+#   Sampled 100 live trades on the then-active KXBTC15M-26JUL130745-45 market.
+# - Trade dict shape DIFFERED from the brief's assumed "yes_price"/"count" bare field names --
+#   same "_dollars"/"_fp" migration pattern already seen on orderbook/candlesticks. Live fields:
+#   trade_id (uuid string), ticker, created_time (ISO-8601 UTC with fractional seconds and "Z",
+#   e.g. "2026-07-13T11:37:39.295552Z" -- backfill.to_epoch handles this fine, truncating to the
+#   second), yes_price_dollars + no_price_dollars (dollar strings, always summing to 1.0000),
+#   count_fp (fixed-point string, OFTEN FRACTIONAL live, e.g. "4.98", "14.47", not just "X.00"),
+#   is_block_trade (bool), taker_side, taker_book_side, taker_outcome_side. There is no bare
+#   "yes_price" or "count" field in live payloads. kalshi.parse_print() now reads
+#   yes_price_dollars/count_fp primarily, falling back to yes_price/count for forward/backward
+#   compatibility with the brief's originally-assumed shape (covered by
+#   test_parse_print_falls_back_to_bare_price_and_count_fields). count_fp's fractional part is
+#   floored by _fp_to_int (trade_prints.count is an INTEGER column) -- this loses sub-contract
+#   precision by design, matching how get_quote() already loses sub-cent price precision.
+# - taker_side semantics (matters for Task 7's fill engine): taker_side is the OUTCOME THE
+#   AGGRESSOR BOUGHT. "yes" = an aggressive YES buyer (equivalently a NO-seller hitting no
+#   bids); "no" = an aggressive NO buyer (equivalently a YES-seller hitting yes bids).
+#   CONFIRMED live by two independent signals across the 100-trade sample: (1) taker_book_side
+#   and taker_outcome_side agreed with taker_side on every single trade (taker_side="yes" always
+#   paired with taker_book_side="bid"/taker_outcome_side="yes"; taker_side="no" always paired
+#   with taker_book_side="ask"/taker_outcome_side="no"); (2) within the same sub-second trading
+#   window, "yes"-taker trades printed at a strictly higher yes_price than "no"-taker trades
+#   (e.g. yes_price=0.23 on taker_side=yes vs 0.22 on taker_side=no moments apart) -- exactly
+#   the expected direction if aggressive yes-buying lifts the yes price and aggressive
+#   no-buying (= yes-selling) depresses it.
+# - get_quote() book sizes spot-checked against the live orderbook_fp for the same market and
+#   found internally consistent (yes_ask == 100 - no_bid, no_ask == 100 - yes_bid); qty values
+#   (e.g. yes_bid_qty=330, no_bid_qty=603) are plausible resting sizes, not verified against an
+#   independent source (no separate "true" size endpoint to cross-check against).
+# Raw sample trade (credentials/PII-free, safe to keep here):
+#   {"trade_id": "121e7edd-f681-59e8-fb92-4cbfcf15e4cb", "ticker": "KXBTC15M-26JUL130745-45",
+#    "created_time": "2026-07-13T11:37:39.295552Z", "yes_price_dollars": "0.1000",
+#    "no_price_dollars": "0.9000", "count_fp": "27.20", "is_block_trade": false,
+#    "taker_side": "no", "taker_book_side": "ask", "taker_outcome_side": "no"}
+#   -> parse_print(...) == ("121e7edd-f681-59e8-fb92-4cbfcf15e4cb", "KXBTC15M-26JUL130745-45",
+#      1783942659, 10, 27, "no")
+
+# --- Kalshi candle low/high refresh discovery (V2 Task 3, live run 2026-07-13) ---
+# - Candlestick "price" dict confirmed to carry "low_dollars"/"high_dollars" alongside
+#   "close_dollars" (same "_dollars" pattern as everywhere else) -- backfill._cs_row now
+#   converts these to yes_low/yes_high cents, None-safe if "price" or either key is absent.
+# - Re-pulling candlesticks for already-backfilled markets (to fill in the previously-missing
+#   low/high) hit a 404 on GET /series/{series}/markets/{ticker}/candlesticks for
+#   KXBTC15M-26MAY071945-45, one of the oldest settled markets (close_ts near the 2026-05-06
+#   start of available history, see the Task 6 note above) -- ONE DAY after the original
+#   historical backfill had successfully pulled candlesticks for this exact market/range.
+#   Working theory: Kalshi's candlestick retention window is a rolling ~N days and this
+#   market's data aged out between 2026-07-12 (original backfill) and 2026-07-13 (refresh).
+#   Not covered by _with_retry (which only retries 429; retrying a 404 can't help).
+#   backfill.refresh_kalshi_candles() now catches 404 specifically, rolls back that one
+#   ticker's just-issued DELETE (its pre-existing rows survive, still NULL-low), and continues
+#   the batch rather than aborting -- covered by
+#   test_refresh_skips_404_market_without_losing_its_rows. Practical effect: a small number of
+#   the oldest markets will permanently keep NULL yes_low/yes_high (their upstream candlestick
+#   data is gone), so `SELECT COUNT(*) FROM kalshi_candles WHERE yes_low IS NULL` after a full
+#   refresh pass converges to "count of markets whose data has expired", not exactly 0 --
+#   see task-3-v2-report.md for the actual count observed.

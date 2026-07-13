@@ -12,22 +12,36 @@ def main(argv=None):
     bp = sub.add_parser("backfill-prices")
     bp.add_argument("--start", required=True, help="YYYY-MM, first Binance monthly archive")
     bp.add_argument("--end", required=True, help="YYYY-MM, last full Binance monthly archive")
-    sub.add_parser("backfill-kalshi")
+    bk = sub.add_parser("backfill-kalshi")
+    bk.add_argument("--refresh-candles", action="store_true",
+                    help="re-pull candlesticks for settled markets whose stored candles are "
+                         "missing yes_low/yes_high (pre-V2-Task-3 rows), instead of the normal "
+                         "top-up backfill")
     sub.add_parser("movestats")
     tp = sub.add_parser("train")
     tp.add_argument("--end", help="YYYY-MM-DD; restrict training data to timestamps strictly before this UTC date (midnight cutoff)")
     tp.add_argument("--out", help="output dir for model artifacts (default: cfg.models_dir)")
+    tv = sub.add_parser("train-v2")
+    tv.add_argument("--out", help="output dir for v2 model artifacts (default: cfg.models_v2_dir)")
     bt = sub.add_parser("backtest")
     bt.add_argument("--models-dir", help="model artifacts dir (default: cfg.models_dir)")
     bt.add_argument("--price-source", default="binance", help="candles source (default: binance)")
     rp = sub.add_parser("replay")
     rp.add_argument("--models-dir", help="model artifacts dir (default: cfg.models_dir)")
     rp.add_argument("--price-source", default="binance", help="candles source (default: binance)")
+    rv2 = sub.add_parser("replay-v2")
+    rv2.add_argument("--models-dir", help="v2 model artifacts dir (default: cfg.models_v2_dir)")
+    rv2.add_argument("--price-source", default="binance", help="candles source (default: binance)")
     sub.add_parser("report")
     gp = sub.add_parser("gate")
     gp.add_argument("--models-dir",
-                    help="model artifacts dir (default: models/gate if present, else cfg.models_dir)")
+                    help="model artifacts dir (default: models/gate if present, else cfg.models_dir; "
+                         "with --v2, default: cfg.models_v2_dir)")
     gp.add_argument("--price-source", default="binance", help="candles source (default: binance)")
+    gp.add_argument("--v2", action="store_true",
+                    help="evaluate the v2 maker strategy: Track A via run_maker_replay "
+                         "against the v2 (market-anchored) model instead of v1's taker replay; "
+                         "Track B (paper_summary) is unchanged")
     sub.add_parser("run")
     args = ap.parse_args(argv)
     if args.cmd == "discover":
@@ -59,9 +73,13 @@ def main(argv=None):
         cfg = load_config()
         conn = store.connect(cfg.db_path)
         kc = kalshi.from_config(cfg)
-        n_markets, n_candles = backfill.backfill_kalshi(kc, conn, cfg.series_ticker)
-        print(f"kalshi markets upserted: {n_markets}")
-        print(f"kalshi candle rows inserted: {n_candles}")
+        if args.refresh_candles:
+            n_refreshed = backfill.refresh_kalshi_candles(kc, conn, cfg.series_ticker)
+            print(f"kalshi candle rows refreshed (low/high backfill): {n_refreshed}")
+        else:
+            n_markets, n_candles = backfill.backfill_kalshi(kc, conn, cfg.series_ticker)
+            print(f"kalshi markets upserted: {n_markets}")
+            print(f"kalshi candle rows inserted: {n_candles}")
     elif args.cmd == "movestats":
         import os
         from . import movestats, store
@@ -87,6 +105,25 @@ def main(argv=None):
         out_dir = args.out or cfg.models_dir
         version = model.train(X, y, ts, out_dir)
         print(f"trained model {version} -> {out_dir}")
+    elif args.cmd == "train-v2":
+        import numpy as np
+        from . import dataset, dataset_v2, model, movestats, store
+        cfg = load_config()
+        conn = store.connect(cfg.db_path)
+        stats = movestats.load_stats("models/move_stats.json")
+        X, y, ts, meta = dataset_v2.build_v2(conn, stats)
+        print(f"dataset: n={len(X)} features={X.shape[1]}")
+        mid_idx = dataset_v2.V2_FEATURE_NAMES.index("market_mid")
+        splits = dataset.walk_forward_splits(ts, train_days=30, val_days=7) or [
+            (np.arange(int(len(X) * 0.8)), np.arange(int(len(X) * 0.8), len(X)))]
+        for tr, va in splits[:-1]:
+            p_mid = X[va, mid_idx]
+            print(f"fold val_end={dt.datetime.fromtimestamp(int(ts[va].max()), dt.UTC):%Y-%m}"
+                  f" market_mid_brier={model.brier(y[va], p_mid):.5f}")
+        out_dir = args.out or cfg.models_v2_dir
+        version = model.train(X, y, ts, out_dir, feature_names=dataset_v2.V2_FEATURE_NAMES,
+                              train_days=30, val_days=7)
+        print(f"trained v2 model {version} -> {out_dir}")
     elif args.cmd == "backtest":
         from . import model as model_mod, replay, store
         cfg = load_config()
@@ -106,25 +143,53 @@ def main(argv=None):
         print("monthly P&L (cents):")
         for month, pnl in sorted(result.monthly_pnl.items()):
             print(f"  {month}: {pnl}")
+    elif args.cmd == "replay-v2":
+        from . import model as model_mod, movestats, replay_v2, store
+        cfg = load_config()
+        conn = store.connect(cfg.db_path)
+        m = model_mod.load(args.models_dir or cfg.models_v2_dir)
+        stats = movestats.load_stats("models/move_stats.json")
+        result = replay_v2.run_maker_replay(conn, m, stats, cfg, price_source=args.price_source)
+        print(f"model={m.version} train_end_ts={m.train_end_ts} price_source={args.price_source}")
+        print(json.dumps(dataclasses.asdict(result), indent=2))
+        fill_rate = (result.orders_filled / result.orders_placed) if result.orders_placed else 0.0
+        print(f"fill_rate: {fill_rate:.4f} ({result.orders_filled}/{result.orders_placed})")
+        print("monthly P&L (cents):")
+        for month, pnl in sorted(result.monthly_pnl.items()):
+            print(f"  {month}: {pnl}")
     elif args.cmd == "report":
         from . import report, store
         cfg = load_config()
         conn = store.connect(cfg.db_path)
         summary = report.paper_summary(conn)
+        if conn.execute("SELECT 1 FROM paper_orders LIMIT 1").fetchone():
+            summary["fill_quality"] = report.fill_quality(conn)
+            summary["minute_brier"] = report.minute_brier(conn)
         print(report.render(summary))
     elif args.cmd == "gate":
         import os
         from . import model as model_mod, report, replay, store
         cfg = load_config()
         conn = store.connect(cfg.db_path)
-        # Default: models/gate if present, else cfg.models_dir; overridable via --models-dir
-        models_dir = args.models_dir or (
-            "models/gate" if os.path.exists("models/gate") else cfg.models_dir)
-        m = model_mod.load(models_dir)
         paper = report.paper_summary(conn)
-        result = replay.run_replay(conn, m, cfg, price_source=args.price_source)
+        if args.v2:
+            from . import movestats, replay_v2
+            # v2 Track A: maker replay (run_maker_replay) against the market-anchored
+            # model. No "models/gate"-style held-out convention exists yet for v2;
+            # cfg.models_v2_dir is the only trained v2 artifact directory today.
+            models_dir = args.models_dir or cfg.models_v2_dir
+            m = model_mod.load(models_dir)
+            stats = movestats.load_stats("models/move_stats.json")
+            result = replay_v2.run_maker_replay(conn, m, stats, cfg, price_source=args.price_source)
+        else:
+            # Default: models/gate if present, else cfg.models_dir; overridable via --models-dir
+            models_dir = args.models_dir or (
+                "models/gate" if os.path.exists("models/gate") else cfg.models_dir)
+            m = model_mod.load(models_dir)
+            result = replay.run_replay(conn, m, cfg, price_source=args.price_source)
         gate_eval = report.evaluate_gate(paper, result)
-        print(f"gate model: {m.version} (dir={models_dir}, train_end_ts={m.train_end_ts})")
+        print(f"gate model: {m.version} (dir={models_dir}, train_end_ts={m.train_end_ts}, "
+              f"v2={args.v2})")
         print(json.dumps({
             "track_a_pass": gate_eval["track_a_pass"],
             "track_a_strong": gate_eval["track_a_strong"],

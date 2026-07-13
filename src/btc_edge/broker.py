@@ -55,6 +55,19 @@ class LiveBroker(_BaseBroker):
                              decision.price_cents,
                              client_order_id=f"be-{prediction_id}")
 
+def apply_paper_fill(conn, order_row, add_contracts: int, ts: int) -> int:
+    """Record a maker fill against an open paper order and link it to a trade.
+
+    Trades produced here are linked to the ORDER's prediction_id (not a fresh
+    prediction row) since the fill is a consequence of a resting order placed
+    earlier, not a new decision.
+    """
+    store.record_order_fill(conn, order_row["id"], add_contracts, ts)
+    return store.insert_trade(
+        conn, prediction_id=order_row["prediction_id"], ticker=order_row["ticker"],
+        mode="paper", side=order_row["side"], contracts=add_contracts,
+        price_cents=order_row["price_cents"], fee_cents=0, ts=ts)
+
 def risk_state_from_db(conn, day_start_ts: int, killswitch_path: str) -> RiskState:
     row = conn.execute(
         "SELECT COALESCE(SUM(pnl_cents),0) s FROM trades WHERE status='settled' AND ts>=?",

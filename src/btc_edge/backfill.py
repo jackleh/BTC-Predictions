@@ -69,15 +69,19 @@ def _cs_row(ticker: str, item: dict) -> tuple:
     # convert dollars->cents with kalshi._dollars_to_cents (Decimal, ROUND_HALF_UP) -- reused
     # unclamped, unlike get_quote's orderbook-quote-specific 99c clamp, since candlestick
     # closes legitimately settle at $1.00 (100 cents). volume_fp is rounded to the nearest int
-    # to fit the INTEGER column.
-    def _cents(side: dict | None):
-        d = (side or {}).get("close_dollars")
+    # to fit the INTEGER column. V2 Task 3: the "price" dict also carries "low_dollars"/
+    # "high_dollars" for the candle's intra-period range (per config.toml's Task 6 discovery
+    # notes) -- converted the same way, None-safe if "price" or either key is absent.
+    def _cents(side: dict | None, key: str = "close_dollars"):
+        d = (side or {}).get(key)
         return _dollars_to_cents(d) if d is not None else None
     volume_fp = item.get("volume_fp")
     volume = int(round(float(volume_fp))) if volume_fp is not None else 0
+    price = item.get("price")
     return (ticker, int(item["end_period_ts"]),
             _cents(item.get("yes_bid")), _cents(item.get("yes_ask")),
-            _cents(item.get("price")), volume)
+            _cents(price), volume,
+            _cents(price, "low_dollars"), _cents(price, "high_dollars"))
 
 def _with_retry(fn, *args, **kwargs):
     # Adaptation to reality: the live Kalshi API rate-limits (HTTP 429) under sustained
@@ -117,4 +121,59 @@ def backfill_kalshi(kc, conn, series: str, max_pages: int = 10000) -> tuple[int,
         cursor = page.get("cursor") or None
         if not cursor:
             break
+    # Task 3 incident: a full historical backfill's write volume grew the
+    # WAL to 395MB, causing ~20 "database is locked" errors and a skipped
+    # daemon mark (see README's ops note). SQLite's default auto-checkpoint
+    # threshold (1000 pages) isn't reliably hit/kept-up-with by bulk-write
+    # commands like this, so checkpoint explicitly at the end.
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     return n_markets, n_candles
+
+def refresh_kalshi_candles(kc, conn, series: str) -> int:
+    # V2 Task 3: the original (pre-Task-3) backfill_kalshi wrote candle rows without
+    # yes_low/yes_high (that shape didn't exist yet), so every market backfilled before this
+    # task landed has NULL lows/highs. This re-pulls candlesticks (now including low/high via
+    # the updated _cs_row) for every market that has at least one such row, replacing them.
+    # Naturally resumable/idempotent for chunked reruns: once a market's rows are refreshed,
+    # yes_low is no longer NULL, so it drops out of the query below and is skipped on rerun.
+    rows = conn.execute(
+        """SELECT DISTINCT m.ticker, m.open_ts, m.close_ts FROM kalshi_markets m
+           JOIN kalshi_candles c ON c.ticker = m.ticker
+           WHERE c.yes_low IS NULL""").fetchall()
+    n = 0
+    for r in rows:
+        conn.execute("DELETE FROM kalshi_candles WHERE ticker=?", (r["ticker"],))
+        try:
+            items = _with_retry(kc.get_candlesticks, series, r["ticker"],
+                                r["open_ts"], r["close_ts"])
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code == 404:
+                # Live discovery (2026-07-13, real refresh run): candlestick data for very old
+                # markets can age out of Kalshi's retention window between backfill runs --
+                # observed one day after the original historical backfill had successfully
+                # pulled this same market/range. _with_retry only retries 429s (retrying a 404
+                # can't help), so this must be handled here: roll back the DELETE just issued
+                # for this ticker (its pre-existing, still-NULL-low rows survive untouched)
+                # and move on, rather than letting one expired market abort the whole batch.
+                conn.rollback()
+                continue
+            raise
+        if not items:
+            # Review finding (Critical): a 200 OK with zero items is not a 404, and
+            # insert_kalshi_candles(conn, []) commits unconditionally -- without this guard
+            # the pending DELETE would commit with no replacement rows, permanently erasing
+            # the market's candles. Treat like the 404 case: keep the legacy rows, move on.
+            conn.rollback()
+            continue
+        # insert_kalshi_candles commits, so the DELETE above lands atomically with the
+        # re-insert in the same transaction (no window where a market's old rows are gone but
+        # its new ones aren't committed yet -- a crash mid-loop just leaves that market's rows
+        # untouched, uncommitted, and still NULL-low, so the next run re-picks it up). Both
+        # the 404 and empty-response guards above roll the DELETE back before anything can
+        # commit it, so old rows are never lost without replacement rows landing.
+        n += store.insert_kalshi_candles(
+            conn, [_cs_row(r["ticker"], it) for it in items])
+    # Same Task 3 WAL-growth incident as backfill_kalshi -- see that
+    # function's comment and README's ops note.
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    return n

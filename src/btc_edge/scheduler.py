@@ -218,6 +218,18 @@ def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
         ticker = market["ticker"]
         mark_ts = to_epoch(market["close_time"]) - cfg.horizon_minutes * 60
 
+        # Register the ACTIVE market (backfill only writes settled ones);
+        # the signal endpoint's interval check needs this row. Never touch
+        # an existing row -- settlement/backfill owns updates.
+        if conn.execute("SELECT 1 FROM kalshi_markets WHERE ticker=?",
+                        (ticker,)).fetchone() is None:
+            store.upsert_kalshi_market(
+                conn, ticker=ticker, series=cfg.series_ticker, open_ts=mark_ts,
+                close_ts=mark_ts + cfg.horizon_minutes * 60,
+                strike=market.get("floor_strike"), result=None,
+                raw_json=json.dumps({k: v for k, v in market.items()
+                                     if isinstance(v, (str, int, float, bool))}))
+
         quote = deps.kc.get_quote(ticker)
         store.insert_quote(conn, quote)
 

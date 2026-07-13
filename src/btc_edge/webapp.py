@@ -249,9 +249,10 @@ def _risk_status(db, cfg, now) -> dict:
 
 def _build_signal(db, cfg, now) -> dict:
     risk = _risk_status(db, cfg, now)
+    gate = {"passed": cfg.gate_passed, "mode": cfg.mode}
     pred = db.execute(_PREDICTION_SQL, (*_DECIDED_VALUES, *_REASON_VALUES)).fetchone()
     if pred is None:
-        return {"stale": True, "age_s": None, "risk": risk}
+        return {"stale": True, "age_s": None, "risk": risk, "gate": gate}
 
     age_s = now - pred["created_ts"]
     market = db.execute(
@@ -270,7 +271,7 @@ def _build_signal(db, cfg, now) -> dict:
 
     if stale:
         return {"stale": True, "age_s": round(age_s), "ticker": pred["ticker"],
-                "risk": risk}
+                "risk": risk, "gate": gate}
 
     p_hat = pred["p_up"]
     market_mid = (quote["yes_bid"] + quote["yes_ask"]) / 2 / 100.0
@@ -331,6 +332,6 @@ def _build_signal(db, cfg, now) -> dict:
         },
         "signal": {"action": action, "reason": reason},
         "sizing": {"taker": taker, "maker": maker, "flat": {"contracts": flat_contracts}},
-        "gate": {"passed": cfg.gate_passed, "mode": cfg.mode},
+        "gate": gate,
         "risk": risk,
     }

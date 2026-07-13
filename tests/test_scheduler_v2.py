@@ -342,3 +342,20 @@ def test_quote_iteration_records_resting_heartbeat(tmp_path):
     last = conn.execute(
         "SELECT decided, reason FROM predictions ORDER BY id DESC").fetchone()
     assert (last["decided"], last["reason"]) == ("skip", "resting")
+
+def test_quote_iteration_upserts_active_market(tmp_path):
+    # The signal endpoint needs the ACTIVE market in kalshi_markets (backfill
+    # only writes settled ones); the quote loop registers what it quotes.
+    deps, market, conn = _deps(tmp_path, 0.51)
+    scheduler.quote_iteration(deps, market, MARK + 90)
+    row = conn.execute("SELECT * FROM kalshi_markets WHERE ticker='M1'").fetchone()
+    assert row is not None
+    assert (row["close_ts"], row["strike"], row["result"]) == (MARK + 900, 100.0, None)
+
+def test_quote_iteration_never_clobbers_settled_market(tmp_path):
+    deps, market, conn = _deps(tmp_path, 0.51)
+    store.upsert_kalshi_market(conn, ticker="M1", series="KXBTC15M",
+        open_ts=MARK, close_ts=MARK + 900, strike=100.0, result="yes", raw_json="{}")
+    scheduler.quote_iteration(deps, market, MARK + 90)
+    row = conn.execute("SELECT result FROM kalshi_markets WHERE ticker='M1'").fetchone()
+    assert row["result"] == "yes"

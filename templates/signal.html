@@ -177,6 +177,10 @@
         color: #e0a94e;
     }
 
+    .gate-footer.frozen {
+        color: #e0b040;
+        border-color: rgba(224, 176, 64, 0.5);
+    }
     .gate-footer.live {
         color: #6fbf73;
     }
@@ -220,6 +224,18 @@
         document.getElementById(id).textContent = text;
     }
 
+    function renderGate(gate) {
+        const footer = document.getElementById("gate-footer");
+        if (!gate) { return; }
+        if (gate.passed) {
+            footer.textContent = "LIVE MODE — gate passed (mode: " + gate.mode + ")";
+            footer.className = "panel gate-footer live";
+        } else {
+            footer.textContent = "PAPER MODE — live gate not passed";
+            footer.className = "panel gate-footer paper";
+        }
+    }
+
     function renderStale(age_s) {
         document.getElementById("stale-banner").style.display = "block";
         setText("age", age_s === null || age_s === undefined ? "—" : age_s + "s");
@@ -242,7 +258,7 @@
                              "Model testing continues off-book (" +
                              (risk.off_book_trades_today || 0) + " off-book trade(s) today); " +
                              "on-book ledger resumes 00:00 UTC. " + line;
-            el.className = "panel gate-footer live";
+            el.className = "panel gate-footer frozen";
         } else {
             el.textContent = line;
             el.className = "panel gate-footer paper";
@@ -287,14 +303,6 @@
 
         setText("flat-contracts", data.sizing.flat.contracts);
 
-        const footer = document.getElementById("gate-footer");
-        if (data.gate.passed) {
-            footer.textContent = "LIVE MODE — gate passed (mode: " + data.gate.mode + ")";
-            footer.className = "panel gate-footer live";
-        } else {
-            footer.textContent = "PAPER MODE — live gate not passed";
-            footer.className = "panel gate-footer paper";
-        }
     }
 
     function refresh() {
@@ -307,6 +315,7 @@
             .then((r) => r.json())
             .then((data) => {
                 renderRisk(data.risk);
+                renderGate(data.gate);
                 if (data.stale) {
                     renderStale(data.age_s);
                 } else {

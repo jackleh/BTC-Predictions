@@ -8,6 +8,7 @@ series_ticker = "KXBTC15M"
 # -$9,807.82 over 4,205 trades, brier_model 0.25082 vs brier_market 0.21989 — still
 # a clear FAIL (the 5s-era numbers, -$6,851.47, are preserved in task-13's report).
 entry_delay_s = 75
+execution = "maker"
 
 [gate]
 passed = false

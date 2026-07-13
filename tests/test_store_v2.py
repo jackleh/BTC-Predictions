@@ -1,0 +1,45 @@
+from btc_edge import store
+
+def _conn(tmp_path):
+    return store.connect(str(tmp_path / "t.db"))
+
+def test_quote_gains_qty_fields_roundtrip(tmp_path):
+    conn = _conn(tmp_path)
+    q = store.Quote("M1", 100, 48, 52, 46, 54, yes_bid_qty=250, no_bid_qty=90)
+    store.insert_quote(conn, q)
+    row = conn.execute("SELECT * FROM quotes").fetchone()
+    assert (row["yes_bid_qty"], row["no_bid_qty"]) == (250, 90)
+    store.insert_quote(conn, store.Quote("M1", 101, 48, 52, 46, 54))  # defaults OK
+    assert conn.execute("SELECT COUNT(*) c FROM quotes").fetchone()["c"] == 2
+
+def test_migration_idempotent_on_existing_db(tmp_path):
+    p = str(tmp_path / "t.db")
+    store.connect(p).close()
+    conn = store.connect(p)  # second connect must not fail on existing columns
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(kalshi_candles)")}
+    assert {"yes_low", "yes_high"} <= cols
+
+def test_paper_order_lifecycle(tmp_path):
+    conn = _conn(tmp_path)
+    oid = store.insert_paper_order(conn, prediction_id=1, ticker="M1", side="yes",
+                                   price_cents=47, contracts=10, placed_ts=1000)
+    assert len(store.open_paper_orders(conn, "M1")) == 1
+    store.record_order_fill(conn, oid, 4, 1030)
+    o = store.open_paper_orders(conn, "M1")[0]
+    assert (o["filled_contracts"], o["status"]) == (4, "open")
+    store.record_order_fill(conn, oid, 6, 1060)
+    assert store.open_paper_orders(conn, "M1") == []
+    row = conn.execute("SELECT status, closed_ts FROM paper_orders WHERE id=?", (oid,)).fetchone()
+    assert (row["status"], row["closed_ts"]) == ("filled", 1060)
+    oid2 = store.insert_paper_order(conn, prediction_id=1, ticker="M1", side="no",
+                                    price_cents=53, contracts=5, placed_ts=1100)
+    store.cancel_paper_order(conn, oid2, 1130)
+    assert store.open_paper_orders(conn) == []
+
+def test_trade_prints_dedupe_and_since(tmp_path):
+    conn = _conn(tmp_path)
+    rows = [("t1", "M1", 1000, 47, 5, "no"), ("t2", "M1", 1010, 48, 3, "yes")]
+    assert store.insert_trade_prints(conn, rows) == 2
+    assert store.insert_trade_prints(conn, rows) == 0
+    got = store.prints_since(conn, "M1", 1000)
+    assert [r["trade_id"] for r in got] == ["t2"]

@@ -389,6 +389,31 @@ def test_live_money_halt_cancels_real_continues_paper_off_book(tmp_path):
     paper = store.open_paper_orders(conn, "M1")
     assert len(paper) == 1 and paper[0]["on_book"] == 0   # model record continues
 
+def test_live_consec_loss_halt_cancels_real_continues_paper_off_book(tmp_path):
+    # Same live money-book continuation as the daily-loss case, but tripped
+    # via consecutive_losses instead: a run of live on-book losses >=
+    # max_consecutive_losses halts real placement (engine.cancel_all, no new
+    # real order) while the model record continues off-book.
+    deps, market, conn = _deps(tmp_path, 0.51)
+    import dataclasses
+    deps.cfg = dataclasses.replace(Config(), env="demo", mode="live",
+                                   max_consecutive_losses=3)
+    from helpers import FakeKC as EngineKC
+    from btc_edge.live_engine import LiveOrderEngine
+    ekc = EngineKC()
+    deps.engine = LiveOrderEngine(conn, ekc, deps.cfg)
+    pid = store.insert_prediction(conn, mark_ts=MARK - 900, ticker="OTHER", p_up=.5,
+        baseline_p=.5, strike=100.0, typical_move_bps=8.0, features_json="{}",
+        model_version="x", decided="buy_yes", reason="")
+    for _ in range(3):   # 3 live on-book losses -> consec run == max
+        tid = store.insert_trade(conn, prediction_id=pid, ticker="OTHER", mode="live",
+            side="yes", contracts=1, price_cents=50, fee_cents=0, ts=MARK - 600)
+        store.settle_trade(conn, tid, "no", -50)   # small losses: daily cap NOT tripped
+    scheduler.quote_iteration(deps, market, MARK + 90)
+    assert ekc.created == []                        # no REAL orders while halted
+    paper = store.open_paper_orders(conn, "M1")
+    assert len(paper) == 1 and paper[0]["on_book"] == 0   # model record continues
+
 def test_live_killswitch_cancels_engine_and_returns(tmp_path):
     # Killswitch is a hard stop in every env/mode -- unlike a money-book
     # breach, it must cancel real orders AND return immediately (no

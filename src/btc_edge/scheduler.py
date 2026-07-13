@@ -374,6 +374,10 @@ def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
                     # Live money halt: never route a REAL taker order through
                     # LiveBroker while halted -- the model record continues
                     # on the paper broker instead (mode="paper", on_book=0).
+                    # NOTE: the one-position check above reads LIVE trades only
+                    # while halted, so a sustained halt can emit a fresh
+                    # off-book paper taker trade every tick (model-record noise,
+                    # but money-safe -- no real order, no live-ledger impact).
                     broker_mod.PaperBroker(conn).execute(d, quote, pid, now_ts, on_book=on_book)
                 else:
                     deps.broker.execute(d, quote, pid, now_ts, on_book=on_book)

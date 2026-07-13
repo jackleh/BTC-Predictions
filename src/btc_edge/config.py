@@ -78,4 +78,11 @@ def load_config(path: str | None = None) -> Config:
         raise ValueError(f"unknown mode {cfg.mode!r}")
     if cfg.execution not in ("maker", "taker"):
         raise ValueError(f"unknown execution {cfg.execution!r}")
+    if cfg.mode == "live" and cfg.execution == "taker":
+        # The live rails wire only the maker/quote-loop path: run_cycle's v1
+        # taker entry is suppressed in maker mode (maker_mode_no_exec), and
+        # its risk read is paper-scoped -- so a live+taker daemon would place
+        # real taker orders blind to real live losses. Reject the combo
+        # outright rather than ship an unsupported real-money path.
+        raise ValueError("live mode requires execution=maker (taker live path unsupported)")
     return cfg

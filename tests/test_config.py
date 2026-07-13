@@ -92,6 +92,26 @@ def test_prod_live_still_requires_gate(tmp_path):
     except ValueError as e:
         assert "gate" in str(e)
 
+def test_live_taker_combo_rejected(tmp_path, monkeypatch):
+    # The live rails wire only the maker path; live+taker would place real
+    # taker orders blind to real losses (run_cycle's risk read is paper-
+    # scoped). load_config must reject it outright.
+    monkeypatch.setenv("KALSHI_DEMO_API_KEY_ID", "demo-key")
+    monkeypatch.setenv("KALSHI_DEMO_PRIVATE_KEY_PATH", "/tmp/demo.pem")
+    p = tmp_path / "config.toml"
+    p.write_text('env = "demo"\nmode = "live"\nexecution = "taker"\n')
+    try:
+        load_config(str(p))
+        assert False, "expected ValueError"
+    except ValueError as e:
+        assert "execution=maker" in str(e)
+    # live+maker+demo still loads fine
+    p.write_text('env = "demo"\nmode = "live"\nexecution = "maker"\n')
+    assert load_config(str(p)).execution == "maker"
+    # paper+taker is unaffected (no live real-money path)
+    p.write_text('mode = "paper"\nexecution = "taker"\n')
+    assert load_config(str(p)).execution == "taker"
+
 def test_bad_env_rejected(tmp_path):
     p = tmp_path / "config.toml"
     p.write_text('env = "staging"\n')

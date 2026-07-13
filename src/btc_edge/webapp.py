@@ -35,11 +35,16 @@ def _downsample_equity(points, cap=500):
 # MIRROR: this is the source-of-truth simulation; templates/results.html's
 # client-side JS re-implements this same algorithm line-parallel (look for the
 # matching "MIRROR" banner there). Keep both in sync when editing either.
-def simulate(records, bankroll_cents, kelly, fraction, flat_cents, fees) -> dict:
+def simulate(records, bankroll_cents, kelly, fraction, flat_cents, fees, max_contracts) -> dict:
     """Replay `records` (ledger-shaped dicts) sequentially against a compounding
     (kelly) or fixed (flat) bankroll, pure function (no I/O) per the Task 5 brief.
 
     fees: "maker" (fee 0) or "taker" (fees.taker_fee_cents(1, price_cents)).
+    max_contracts: per-trade cap (mirrors the daemon's own cfg.max_contracts
+    cap via decision._size); applied to both kelly and flat sizing, since
+    neither is otherwise bounded by it (kelly's uncapped stake grows without
+    limit as bankroll compounds; flat is a fixed dollar stake regardless of
+    price).
     Stops early ("busted") if the running bankroll is driven to <=0 (floored to
     0); kelly sizing can never do this by construction (stake <= fraction *
     bankroll), but flat sizing is not bankroll-bounded and can.
@@ -64,6 +69,7 @@ def simulate(records, bankroll_cents, kelly, fraction, flat_cents, fees) -> dict
             contracts = decision.kelly_contracts(p, price_cents, fee, running, fraction)
         else:
             contracts = flat_cents // cost if cost > 0 else 0
+        contracts = min(contracts, max_contracts)
         if contracts < 1:
             equity.append([ts, running])
             continue
@@ -127,15 +133,18 @@ def create_app(cfg, now_fn=time.time):
 
     @app.route("/")
     def index():
-        """Render the index page."""
-        db = _db()
+        """Render the index page (static template; no DB access needed)."""
         return flask.render_template("signal.html", title="BTC-Edge Signals")
 
     @app.route("/results")
     def results():
-        """Render the results page."""
-        db = _db()
-        return flask.render_template("results.html", title="BTC-Edge Results")
+        """Render the results page (static template; no DB access needed).
+
+        max_contracts is passed through so the client-side simulator mirror can
+        apply the same per-trade cap the server-side simulate() enforces.
+        """
+        return flask.render_template(
+            "results.html", title="BTC-Edge Results", max_contracts=cfg.max_contracts)
 
     @app.route("/api/signal")
     def api_signal():
@@ -171,7 +180,8 @@ def create_app(cfg, now_fn=time.time):
         fees_mode = flask.request.args.get("fees", cfg.execution)
 
         return flask.jsonify(
-            simulate(records, bankroll_cents, kelly, fraction, flat_cents, fees_mode))
+            simulate(records, bankroll_cents, kelly, fraction, flat_cents, fees_mode,
+                     cfg.max_contracts))
 
     @app.route("/api/records")
     def api_records():
@@ -190,11 +200,22 @@ def create_app(cfg, now_fn=time.time):
     return app
 
 
-def _size_side(*, p_side, price_cents, fee_cents, bankroll_cents, fraction, max_contracts):
-    """Kelly-size one entry (taker or maker) and report the cap reason if it binds."""
+def _size_side(*, p_side, price_cents, fee_cents, bankroll_cents, fraction, max_contracts,
+               max_bankroll_pct):
+    """Kelly-size one entry (taker or maker) and report the cap reason if it binds.
+
+    Mirrors decision.size_for's two caps (max_contracts, and max_bankroll_pct of
+    bankroll at this price+fee) so the signal page's displayed sizing matches
+    what the daemon would actually place. Whichever cap is numerically tighter
+    is the one reported in capped_by when it's what determines the final count.
+    """
     raw = decision.kelly_contracts(p_side, price_cents, fee_cents, bankroll_cents, fraction)
-    capped_by = "max_contracts" if raw > max_contracts else None
-    contracts = min(raw, max_contracts)
+    bankroll_cap = int(max_bankroll_pct * bankroll_cents) // max(1, price_cents + fee_cents)
+    cap_name, cap_val = min(
+        ("max_contracts", max_contracts), ("max_bankroll_pct", bankroll_cap),
+        key=lambda pair: pair[1])
+    capped_by = cap_name if raw > cap_val else None
+    contracts = min(raw, cap_val)
     return {
         "price": price_cents,
         "contracts": contracts,
@@ -256,7 +277,7 @@ def _build_signal(db, cfg, now) -> dict:
 
     taker = _size_side(p_side=p_side, price_cents=ask_side, fee_cents=fee_taker,
                        bankroll_cents=bankroll_cents, fraction=fraction,
-                       max_contracts=cfg.max_contracts)
+                       max_contracts=cfg.max_contracts, max_bankroll_pct=cfg.max_bankroll_pct)
     taker = {"side": side, **taker, "fee": fee_taker}
     # Reorder to match the documented field order (side, price, fee, contracts, ...).
     taker = {k: taker[k] for k in
@@ -264,7 +285,7 @@ def _build_signal(db, cfg, now) -> dict:
 
     maker = _size_side(p_side=p_side, price_cents=maker_price, fee_cents=0,
                        bankroll_cents=bankroll_cents, fraction=fraction,
-                       max_contracts=cfg.max_contracts)
+                       max_contracts=cfg.max_contracts, max_bankroll_pct=cfg.max_bankroll_pct)
     maker = {"side": side, **maker}
 
     flat_contracts = min(flat_cents // ask_side, cfg.max_contracts) if ask_side > 0 else 0
@@ -276,6 +297,7 @@ def _build_signal(db, cfg, now) -> dict:
         "strike": market["strike"],
         "minutes_left": (market["close_ts"] - now) / 60.0,
         "p_hat": p_hat,
+        "model_version": pred["model_version"],
         "market_mid": market_mid,
         "quote": {
             "yes_bid": quote["yes_bid"], "yes_ask": quote["yes_ask"],

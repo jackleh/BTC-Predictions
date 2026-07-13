@@ -165,7 +165,7 @@ def main(argv=None):
     elif args.cmd == "report":
         from . import report, store
         cfg = load_config()
-        conn = store.connect(cfg.db_path)
+        conn = store.connect_ro(cfg.db_path)
         summary = report.paper_summary(conn)
         if conn.execute("SELECT 1 FROM paper_orders LIMIT 1").fetchone():
             summary["fill_quality"] = report.fill_quality(conn)
@@ -175,7 +175,7 @@ def main(argv=None):
         import os
         from . import model as model_mod, report, replay, store
         cfg = load_config()
-        conn = store.connect(cfg.db_path)
+        conn = store.connect_ro(cfg.db_path)
         paper = report.paper_summary(conn)
         if args.v2:
             from . import movestats, replay_v2
@@ -212,7 +212,7 @@ def main(argv=None):
         import os
         from . import model as model_mod, movestats, replay_v2, store
         cfg = load_config()
-        conn = store.connect(cfg.db_path)
+        conn = store.connect_ro(cfg.db_path)
         m = model_mod.load(cfg.models_v2_dir)
         stats = movestats.load_stats("models/move_stats.json")
         records = []

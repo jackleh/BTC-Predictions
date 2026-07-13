@@ -4,6 +4,7 @@ import pytest
 
 from btc_edge import store, webapp
 from btc_edge.config import Config
+from btc_edge.webapp import _size_side
 
 FIXED_NOW = 1_800_000_000
 TICKER = "KXBTC15M-26JUL13TEST"
@@ -153,3 +154,46 @@ def test_signal_stale_when_no_quote_row_for_ticker(tmp_path):
     body = r.get_json()
     assert body["stale"] is True
     assert "signal" not in body
+
+
+def test_signal_includes_model_version_from_matched_prediction_row(tmp_path):
+    c = _fresh_app(tmp_path).test_client()
+    body = c.get("/api/signal?bankroll=1000&fraction=0.25&flat=50").get_json()
+    assert body["model_version"] == "v2"  # _make_app inserts predictions with model_version="v2"
+
+
+# --- _size_side bankroll-pct cap parity (FIX 3): mirrors decision.size_for's
+# two caps (max_contracts, max_bankroll_pct of bankroll at this price+fee).
+# Hand-verified via python -c against decision.kelly_contracts directly.
+
+def test_size_side_bankroll_cap_not_binding():
+    # bankroll $1000 (100000c), maker no@53 fee0, p=0.60:
+    # kelly_contracts(0.60, 53, 0, 100000, 0.25) == 70.
+    # bankroll cap = int(0.05*100000)//53 = 5000//53 = 94 -- looser than the
+    # kelly stake, so it doesn't bind and capped_by stays None.
+    r = _size_side(p_side=0.60, price_cents=53, fee_cents=0, bankroll_cents=100_000,
+                   fraction=0.25, max_contracts=100, max_bankroll_pct=0.05)
+    assert r["contracts"] == 70
+    assert r["capped_by"] is None
+
+
+def test_size_side_capped_by_max_contracts_when_it_is_the_tighter_cap():
+    # p=0.90@20 fee0: f*=0.875 -> stake 21875c -> kelly_contracts == 1093
+    # (verified via python -c). bankroll $1000 (100000c) -> bankroll cap =
+    # int(0.05*100000)//20 = 5000//20 = 250. min(max_contracts=100, cap=250)
+    # is max_contracts, and 1093 > 100, so capped_by="max_contracts", contracts=100.
+    r = _size_side(p_side=0.90, price_cents=20, fee_cents=0, bankroll_cents=100_000,
+                   fraction=0.25, max_contracts=100, max_bankroll_pct=0.05)
+    assert r["contracts"] == 100
+    assert r["capped_by"] == "max_contracts"
+
+
+def test_size_side_capped_by_max_bankroll_pct_when_it_is_the_tighter_cap():
+    # Same p=0.90@20 fee0, smaller bankroll ($200 = 20000c): kelly_contracts(0.90,
+    # 20, 0, 20000, 0.25) == 218 (verified via python -c), still well above the
+    # bankroll cap = int(0.05*20000)//20 = 1000//20 = 50, which is also tighter
+    # than max_contracts=100, so capped_by="max_bankroll_pct", contracts=50.
+    r = _size_side(p_side=0.90, price_cents=20, fee_cents=0, bankroll_cents=20_000,
+                   fraction=0.25, max_contracts=100, max_bankroll_pct=0.05)
+    assert r["contracts"] == 50
+    assert r["capped_by"] == "max_bankroll_pct"

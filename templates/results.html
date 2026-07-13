@@ -269,7 +269,7 @@
     <p>Then reload this page.</p>
 </div>
 
-<div id="simulatorSection" style="display: none;">
+<div id="simulatorSection" style="display: none;" data-max-contracts="{{ max_contracts }}">
     <div class="panel">
         <p class="label">Controls</p>
         <div class="controls">
@@ -351,8 +351,10 @@
                 <strong>Past &ne; promise</strong>
                 This replays real historical ledger records under counterfactual bankroll/Kelly
                 parameters you control — it is a backtest, not a forecast. Past performance does
-                not indicate future results, and the sizing math here is identical to (not an
-                improvement over) what actually happened.
+                not indicate future results. Sizing uses the same <code>kelly_contracts</code>
+                formula and the daemon's <code>max_contracts</code> cap, but assumes every
+                historical fill was available at the simulated size — real book depth (and the
+                replay's 10%-of-volume fill cap) would constrain large stakes further.
             </li>
             <li>
                 <strong>Checkpoint verdict: formal NO-GO</strong>
@@ -511,7 +513,7 @@ loadRecords();
         return idx.map((i) => points[i]);
     }
 
-    function simulate(records, bankrollCents, kelly, fraction, flatCents, fees) {
+    function simulate(records, bankrollCents, kelly, fraction, flatCents, fees, maxContracts) {
         let running = bankrollCents;
         const equity = [];
         let wins = 0;
@@ -534,6 +536,7 @@ loadRecords();
             } else {
                 contracts = cost > 0 ? Math.floor(flatCents / cost) : 0;
             }
+            contracts = Math.min(contracts, maxContracts);
             if (contracts < 1) {
                 equity.push([ts, running]);
                 continue;
@@ -578,9 +581,15 @@ loadRecords();
     const feesInput = document.getElementById("simFees");
     const canvas = document.getElementById("equityChart");
     const tooltip = document.getElementById("equityTooltip");
+    const simulatorSection = document.getElementById("simulatorSection");
 
     let ledgerRecords = null;
     let chartState = null;
+    // Per-trade cap (mirrors server-side cfg.max_contracts), read from the
+    // simulator panel's data attribute at init time — see the MIRROR banner
+    // above; the JS simulate() needs this value at simulate time, same as the
+    // server's simulate() takes it as an argument.
+    let maxContracts = 100;
 
     function loadPersisted() {
         const get = (k) => localStorage.getItem(STORAGE_PREFIX + k);
@@ -813,7 +822,8 @@ loadRecords();
         const fraction = parseFloat(fractionInput.value || "0");
         const flatCents = Math.round(parseFloat(flatInput.value || "0") * 100);
         const fees = feesInput.value;
-        const result = simulate(ledgerRecords, bankrollCents, kelly, fraction, flatCents, fees);
+        const result = simulate(
+            ledgerRecords, bankrollCents, kelly, fraction, flatCents, fees, maxContracts);
         renderStats(result, bankrollCents);
         drawChart(result.equity);
     }
@@ -853,6 +863,7 @@ loadRecords();
             if (!r.ok) throw new Error("Failed to load ledger");
             const data = await r.json();
             ledgerRecords = data.records || [];
+            maxContracts = parseInt(simulatorSection.dataset.maxContracts, 10) || 100;
             document.getElementById("ledgerCta").style.display = "none";
             document.getElementById("simulatorSection").style.display = "";
             loadPersisted();

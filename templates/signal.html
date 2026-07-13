@@ -53,6 +53,7 @@
     <p id="signal-reason">—</p>
     <p><span class="label">Model p̂</span> <span id="p-hat">—</span>
        &nbsp;&nbsp; <span class="label">Market mid</span> <span id="market-mid">—</span></p>
+    <p class="model-version" id="model-version"></p>
 </div>
 
 <div class="panel">
@@ -159,6 +160,12 @@
         font-size: 0.85rem;
     }
 
+    .model-version {
+        color: var(--muted);
+        font-size: 0.75rem;
+        margin-top: 0.15rem;
+    }
+
     .gate-footer {
         text-align: center;
         font-weight: bold;
@@ -236,6 +243,7 @@
         setText("signal-reason", data.signal.reason);
         setText("p-hat", fmtPct(data.p_hat));
         setText("market-mid", fmtPct(data.market_mid));
+        setText("model-version", "model: " + data.model_version);
 
         const taker = data.sizing.taker;
         setText("taker-side", taker.side.toUpperCase());

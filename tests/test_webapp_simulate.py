@@ -28,7 +28,9 @@ R2 = {"ts": 2000, "ticker": "M1", "minute": 2, "side": "no", "price_cents": 53,
 
 
 def test_simulate_kelly_maker_compounding_two_trade_fixture():
-    result = simulate([R1, R2], 10000, True, 0.25, 0, "maker")
+    # max_contracts=100 (Config's default): neither step exceeds it (r1=7, r2=7
+    # per the hand-verified math above), so the cap is a no-op here.
+    result = simulate([R1, R2], 10000, True, 0.25, 0, "maker", 100)
     assert result["final_bankroll_cents"] == 9993
     assert result["hit_rate"] == pytest.approx(0.5)
     assert result["n_trades"] == 2
@@ -40,7 +42,7 @@ def test_simulate_kelly_maker_compounding_two_trade_fixture():
 def test_simulate_taker_mode_changes_r1_cost_to_50():
     # fee=2 (taker_fee_cents(1,48)==2) -> cost 50 -> kelly_contracts(...)==5,
     # not the maker-mode 7 -> different final bankroll (10250, not 10364).
-    result = simulate([R1], 10000, True, 0.25, 0, "taker")
+    result = simulate([R1], 10000, True, 0.25, 0, "taker", 100)
     assert result["final_bankroll_cents"] == 10250
     assert result["n_trades"] == 1
     assert result["hit_rate"] == pytest.approx(1.0)
@@ -48,7 +50,7 @@ def test_simulate_taker_mode_changes_r1_cost_to_50():
 
 def test_simulate_flat_mode_uses_fixed_stake_not_kelly():
     # flat=$5 (500c) // cost(48, maker) == 10 contracts (not kelly's 7).
-    result = simulate([R1], 10000, False, 0.25, 500, "maker")
+    result = simulate([R1], 10000, False, 0.25, 500, "maker", 100)
     assert result["final_bankroll_cents"] == 10520  # 10000 + 10*(100-48)
     assert result["n_trades"] == 1
 
@@ -58,7 +60,7 @@ def test_simulate_downsamples_equity_to_500_keeping_first_and_last():
         {"ts": i, "side": "yes", "price_cents": 50, "p_hat": 0.55, "won": i % 2 == 0}
         for i in range(1200)
     ]
-    result = simulate(records, 1_000_000, True, 0.25, 0, "maker")
+    result = simulate(records, 1_000_000, True, 0.25, 0, "maker", 100)
     assert len(result["equity"]) <= 500
     assert result["equity"][0][0] == 0
     assert result["equity"][-1][0] == 1199
@@ -72,7 +74,7 @@ def test_simulate_busted_when_flat_stake_exceeds_bankroll():
     # stake on a loss drives the running bankroll negative, which floors to 0
     # and sets busted=True, stopping the simulation.
     record = {"ts": 500, "side": "yes", "price_cents": 50, "p_hat": 0.55, "won": False}
-    result = simulate([record], 100, False, 0.25, 1000, "maker")
+    result = simulate([record], 100, False, 0.25, 1000, "maker", 100)
     assert result["busted"] is True
     assert result["final_bankroll_cents"] == 0
     assert result["equity"][-1] == [500, 0]
@@ -84,10 +86,30 @@ def test_simulate_busted_when_flat_stake_exceeds_bankroll():
 def test_simulate_skips_record_when_contracts_round_to_zero():
     # flat=$0.10 (10c) // cost(48) == 0 -> skip, no trade, bankroll unchanged.
     record = {"ts": 1, "side": "yes", "price_cents": 48, "p_hat": 0.55, "won": True}
-    result = simulate([record], 10000, False, 0.25, 10, "maker")
+    result = simulate([record], 10000, False, 0.25, 10, "maker", 100)
     assert result["n_trades"] == 0
     assert result["final_bankroll_cents"] == 10000
     assert result["equity"] == [[1, 10000]]
+
+
+def test_simulate_caps_kelly_contracts_at_max_contracts_with_huge_bankroll():
+    # A $100,000 bankroll (10,000,000c) makes uncapped kelly sizing enormous:
+    # kelly_contracts(0.55, 48, 0, 10_000_000, 0.25) == 7011 (verified via
+    # python -c) -- max_contracts=100 must cap the trade to exactly 100, i.e.
+    # pnl = 100*(100-48) = 5200, not 7011*52 = 364,572.
+    record = {"ts": 1, "side": "yes", "price_cents": 48, "p_hat": 0.55, "won": True}
+    result = simulate([record], 10_000_000, True, 0.25, 0, "maker", 100)
+    assert result["n_trades"] == 1
+    assert result["final_bankroll_cents"] == 10_000_000 + 100 * 52
+
+
+def test_simulate_caps_flat_contracts_at_max_contracts_with_huge_flat_stake():
+    # flat=$1000 (100,000c) // cost(48, maker) == 2083 contracts uncapped;
+    # max_contracts=100 must cap the trade to exactly 100.
+    record = {"ts": 1, "side": "yes", "price_cents": 48, "p_hat": 0.55, "won": True}
+    result = simulate([record], 10_000_000, False, 0.25, 100_000, "maker", 100)
+    assert result["n_trades"] == 1
+    assert result["final_bankroll_cents"] == 10_000_000 + 100 * 52
 
 
 # --- /api/simulate endpoint ---
@@ -112,7 +134,8 @@ def test_api_simulate_matches_pure_function_kelly_maker(tmp_path):
     body = r.get_json()
     # bankroll=100 -> 10000c, flat query omitted -> flat_cents defaults from
     # cfg.flat_contracts (10 -> $10 -> 1000c), but kelly=1 so flat_cents is unused.
-    assert body == simulate([R1, R2], 10000, True, 0.25, 1000, "maker")
+    # max_contracts=100 -> cfg.max_contracts (Config's default).
+    assert body == simulate([R1, R2], 10000, True, 0.25, 1000, "maker", 100)
     assert body["final_bankroll_cents"] == 9993
 
 

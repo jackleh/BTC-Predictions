@@ -373,12 +373,17 @@ ticker, strike, minutes left, quote (bid/ask/size both sides), the model's
 `p_hat` vs. market mid, the resulting action, and Kelly-sized taker/maker/flat
 contract counts for a bankroll/fraction/flat-stake you control in the page's
 controls (persisted to `localStorage`). It polls `/api/signal` every 30s.
-**This page mirrors the daemon's own live `p̂` and decision logic exactly**
-(same `kelly_contracts`/fee math, same "newest prediction row" query the
-daemon itself writes) — it does not compute an independent view. If the
-daemon is down, or the newest prediction is older than `2 * quote_loop_seconds`,
-or the market interval has closed, the page shows a **STALE** banner instead
-of numbers: there is no live signal to act on in that state, mirrored or not.
+**This page mirrors the daemon's own live `p̂` and decision logic** (same
+`kelly_contracts`/fee math, same "newest prediction row" query the daemon
+itself writes) — it does not compute an independent view. That "newest row"
+is usually the quote loop's v2 (market-anchored) prediction, but it may
+briefly be `_mark_loop`'s v1 per-mark diagnostic row instead (recorded with
+`reason="maker_mode_no_exec"` when the quote loop hasn't written since); the
+page renders `model_version` under the p̂ block so you can always see which
+model actually produced the displayed number. If the daemon is down, or the
+newest prediction is older than `2 * quote_loop_seconds`, or the market
+interval has closed, the page shows a **STALE** banner instead of numbers:
+there is no live signal to act on in that state, mirrored or not.
 
 **Results** (`/results`) shows the audit trail: settled trades, win rate, net
 P&L, model vs. market Brier, the fill-quality table (placed/filled/cancelled,
@@ -416,8 +421,10 @@ page before trusting a simulated number — in particular, verbatim:
 
 (The simulator replays the exported ledger's real recorded outcomes under
 counterfactual bankroll/Kelly parameters — it is a backtest of history you
-already have, not a forecast; sizing math is identical to what actually
-happened, not an improvement over it.)
+already have, not a forecast. Sizing uses the same `kelly_contracts` formula
+and the daemon's `max_contracts` cap, but assumes every historical fill was
+available at the simulated size — real book depth (and the replay's
+10%-of-volume fill cap) would constrain large stakes further.)
 
 ## Current status
 

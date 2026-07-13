@@ -23,6 +23,9 @@ def main(argv=None):
     rp = sub.add_parser("replay")
     rp.add_argument("--models-dir", help="model artifacts dir (default: cfg.models_dir)")
     rp.add_argument("--price-source", default="binance", help="candles source (default: binance)")
+    sub.add_parser("report")
+    gp = sub.add_parser("gate")
+    gp.add_argument("--price-source", default="binance", help="candles source (default: binance)")
     sub.add_parser("run")
     args = ap.parse_args(argv)
     if args.cmd == "discover":
@@ -101,6 +104,36 @@ def main(argv=None):
         print("monthly P&L (cents):")
         for month, pnl in sorted(result.monthly_pnl.items()):
             print(f"  {month}: {pnl}")
+    elif args.cmd == "report":
+        from . import report, store
+        cfg = load_config()
+        conn = store.connect(cfg.db_path)
+        summary = report.paper_summary(conn)
+        print(report.render(summary))
+    elif args.cmd == "gate":
+        import os
+        from . import model as model_mod, report, replay, store
+        cfg = load_config()
+        conn = store.connect(cfg.db_path)
+        # Use models/gate if present, else cfg.models_dir
+        models_dir = "models/gate" if os.path.exists("models/gate") else cfg.models_dir
+        m = model_mod.load(models_dir)
+        paper = report.paper_summary(conn)
+        result = replay.run_replay(conn, m, cfg, price_source=args.price_source)
+        gate_eval = report.evaluate_gate(paper, result)
+        print(json.dumps({
+            "track_a_pass": gate_eval["track_a_pass"],
+            "track_a_strong": gate_eval["track_a_strong"],
+            "track_b_required_days": gate_eval["track_b_required_days"],
+            "track_b_required_trades": gate_eval["track_b_required_trades"],
+            "track_b_pass": gate_eval["track_b_pass"],
+            "overall": gate_eval["overall"],
+        }, indent=2))
+        if gate_eval["reasons"]:
+            print("\nReasons for gate outcome:")
+            for r in gate_eval["reasons"]:
+                print(f"  - {r}")
+        exit(0 if gate_eval["overall"] else 1)
     elif args.cmd == "run":
         from . import scheduler
         scheduler.run_daemon(load_config())

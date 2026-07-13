@@ -11,6 +11,7 @@ def main(argv=None):
     bp.add_argument("--start", required=True, help="YYYY-MM, first Binance monthly archive")
     bp.add_argument("--end", required=True, help="YYYY-MM, last full Binance monthly archive")
     sub.add_parser("backfill-kalshi")
+    sub.add_parser("movestats")
     args = ap.parse_args(argv)
     if args.cmd == "discover":
         from . import kalshi
@@ -44,3 +45,15 @@ def main(argv=None):
         n_markets, n_candles = backfill.backfill_kalshi(kc, conn, cfg.series_ticker)
         print(f"kalshi markets upserted: {n_markets}")
         print(f"kalshi candle rows inserted: {n_candles}")
+    elif args.cmd == "movestats":
+        import os
+        from . import movestats, store
+        cfg = load_config()
+        conn = store.connect(cfg.db_path)
+        stats = movestats.compute_move_stats(conn)
+        os.makedirs("models", exist_ok=True)
+        movestats.save_stats(stats, "models/move_stats.json")
+        allb = stats["buckets"]["_all"]
+        print(f"_all bucket: n={allb['n']}, mean_bps={allb['mean_bps']:.2f}, "
+              f"std_bps={allb['std_bps']:.2f}, mean_abs_bps={allb['mean_abs_bps']:.2f}, "
+              f"p_up={allb['p_up']:.4f}")

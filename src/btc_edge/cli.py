@@ -50,7 +50,7 @@ def main(argv=None):
         # Fill the gap between the last full Binance month and now with Coinbase 1m data
         # (Coinbase's public candles endpoint only serves recent history, hence "last 7 days"
         # rather than reaching back to args.end).
-        end_ts = int(time.time())
+        end_ts = int(time.time()) - 120  # margin so the in-progress candle is never frozen
         start_ts = end_ts - 7 * 86400
         n_coinbase = prices.backfill_coinbase(httpx.Client(), conn, start_ts, end_ts)
         print(f"coinbase candles inserted: {n_coinbase}")

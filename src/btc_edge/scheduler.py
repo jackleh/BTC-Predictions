@@ -141,7 +141,8 @@ def run_daemon(cfg) -> None:
     m = model_mod.load(cfg.models_dir)
     stats = movestats.load_stats(f"{cfg.models_dir}/move_stats.json")
     if cfg.mode == "live":
-        assert cfg.gate_passed, "live mode requires gate_passed"
+        if not cfg.gate_passed:  # survives python -O, unlike assert
+            raise RuntimeError("live mode requires gate_passed")
         br = broker_mod.LiveBroker(conn, kc)
     else:
         br = broker_mod.PaperBroker(conn)

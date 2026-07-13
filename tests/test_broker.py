@@ -36,6 +36,32 @@ def test_skip_returns_none(tmp_path):
     assert broker.PaperBroker(conn).execute(
         Decision("skip", reason="no_edge"), Quote("M1", 900, 48, 52, 46, 54), pid, 905) is None
 
+def test_live_broker_places_order_and_records_mode_live(tmp_path):
+    conn, pid = _setup(tmp_path)
+
+    class FakeKC:
+        def __init__(self):
+            self.calls = []
+
+        def create_order(self, ticker, side, count, price_cents, client_order_id):
+            self.calls.append((ticker, side, count, price_cents, client_order_id))
+            return {"order": {"order_id": "o1"}}
+
+    kc = FakeKC()
+    b = broker.LiveBroker(conn, kc)
+    d = Decision("buy_yes", contracts=3, price_cents=52, ev_cents=6.0)
+    q = Quote("M1", 900, 48, 52, 46, 54)
+    tid = b.execute(d, q, pid, 905)
+    assert tid is not None
+    assert kc.calls == [("M1", "yes", 3, 52, f"be-{pid}")]
+    row = conn.execute("SELECT * FROM trades WHERE id=?", (tid,)).fetchone()
+    assert row["mode"] == "live"
+    assert row["side"] == "yes"
+    assert row["fee_cents"] == 6  # ceil(0.07*3*0.52*0.48*100)=5.2416 → 6
+    # skip decision places no order and records nothing
+    assert b.execute(Decision("skip", reason="no_edge"), q, pid, 906) is None
+    assert kc.calls == [("M1", "yes", 3, 52, f"be-{pid}")]
+
 def test_risk_state(tmp_path):
     conn, pid = _setup(tmp_path)
     for pnl in (100, -50, -60):

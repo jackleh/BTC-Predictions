@@ -52,7 +52,8 @@ class LiveBroker(_BaseBroker):
     def _place(self, decision, quote, prediction_id):
         side = "yes" if decision.action == "buy_yes" else "no"
         self.kc.create_order(quote.ticker, side, decision.contracts,
-                             decision.price_cents, f"be-{prediction_id}")
+                             decision.price_cents,
+                             client_order_id=f"be-{prediction_id}")
 
 def risk_state_from_db(conn, day_start_ts: int, killswitch_path: str) -> RiskState:
     row = conn.execute(

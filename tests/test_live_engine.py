@@ -20,7 +20,12 @@ class FakeKC:
     def get_fills(self, ticker=None, min_ts=None, limit=100):
         return {"fills": self.fills}
     def get_orders(self, ticker=None, status=None):
-        return {"orders": self.resting}
+        orders = self.resting
+        if status is not None:
+            # fixtures without an explicit "status" key represent resting
+            # orders (matches every pre-existing test's assumption).
+            orders = [o for o in orders if o.get("status", "resting") == status]
+        return {"orders": orders}
 
 CFG = dataclasses.replace(Config(), env="demo")
 
@@ -193,6 +198,88 @@ def test_reconcile_scopes_to_engine_env(tmp_path):
                 for r in conn.execute("SELECT env, status FROM live_orders")}
     # demo row: lost (API state wins); prod row: NOT this engine's to touch
     assert statuses == {"demo": "lost", "prod": "working"}
+
+def test_reconcile_adoption_never_writes_a_different_envs_row(tmp_path):
+    # Two 'working' NULL-id rows share a client_order_id across envs (a
+    # pathological collision -- in real operation prediction ids are a
+    # single global sequence so this can't happen naturally, but the DAO's
+    # live_order_by_client_id has no env filter, so a leftover/adversarial
+    # collision must never let one engine's reconcile stamp a real exchange
+    # order id onto a DIFFERENT env's bookkeeping row). The prod row is
+    # inserted first so it's the row SQLite's unindexed lookup returns --
+    # without the env-scoping fix this reproduces the contamination bug
+    # directly: the demo engine's reconcile would adopt into the prod row.
+    eng, conn, kc = _eng(tmp_path)  # CFG env="demo"
+    prod_id = store.insert_live_order(conn, kalshi_order_id=None, client_order_id="be-7",
+        prediction_id=7, ticker="M1", env="prod", side="yes", price_cents=47,
+        contracts=5, placed_ts=1000)
+    store.insert_live_order(conn, kalshi_order_id=None, client_order_id="be-7",
+        prediction_id=7, ticker="M1", env="demo", side="yes", price_cents=47,
+        contracts=5, placed_ts=1000)
+    assert store.live_order_by_client_id(conn, "be-7")["id"] == prod_id  # confirms setup
+    kc.resting = [{"order_id": "k777", "client_order_id": "be-7", "ticker": "M1"}]
+    eng.reconcile("M1", 1100)
+    prod_row = conn.execute("SELECT kalshi_order_id FROM live_orders WHERE id=?",
+                            (prod_id,)).fetchone()
+    assert prod_row["kalshi_order_id"] is None  # never contaminated by the demo engine
+
+def test_reconcile_adopts_matching_env_row_when_it_is_the_one_found(tmp_path):
+    # The straightforward case the directive names directly: with the
+    # matching-env row is the one the DAO returns, only that row adopts --
+    # the other env's row (untouched) proves adoption didn't leak across.
+    eng, conn, kc = _eng(tmp_path)  # CFG env="demo"
+    demo_id = store.insert_live_order(conn, kalshi_order_id=None, client_order_id="be-7",
+        prediction_id=7, ticker="M1", env="demo", side="yes", price_cents=47,
+        contracts=5, placed_ts=1000)
+    prod_id = store.insert_live_order(conn, kalshi_order_id=None, client_order_id="be-7",
+        prediction_id=7, ticker="M1", env="prod", side="yes", price_cents=47,
+        contracts=5, placed_ts=1000)
+    assert store.live_order_by_client_id(conn, "be-7")["id"] == demo_id  # confirms setup
+    kc.resting = [{"order_id": "k777", "client_order_id": "be-7", "ticker": "M1"}]
+    eng.reconcile("M1", 1100)
+    demo_row = conn.execute("SELECT kalshi_order_id FROM live_orders WHERE id=?",
+                            (demo_id,)).fetchone()
+    prod_row = conn.execute("SELECT kalshi_order_id FROM live_orders WHERE id=?",
+                            (prod_id,)).fetchone()
+    assert demo_row["kalshi_order_id"] == "k777"
+    assert prod_row["kalshi_order_id"] is None
+
+def test_age_out_adopts_when_found_in_any_status(tmp_path):
+    # The order landed and already filled at the exchange before we ever saw
+    # it in a resting snapshot -- reconcile's resting-only adoption can't
+    # reach it, so age_out must find it via an unfiltered (any-status) query
+    # and adopt it, never mislabel it 'lost'.
+    eng, conn, kc = _eng(tmp_path)
+    store.insert_live_order(conn, kalshi_order_id=None, client_order_id="be-7",
+        prediction_id=7, ticker="M1", env="demo", side="yes", price_cents=47,
+        contracts=5, placed_ts=1000)
+    kc.resting = [{"order_id": "k777", "client_order_id": "be-7", "ticker": "M1",
+                   "status": "filled"}]
+    eng.age_out_phantom_orders("M1", now_ts=1000 + 121)
+    row = store.open_live_orders(conn, "M1")[0]
+    assert row["kalshi_order_id"] == "k777"
+    assert row["status"] == "working"
+
+def test_age_out_closes_lost_when_absent_everywhere(tmp_path):
+    eng, conn, kc = _eng(tmp_path)
+    store.insert_live_order(conn, kalshi_order_id=None, client_order_id="be-7",
+        prediction_id=7, ticker="M1", env="demo", side="yes", price_cents=47,
+        contracts=5, placed_ts=1000)
+    kc.resting = []  # the API has never heard of it, anywhere
+    eng.age_out_phantom_orders("M1", now_ts=1000 + 121)
+    assert store.open_live_orders(conn, "M1") == []
+    assert conn.execute("SELECT status FROM live_orders WHERE client_order_id='be-7'"
+                        ).fetchone()["status"] == "lost"
+
+def test_age_out_leaves_young_rows_untouched(tmp_path):
+    eng, conn, kc = _eng(tmp_path)
+    store.insert_live_order(conn, kalshi_order_id=None, client_order_id="be-7",
+        prediction_id=7, ticker="M1", env="demo", side="yes", price_cents=47,
+        contracts=5, placed_ts=1000)
+    kc.resting = []  # even absent everywhere, too young to act on yet
+    eng.age_out_phantom_orders("M1", now_ts=1000 + 60)
+    row = store.open_live_orders(conn, "M1")[0]
+    assert row["status"] == "working" and row["kalshi_order_id"] is None
 
 def test_sibling_cancel_scopes_to_engine_env(tmp_path):
     eng, conn, kc = _eng(tmp_path)  # CFG env="demo"

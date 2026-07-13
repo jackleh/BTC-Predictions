@@ -359,3 +359,62 @@ def test_quote_iteration_never_clobbers_settled_market(tmp_path):
     scheduler.quote_iteration(deps, market, MARK + 90)
     row = conn.execute("SELECT result FROM kalshi_markets WHERE ticker='M1'").fetchone()
     assert row["result"] == "yes"
+
+# --- Task 5: crash safety wiring (startup/shutdown cancel-all, SIGTERM). ---
+
+def test_live_startup_sweep_cancels_ours_and_orphans(tmp_path):
+    import dataclasses
+    from btc_edge.live_engine import LiveOrderEngine
+    from tests.test_live_engine import FakeKC
+    conn = store.connect(str(tmp_path / "t.db"))
+    kc = FakeKC()
+    cfg = dataclasses.replace(Config(), env="demo", mode="live")
+    store.insert_live_order(conn, kalshi_order_id="k1", client_order_id="be-1",
+        prediction_id=1, ticker="M1", env="demo", side="yes", price_cents=47,
+        contracts=5, placed_ts=100)
+    kc.resting = [{"order_id": "k1", "client_order_id": "be-1", "ticker": "M1"},
+                  {"order_id": "k9", "client_order_id": "be-404", "ticker": "M1"}]
+    eng = LiveOrderEngine(conn, kc, cfg)
+    scheduler.live_startup_sweep(eng, conn, now_ts=200)
+    assert "k1" in kc.cancelled and "k9" in kc.cancelled
+    assert store.open_live_orders(conn) == []
+
+def test_live_startup_sweep_reaches_phantom_age_out(tmp_path):
+    # A NULL-id 'working' row (create_order's ack was lost) that's old
+    # enough (>120s) and whose order already filled at the exchange before
+    # ever appearing in a resting snapshot -- reconcile alone can't adopt
+    # it (it isn't resting), so the sweep must also reach age_out, which
+    # adopts it via the any-status query rather than mislabeling it 'lost'.
+    # cancel_all then closes it out like every other surviving open order.
+    import dataclasses
+    from btc_edge.live_engine import LiveOrderEngine
+    from tests.test_live_engine import FakeKC
+    conn = store.connect(str(tmp_path / "t.db"))
+    kc = FakeKC()
+    cfg = dataclasses.replace(Config(), env="demo", mode="live")
+    store.insert_live_order(conn, kalshi_order_id=None, client_order_id="be-7",
+        prediction_id=7, ticker="M1", env="demo", side="yes", price_cents=47,
+        contracts=5, placed_ts=0)
+    kc.resting = [{"order_id": "k777", "client_order_id": "be-7", "ticker": "M1",
+                   "status": "filled"}]
+    eng = LiveOrderEngine(conn, kc, cfg)
+    scheduler.live_startup_sweep(eng, conn, now_ts=200)  # 200s old, well past 120s
+    row = conn.execute("SELECT status, kalshi_order_id FROM live_orders "
+                       "WHERE client_order_id='be-7'").fetchone()
+    assert row["kalshi_order_id"] == "k777"   # adopted, never 'lost'
+    assert row["status"] == "cancelled"       # then cancel_all closed it out
+    assert "k777" in kc.cancelled
+
+def test_live_gate_ok_env_aware():
+    # Directive: run_daemon's live-mode gate must only block PROD live
+    # without a gate pass -- a DEMO live daemon (paper-money rehearsal
+    # against the real API) must be able to start regardless of gate_passed.
+    import dataclasses
+    prod_ungated = dataclasses.replace(Config(), mode="live", env="prod", gate_passed=False)
+    prod_gated = dataclasses.replace(Config(), mode="live", env="prod", gate_passed=True)
+    demo_ungated = dataclasses.replace(Config(), mode="live", env="demo", gate_passed=False)
+    paper_prod_ungated = dataclasses.replace(Config(), mode="paper", env="prod", gate_passed=False)
+    assert scheduler._live_gate_ok(prod_ungated) is False
+    assert scheduler._live_gate_ok(prod_gated) is True
+    assert scheduler._live_gate_ok(demo_ungated) is True
+    assert scheduler._live_gate_ok(paper_prod_ungated) is True

@@ -10,6 +10,7 @@ from . import broker as broker_mod
 from . import decision as decision_mod
 from . import features, fills, kalshi, movestats, quoter, store
 from .backfill import to_epoch
+from .live_engine import LiveOrderEngine
 
 log = logging.getLogger("btc_edge")
 
@@ -36,6 +37,7 @@ class Deps:
     conn: object; cfg: object; kc: object; model: object; stats: dict
     broker: object; kraken_close: Callable; now: Callable[[], int]
     model_v2: object = None
+    engine: object = None
 
 def _skip(deps, mark_ts, ticker, reason, p_up=None, baseline=None):
     store.insert_prediction(deps.conn, mark_ts=mark_ts, ticker=ticker or "",
@@ -442,8 +444,35 @@ async def _quote_loop(deps: Deps):
             log.exception("quote loop error")
         await asyncio.sleep(cfg.quote_loop_seconds)
 
+def _live_gate_ok(cfg) -> bool:
+    """Live-mode runtime gate: PROD live trading requires the F5 statistical
+    gate to have passed first (real money). DEMO live (paper-money
+    rehearsal against the real Kalshi API) carries no such requirement --
+    a demo live daemon must be able to start without a gate pass. Paper
+    mode is never gated here at all. Mirrors config.load_config's
+    env-aware gate check (see config.py) so the two can't drift apart."""
+    return not (cfg.mode == "live" and cfg.env == "prod" and not cfg.gate_passed)
+
+def live_startup_sweep(engine, conn, now_ts: int) -> None:
+    """Startup crash-safety sweep for live mode: a daemon restart must leave
+    no order resting unaccounted for. For every ticker with an open local
+    row (this engine's env): reconcile against the API -- adopts orders
+    whose create_order ack was lost but landed, flags genuinely lost ones,
+    cancels be-% orphans the API knows about that we don't -- then
+    phantom-ages-out any NULL-order-id row reconcile's resting-only
+    snapshot couldn't reach (e.g. it already filled/cancelled before we
+    ever saw it resting). Finally cancel-all: nothing should survive a
+    restart still working, ours or orphaned.
+    """
+    tickers = {row["ticker"] for row in store.open_live_orders(conn, env=engine.cfg.env)}
+    for ticker in tickers:
+        engine.reconcile(ticker, now_ts)
+        engine.age_out_phantom_orders(ticker, now_ts)
+    engine.cancel_all(now_ts=now_ts)
+
 def run_daemon(cfg) -> None:
     import httpx
+    import signal
     from . import model as model_mod, prices
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
@@ -452,10 +481,25 @@ def run_daemon(cfg) -> None:
     m = model_mod.load(cfg.models_dir)
     stats = movestats.load_stats(f"{cfg.models_dir}/move_stats.json")
     model_v2 = model_mod.load(cfg.models_v2_dir) if cfg.execution == "maker" else None
+    engine = None
     if cfg.mode == "live":
-        if not cfg.gate_passed:  # survives python -O, unlike assert
+        if not _live_gate_ok(cfg):  # survives python -O, unlike assert
             raise RuntimeError("live mode requires gate_passed")
         br = broker_mod.LiveBroker(conn, kc)
+        engine = LiveOrderEngine(conn, kc, cfg)
+        live_startup_sweep(engine, conn, now_ts=int(time.time()))
+
+        def _handle_shutdown(signum, frame):
+            # Best-effort: a crash-safety net, not a place to raise further.
+            # cancel_all is itself exception-hardened per-order, but guard
+            # the call too so a signal never leaves the process hanging.
+            try:
+                engine.cancel_all(now_ts=int(time.time()))
+            except Exception:
+                log.exception("shutdown cancel_all failed")
+            raise SystemExit(0)
+        signal.signal(signal.SIGTERM, _handle_shutdown)
+        signal.signal(signal.SIGINT, _handle_shutdown)
     else:
         br = broker_mod.PaperBroker(conn)
     kraken_client = httpx.Client(timeout=10.0)
@@ -466,7 +510,7 @@ def run_daemon(cfg) -> None:
     conn.commit()
     deps = Deps(conn=conn, cfg=cfg, kc=kc, model=m, stats=stats, broker=br,
                 kraken_close=lambda: prices.fetch_kraken_last_close(kraken_client),
-                now=lambda: int(time.time()), model_v2=model_v2)
+                now=lambda: int(time.time()), model_v2=model_v2, engine=engine)
     log.info("btc-edge daemon starting: mode=%s model=%s", cfg.mode, m.version)
 
     async def main():

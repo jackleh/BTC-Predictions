@@ -205,7 +205,8 @@ class LiveOrderEngine:
                     continue
                 existing = store.live_order_by_client_id(self.conn, coid)
                 if (existing is not None and existing["kalshi_order_id"] is None
-                        and existing["status"] == "working"):
+                        and existing["status"] == "working"
+                        and existing["env"] == self.cfg.env):
                     try:
                         self.conn.execute(
                             "UPDATE live_orders SET kalshi_order_id=? WHERE id=?",
@@ -220,6 +221,62 @@ class LiveOrderEngine:
                         log.exception("reconcile: orphan cancel failed for order_id=%s", order_id)
         except Exception:
             log.exception("reconcile: fatal error for %s", ticker)
+
+    def age_out_phantom_orders(self, ticker: str, now_ts: int, max_age_s: int = 120) -> None:
+        """Backstop for NULL-kalshi_order_id 'working' rows (create_order's ack
+        was lost) that `reconcile`'s resting-only adoption check can't reach --
+        e.g. the order already filled or was cancelled at the exchange before
+        we ever observed it in a `status="resting"` snapshot, so it never
+        appeared there to be adopted.
+
+        Only acts on rows older than `max_age_s`: a fresh unacked order
+        deserves a normal reconcile pass first, not an immediate verdict.
+        For aged rows, queries the API across ALL statuses (no status filter)
+        for this ticker: if a `be-{pid}`-matching order exists ANYWHERE --
+        resting, filled, cancelled, whatever -- adopt it (fill in
+        kalshi_order_id) and let the fill/reconcile machinery take it from
+        there; any fill logged as "unmatched" while it was NULL-id will match
+        naturally and credit on the next poll. NEVER close it 'lost' just
+        because it isn't resting -- that would misfile a filled order as a
+        lost one. Only when the API has genuinely never heard of it, and it's
+        old enough that this isn't just an ack racing the next poll, close it
+        'lost' with a loud log.
+        """
+        stale = [row for row in store.open_live_orders(self.conn, ticker, self.cfg.env)
+                 if row["kalshi_order_id"] is None and now_ts - row["placed_ts"] >= max_age_s]
+        if not stale:
+            return
+        try:
+            resp = self.kc.get_orders(ticker=ticker)
+        except Exception:
+            log.exception("age_out_phantom_orders: get_orders failed for %s", ticker)
+            return
+        try:
+            by_coid = {o.get("client_order_id"): o.get("order_id")
+                      for o in resp.get("orders", []) if o.get("client_order_id")}
+            for row in stale:
+                order_id = by_coid.get(row["client_order_id"])
+                if order_id:
+                    try:
+                        self.conn.execute(
+                            "UPDATE live_orders SET kalshi_order_id=? WHERE id=?",
+                            (order_id, row["id"]))
+                        self.conn.commit()
+                        log.info("age_out: adopted phantom order live_id=%s "
+                                 "client_order_id=%s kalshi_order_id=%s (found in API, "
+                                 "any status)", row["id"], row["client_order_id"], order_id)
+                    except Exception:
+                        log.exception("age_out: adopt failed for client_order_id=%s",
+                                      row["client_order_id"])
+                else:
+                    store.close_live_order(self.conn, row["id"], "lost", now_ts)
+                    log.error("LIVE ORDER LOST (phantom age-out): live_id=%s "
+                              "client_order_id=%s ticker=%s -- API has no record of it "
+                              "anywhere after %ss, ack was never received and it never "
+                              "landed", row["id"], row["client_order_id"], ticker,
+                              now_ts - row["placed_ts"])
+        except Exception:
+            log.exception("age_out_phantom_orders: fatal error for %s", ticker)
 
     def cancel_all(self, ticker: str | None = None, *, now_ts: int) -> None:
         try:

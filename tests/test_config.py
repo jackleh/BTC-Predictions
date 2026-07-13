@@ -52,3 +52,21 @@ def test_v2_defaults_and_execution_validation(tmp_path):
         assert False, "expected ValueError"
     except ValueError as e:
         assert "execution" in str(e)
+
+def test_unknown_toplevel_key_raises(tmp_path):
+    p = tmp_path / "config.toml"
+    p.write_text('max_daily_loss_cent = 9999\n')  # typo: missing trailing s
+    try:
+        load_config(str(p))
+        assert False, "expected ValueError"
+    except ValueError as e:
+        assert "max_daily_loss_cent" in str(e)
+
+def test_unknown_gate_key_raises(tmp_path):
+    p = tmp_path / "config.toml"
+    p.write_text('[gate]\npased = true\n')  # typo
+    try:
+        load_config(str(p))
+        assert False, "expected ValueError"
+    except ValueError as e:
+        assert "pased" in str(e)

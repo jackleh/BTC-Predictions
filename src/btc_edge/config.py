@@ -42,11 +42,19 @@ def load_config(path: str | None = None) -> Config:
         with open(path, "rb") as f:
             raw = tomllib.load(f)
     gate = raw.pop("gate", {})
+    if unknown_gate := set(gate) - {"passed"}:
+        raise ValueError(
+            f"unknown [gate] key(s) in {path}: {', '.join(sorted(unknown_gate))}")
     raw["gate_passed"] = bool(gate.get("passed", False))
     raw["kalshi_key_id"] = os.environ.get("KALSHI_API_KEY_ID", "")
     raw["kalshi_private_key_path"] = os.environ.get("KALSHI_PRIVATE_KEY_PATH", "")
     known = {f.name for f in dataclasses.fields(Config)}
-    cfg = Config(**{k: v for k, v in raw.items() if k in known})
+    # A typo'd key silently falling back to a default is a real risk-limit
+    # footgun (e.g. max_daily_loss_cent = ... leaving the old cap active).
+    if unknown := set(raw) - known:
+        raise ValueError(
+            f"unknown config key(s) in {path}: {', '.join(sorted(unknown))}")
+    cfg = Config(**raw)
     if cfg.mode == "live" and not cfg.gate_passed:
         raise ValueError("mode=live requires [gate] passed=true (both validation tracks)")
     if cfg.mode not in ("paper", "live"):

@@ -141,6 +141,23 @@ touch KILLSWITCH   # halt
 rm KILLSWITCH       # resume
 ```
 
+### Risk limits (user-configurable)
+
+The daemon's risk halts are plain config values in `config.toml` — edit and
+restart to apply (`launchctl kickstart -k gui/$UID/com.jackleh.btc-edge`):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `max_daily_loss_cents` | `5000` ($50) | Daily loss halt: once today's settled paper P&L (UTC day) reaches −cap, no new positions and resting orders are cancelled until 00:00 UTC |
+| `max_consecutive_losses` | `6` | Halt after N losing settlements in a row |
+| `max_contracts` | `100` | Per-trade size cap |
+| `bankroll_cents` | `100000` ($1,000) | Paper bankroll used for Kelly sizing |
+
+All money values are integer **cents**. Typo'd or unknown keys make startup
+fail loudly (by design — a silently-ignored risk key is worse than a crash).
+The web UI's signal page shows the configured cap, today's usage, and a
+HALTED notice when the cap is the reason there's no live signal.
+
 ### Reports and the go/no-go gate
 
 ```bash

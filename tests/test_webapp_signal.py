@@ -197,3 +197,31 @@ def test_size_side_capped_by_max_bankroll_pct_when_it_is_the_tighter_cap():
                    fraction=0.25, max_contracts=100, max_bankroll_pct=0.05)
     assert r["contracts"] == 50
     assert r["capped_by"] == "max_bankroll_pct"
+
+
+def test_signal_carries_risk_status_even_when_stale(tmp_path):
+    # Stale by age, but the risk block must still show cap/usage/halted.
+    app = _make_app(
+        tmp_path, close_ts=FIXED_NOW + 540, quote_ts=FIXED_NOW - 10,
+        p_up=0.40, decided="rest_no", created_ts=FIXED_NOW - 120)
+    conn = store.connect(app.config["BTC_CFG"].db_path)
+    pid = store.insert_prediction(conn, mark_ts=FIXED_NOW - 900, ticker="OLD",
+        p_up=0.5, baseline_p=0.5, strike=1.0, typical_move_bps=1.0,
+        features_json="{}", model_version="v", decided="skip", reason="x")
+    tid = store.insert_trade(conn, prediction_id=pid, ticker="OLD", mode="paper",
+        side="no", contracts=10, price_cents=50, fee_cents=0, ts=FIXED_NOW - 60)
+    store.settle_trade(conn, tid, "yes", -6000)  # beyond the 5000c default cap
+    conn.close()
+    data = app.test_client().get("/api/signal").get_json()
+    assert data["stale"] is True
+    assert data["risk"]["max_daily_loss_cents"] == 5000
+    assert data["risk"]["daily_loss_cents_today"] == -6000
+    assert data["risk"]["halted"] is True
+
+
+def test_signal_risk_not_halted_when_within_cap(tmp_path):
+    app = _fresh_app(tmp_path)
+    data = app.test_client().get("/api/signal").get_json()
+    assert data["stale"] is False
+    assert data["risk"] == {"max_daily_loss_cents": 5000,
+                            "daily_loss_cents_today": 0, "halted": False}

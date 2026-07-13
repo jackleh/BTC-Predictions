@@ -1,5 +1,17 @@
 mode = "paper"
 series_ticker = "KXBTC15M"
+
+# --- Risk limits (enforced by the daemon; edit here, then restart to apply:
+# launchctl kickstart -k gui/$UID/com.jackleh.btc-edge) ---
+# Daily loss halt: once today's settled paper P&L (UTC day) reaches or passes
+# -max_daily_loss_cents, the daemon stops opening positions and cancels
+# resting orders until 00:00 UTC. Value is in CENTS: 5000 = $50/day.
+# Related knobs (same units/mechanics, defaults shown; uncomment to change):
+#   max_consecutive_losses = 6    # halt after N losing settlements in a row
+#   max_contracts = 100           # per-trade size cap
+#   bankroll_cents = 100000       # paper bankroll ($1,000) used for Kelly sizing
+# NOTE: unknown/typo'd keys now FAIL LOUDLY at startup instead of being ignored.
+max_daily_loss_cents = 5000
 # Kalshi lists each interval's market ~40s AFTER the nominal mark (observed live,
 # 2026-07-13: three consecutive marks all skipped no_market at +5s). 75s waits out
 # that listing latency with margin. NOTE: this knob is SHARED with the replay/gate

@@ -83,6 +83,7 @@
     </div>
 </div>
 
+<div class="panel gate-footer" id="risk-footer" style="display:none;"></div>
 <div class="panel gate-footer" id="gate-footer">—</div>
 
 <style>
@@ -224,6 +225,24 @@
         setText("age", age_s === null || age_s === undefined ? "—" : age_s + "s");
     }
 
+    function renderRisk(risk) {
+        const el = document.getElementById("risk-footer");
+        if (!risk) { el.style.display = "none"; return; }
+        el.style.display = "block";
+        const usd = (c) => "$" + Math.abs(c / 100).toFixed(2);
+        const used = risk.daily_loss_cents_today;
+        const line = "Daily P&L (settled): " + (used < 0 ? "−" : "") + usd(used) +
+                     " / loss cap " + usd(risk.max_daily_loss_cents) +
+                     "  ·  set max_daily_loss_cents in config.toml (restart daemon to apply)";
+        if (risk.halted) {
+            el.textContent = "HALTED — daily loss cap hit; trading resumes 00:00 UTC. " + line;
+            el.className = "panel gate-footer live";   // red styling
+        } else {
+            el.textContent = line;
+            el.className = "panel gate-footer paper";
+        }
+    }
+
     function renderFresh(data) {
         document.getElementById("stale-banner").style.display = "none";
 
@@ -281,6 +300,7 @@
         fetch("/api/signal?" + params.toString())
             .then((r) => r.json())
             .then((data) => {
+                renderRisk(data.risk);
                 if (data.stale) {
                     renderStale(data.age_s);
                 } else {
@@ -288,6 +308,7 @@
                 }
             })
             .catch(() => {
+                renderRisk(null);
                 renderStale(null);
             });
     }

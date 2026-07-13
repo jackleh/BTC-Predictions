@@ -224,10 +224,27 @@ def _size_side(*, p_side, price_cents, fee_cents, bankroll_cents, fraction, max_
     }
 
 
+def _risk_status(db, cfg, now) -> dict:
+    """Configured daily loss cap vs today's settled paper P&L (UTC day).
+
+    Mirrors the daemon's halt arithmetic (broker.risk_state_from_db) so the
+    page can explain an intentional halt instead of looking merely stale.
+    """
+    day_start = now - (now % 86400)
+    row = db.execute(
+        "SELECT COALESCE(SUM(pnl_cents),0) s FROM trades "
+        "WHERE status='settled' AND ts>=?", (day_start,)).fetchone()
+    today = row["s"]
+    return {"max_daily_loss_cents": cfg.max_daily_loss_cents,
+            "daily_loss_cents_today": today,
+            "halted": today <= -cfg.max_daily_loss_cents}
+
+
 def _build_signal(db, cfg, now) -> dict:
+    risk = _risk_status(db, cfg, now)
     pred = db.execute(_PREDICTION_SQL, (*_DECIDED_VALUES, *_REASON_VALUES)).fetchone()
     if pred is None:
-        return {"stale": True, "age_s": None}
+        return {"stale": True, "age_s": None, "risk": risk}
 
     age_s = now - pred["created_ts"]
     market = db.execute(
@@ -245,7 +262,8 @@ def _build_signal(db, cfg, now) -> dict:
             stale = True
 
     if stale:
-        return {"stale": True, "age_s": round(age_s), "ticker": pred["ticker"]}
+        return {"stale": True, "age_s": round(age_s), "ticker": pred["ticker"],
+                "risk": risk}
 
     p_hat = pred["p_up"]
     market_mid = (quote["yes_bid"] + quote["yes_ask"]) / 2 / 100.0
@@ -307,4 +325,5 @@ def _build_signal(db, cfg, now) -> dict:
         "signal": {"action": action, "reason": reason},
         "sizing": {"taker": taker, "maker": maker, "flat": {"contracts": flat_contracts}},
         "gate": {"passed": cfg.gate_passed, "mode": cfg.mode},
+        "risk": risk,
     }

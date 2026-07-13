@@ -278,7 +278,11 @@ passed = false
 #   to match reality anyway).
 #
 # GAP 1 CLOSED (parse_fill / order-object field names): the docs-derived guesses were
-#   CORRECT. Verbatim real fill (1-contract YES crossing/taker order):
+#   CORRECT. The smoke produced multiple distinct real YES crossing/taker fills; TWO are
+#   labeled here (distinct order_id/fill_id/ts/price -- they are NOT the same fill):
+#   FILL A -- the field-name example (a 3.2c fill placed via kc.create_order DIRECTLY, i.e.
+#   outside the engine, so it produced NO trades row -- poll_fills correctly logged it
+#   "unmatched live fill", no engine-tracked local row):
 #     {"action": "buy", "book_side": "bid", "count_fp": "1.00",
 #      "created_time": "2026-07-13T22:56:06.750403Z", "fee_cost": "0.002200",
 #      "fill_id": "8e9121e5-7d8a-748b-ec84-348dcfcf8b23", "is_taker": true,
@@ -287,17 +291,35 @@ passed = false
 #      "side": "yes", "ticker": "KXBTC15M-26JUL131900-00",
 #      "trade_id": "8e9121e5-7d8a-748b-ec84-348dcfcf8b23", "ts": 1783983366,
 #      "yes_price_dollars": "0.0320"}
-#   parse_fill(...) on this real dict, unmodified, produced the correct result (verified via
-#   LiveOrderEngine.poll_fills crediting a real `trades` row: mode="live", side="yes",
-#   contracts=1, price_cents=29 -- the REAL fill price from the resting counterparty, not our
-#   marketable limit price of 34c -- fee_cents=2, status transitioned working->filled). No
-#   code change needed to parse_fill itself. Minor observed discrepancy (not fixed, low
-#   materiality, flagged for awareness): Kalshi's real `fee_cost` (sub-cent dollar precision,
-#   e.g. "0.002200" = 0.22c here, "0.014500" = 1.45c on a 29c fill) is not read by parse_fill
-#   at all -- `taker_fee_cents`'s ceil-to-the-cent formula (fees.py) is used instead and is
-#   always >= the real fee (conservative, overstates our own cost by well under 1c per fill;
-#   the formula's constant itself was independently verified against Kalshi's fee schedule in
-#   an earlier task, so this is a rounding-convention difference, not a wrong-rate bug).
+#     parse_fill(FILL A) -> side="yes", count=1, price_cents=3 (0.0320 -> 3c). All field names
+#     (outcome_side/count_fp/fill_id/ts/yes_price_dollars) matched exactly.
+#   FILL B -- the fill that actually produced trades id 1 (a SEPARATE, later 29c fill: a fresh
+#   1-contract YES crossing order placed THROUGH engine.apply, be-1783983398, our limit 34c,
+#   order f0bf467e-...). taker_fee_cents(1,29)=2 independently confirms trades id 1's
+#   fee_cents=2 came from a ~29c fill, NOT the 3.2c FILL A:
+#     {"action": "buy", "book_side": "bid", "count_fp": "1.00",
+#      "created_time": "2026-07-13T22:56:38.286351Z", "fee_cost": "0.014500",
+#      "fill_id": "a34b5fe9-8497-5d22-f087-8fd8a05c1355", "is_taker": true,
+#      "market_ticker": "KXBTC15M-26JUL131900-00", "no_price_dollars": "0.7100",
+#      "order_id": "f0bf467e-0542-45fe-9331-d04e4b7edc54", "outcome_side": "yes",
+#      "side": "yes", "ticker": "KXBTC15M-26JUL131900-00",
+#      "trade_id": "a34b5fe9-8497-5d22-f087-8fd8a05c1355", "ts": 1783983398,
+#      "yes_price_dollars": "0.2900"}
+#     parse_fill(FILL B), unmodified, produced the correct result, verified via
+#     LiveOrderEngine.poll_fills matching it by kalshi_order_id and crediting trades id 1:
+#     mode="live", side="yes", contracts=1, price_cents=29 -- the REAL fill price from the
+#     resting counterparty, not our marketable limit price of 34c -- fee_cents=2, live_orders
+#     row transitioned working->filled. No code change needed to parse_fill itself. (A third
+#     real 29c fill -- fill_id e9d5d59e-..., order 6218e4e3-..., ts 1783983222 -- from the
+#     first standalone crossing probe was also placed via kc.create_order directly and so also
+#     produced no trades row; noted only so raw get_fills history reconciles.)
+#   Minor observed discrepancy (not fixed, low materiality, flagged for awareness): Kalshi's
+#   real `fee_cost` (sub-cent dollar precision, e.g. FILL A "0.002200" = 0.22c, FILL B
+#   "0.014500" = 1.45c) is not read by parse_fill at all -- `taker_fee_cents`'s ceil-to-the-cent
+#   formula (fees.py) is used instead and is always >= the real fee (conservative, overstates
+#   our own cost by well under 1c per fill; the formula's constant itself was independently
+#   verified against Kalshi's fee schedule in an earlier task, so this is a rounding-convention
+#   difference, not a wrong-rate bug).
 #
 # GAP 2 CLOSED (NO-side/ask + complement order mapping): CONFIRMED CORRECT live. A 1-contract
 #   `create_order(ticker, "no", 1, 5, cid)` call produced a real resting order with
@@ -316,6 +338,14 @@ passed = false
 #   "ticker", "total_traded_dollars"}]} -- matches the wrapper key names (event_positions/
 #   market_positions, not bare "positions") already noted from the earlier read-only
 #   discovery; per-object fields are new information, confirmed here, untyped by design.
+#   REVIEWER MINOR (recorded for when it's first wired): get_positions() is NOT consumed by
+#   any code path today -- the shape above was observed live but nothing in the engine or
+#   scheduler reads it yet. Whoever first wires it into the trading path must apply the same
+#   live-verification discipline this task applied to create_order/parse_fill: confirm the
+#   exact field names against a real response before trusting them (the create_order flat-vs-
+#   nested bug fixed this task is the cautionary example -- a docs-derived guess a green suite
+#   happily confirmed while being wrong). The observed shape is a head start, not a substitute
+#   for that check.
 #
 # OPERATIONAL QUIRK (observed, not a bug): immediately after a cancel or place,
 #   GET /portfolio/orders?status=resting can return a stale snapshot for roughly one API

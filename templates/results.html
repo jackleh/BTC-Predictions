@@ -214,6 +214,48 @@
     </div>
 </div>
 
+<div class="book-head">
+    <span class="book-badge book-model">MODEL RECORD</span>
+    <span class="book-desc">everything the daemon tested, including off-book trades taken while the
+    money book was frozen — the model-under-load view. Not comparable to a real account.</span>
+</div>
+<div class="stats-grid">
+    <div class="stat-tile">
+        <div class="label">Settled (all books)</div>
+        <div class="value" id="mrSettled">—</div>
+    </div>
+    <div class="stat-tile">
+        <div class="label">Wins</div>
+        <div class="value" id="mrWins">—</div>
+    </div>
+    <div class="stat-tile">
+        <div class="label">Score P&L</div>
+        <div class="value" id="mrPnl">—</div>
+    </div>
+    <div class="stat-tile">
+        <div class="label">Brier (Model)</div>
+        <div class="value" id="mrBrier">—</div>
+    </div>
+    <div class="stat-tile">
+        <div class="label">On-book / Off-book</div>
+        <div class="value" id="mrSplit">—</div>
+    </div>
+</div>
+
+<div class="panel">
+    <p class="label">Recent trades <span class="book-desc">(newest first; PAPER = off-book model test,
+    SIM $ = on-book simulated money, LIVE $ = real money)</span></p>
+    <div style="overflow-x:auto;">
+    <table>
+        <thead>
+            <tr><th>Time (UTC)</th><th>Book</th><th>Ticker</th><th>Side</th><th>Px</th>
+                <th>Qty</th><th>Fee</th><th>p&#770;</th><th>Status</th><th>P&L</th></tr>
+        </thead>
+        <tbody id="tradesBody"><tr><td colspan="10">—</td></tr></tbody>
+    </table>
+    </div>
+</div>
+
 <div class="panel">
     <p class="label">Fill Quality (Maker Orders)</p>
     <table>

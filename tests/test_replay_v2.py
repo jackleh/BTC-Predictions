@@ -49,3 +49,39 @@ def test_maker_replay_leak_boundary(tmp_path):
     m = M2(0.55); m.train_end_ts = MARK  # close_ts == train_end+900 → excluded
     r = replay_v2.run_maker_replay(conn, m, STATS, Config())
     assert r.trades == 0 and r.orders_placed == 0
+
+def _seed_minute13_boundary(tmp_path, result="yes"):
+    # Minutes 1-13 all neutral (candle low/high 50/50 -> never triggers a
+    # fill against a resting yes order @48). Minute 14's candle IS extreme
+    # (low 40) and WOULD trigger a fill for an order still resting from
+    # minute 13 -- but FIX 3's alignment boundary (a fill candle must
+    # satisfy candle_ts <= close_ts - 120, i.e. no later than minute 13's
+    # own candle) must exclude it: the live loop's quote_window_end_s=780
+    # (minute 13) means minute 14's prints are never observed live either.
+    conn = store.connect(str(tmp_path / "t.db"))
+    rows = [store.Candle("binance", MARK - 3600 + i * 60, 100, 100, 100,
+                         100.0, 1) for i in range(80)]
+    store.insert_candles(conn, rows)
+    store.upsert_kalshi_market(conn, ticker="M1", series="S", open_ts=MARK,
+        close_ts=MARK + 900, strike=100.0, result=result, raw_json="{}")
+    cnd = [("M1", MARK + m * 60, 47, 48, 50, 200, 50, 50) for m in range(1, 14)]
+    cnd.append(("M1", MARK + 14 * 60, 47, 48, 50, 200, 40, 60))
+    store.insert_kalshi_candles(conn, cnd)
+    return conn
+
+def test_maker_replay_order_at_minute_13_never_fills_on_minute_14_candle(tmp_path):
+    conn = _seed_minute13_boundary(tmp_path, result="yes")
+    r = replay_v2.run_maker_replay(conn, M2(0.55), STATS, Config())
+    assert r.orders_placed >= 1
+    assert r.trades == 0 and r.orders_filled == 0
+    # yes would have won -> the still-resting, never-filled order counts as
+    # missed profit, not a phantom fill.
+    assert r.unfilled_counterfactual_cents > 0
+
+def test_maker_replay_standard_fixture_fills_at_minute_2_unaffected(tmp_path):
+    # Sanity check per the fix spec: the existing minute-1-place/minute-2-fill
+    # fixture is well within the new boundary (close_ts - 120 = minute 13's
+    # ts) and must behave exactly as before.
+    conn = _seed(tmp_path, result="yes", low2=46)
+    r = replay_v2.run_maker_replay(conn, M2(0.55), STATS, Config())
+    assert r.orders_filled == 1 and r.trades == 1 and r.pnl_cents == 1040

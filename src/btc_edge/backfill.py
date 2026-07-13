@@ -121,6 +121,12 @@ def backfill_kalshi(kc, conn, series: str, max_pages: int = 10000) -> tuple[int,
         cursor = page.get("cursor") or None
         if not cursor:
             break
+    # Task 3 incident: a full historical backfill's write volume grew the
+    # WAL to 395MB, causing ~20 "database is locked" errors and a skipped
+    # daemon mark (see README's ops note). SQLite's default auto-checkpoint
+    # threshold (1000 pages) isn't reliably hit/kept-up-with by bulk-write
+    # commands like this, so checkpoint explicitly at the end.
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     return n_markets, n_candles
 
 def refresh_kalshi_candles(kc, conn, series: str) -> int:
@@ -167,4 +173,7 @@ def refresh_kalshi_candles(kc, conn, series: str) -> int:
         # commit it, so old rows are never lost without replacement rows landing.
         n += store.insert_kalshi_candles(
             conn, [_cs_row(r["ticker"], it) for it in items])
+    # Same Task 3 WAL-growth incident as backfill_kalshi -- see that
+    # function's comment and README's ops note.
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     return n

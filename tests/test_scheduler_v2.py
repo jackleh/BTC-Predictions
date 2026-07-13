@@ -139,3 +139,112 @@ def test_run_cycle_skips_when_position_exists(tmp_path):
     scheduler.run_cycle(deps, MARK)
     last = conn.execute("SELECT decided, reason FROM predictions ORDER BY id DESC").fetchone()
     assert (last["decided"], last["reason"]) == ("skip", "position_exists")
+
+# --- FIX 2: _quote_loop must not cache a not-yet-listed market as a
+# permanent None for the rest of the interval. ---
+
+class KCNoMarketThenMarket:
+    """First get_markets() call returns nothing (market not listed yet);
+    the second returns it -- the not-yet-listed case the None-cache bug
+    left stuck for the whole interval."""
+    def __init__(self):
+        self.calls = 0
+        self.trades = []
+        self.quote = store.Quote("M1", MARK + 90, 47, 48, 52, 53, 200, 150)
+    def get_quote(self, t): return self.quote
+    def get_trades(self, t, min_ts=None, cursor=None, limit=100):
+        return {"trades": self.trades, "cursor": ""}
+    def get_markets(self, **kw):
+        self.calls += 1
+        if self.calls == 1:
+            return {"markets": []}
+        return {"markets": [{"ticker": "M1", "close_time": MARK + 900,
+                             "floor_strike": 100.0}]}
+
+def test_quote_tick_retries_market_lookup_until_found(tmp_path):
+    deps, market, conn = _deps(tmp_path, 0.51)
+    deps.kc = KCNoMarketThenMarket()
+    state = scheduler._QuoteLoopState()
+    # First tick (mark not yet listed): no lookup success -> no quoting.
+    scheduler._quote_tick(deps, state, MARK + 90)
+    assert state.cached_market is None
+    assert store.open_paper_orders(conn, "M1") == []
+    assert conn.execute("SELECT COUNT(*) c FROM predictions").fetchone()["c"] == 0
+    # Second tick, same interval: lookup now succeeds -> quotes immediately,
+    # not stuck waiting out the rest of the interval on a cached None.
+    scheduler._quote_tick(deps, state, MARK + 91)
+    assert state.cached_market is not None
+    orders = store.open_paper_orders(conn, "M1")
+    assert len(orders) == 1
+    assert conn.execute("SELECT COUNT(*) c FROM predictions").fetchone()["c"] == 1
+
+# --- FIX 3: end-of-quote-window cleanup (live side). ---
+
+class CountingTradesKC(KC):
+    def __init__(self):
+        super().__init__()
+        self.get_trades_calls = 0
+    def get_trades(self, t, min_ts=None, cursor=None, limit=100):
+        self.get_trades_calls += 1
+        return {"trades": self.trades, "cursor": ""}
+
+def test_quote_tick_cleans_up_orders_after_window_end(tmp_path):
+    # Default Config: quote_window_end_s=780 (minute 13). Advance now to
+    # MARK+800 -- past the window, still inside the same 15-min interval
+    # (next mark rolls at MARK+900) -- the minutes-13-15 gap the live loop
+    # previously never polled at all, orphaning any still-resting order.
+    deps, market, conn = _deps(tmp_path, 0.51)
+    counting_kc = CountingTradesKC()
+    deps.kc = counting_kc
+    oid = store.insert_paper_order(conn, prediction_id=1, ticker="M1", side="yes",
+        price_cents=47, contracts=10, placed_ts=MARK + 30)
+    state = scheduler._QuoteLoopState(cached_mark=MARK, cached_market=market)
+    scheduler._quote_tick(deps, state, MARK + 800)
+    assert counting_kc.get_trades_calls == 1   # prints polled once
+    row = conn.execute("SELECT status FROM paper_orders WHERE id=?", (oid,)).fetchone()
+    assert row["status"] == "cancelled"
+    # Idempotent: a later tick with nothing left open shouldn't re-poll.
+    scheduler._quote_tick(deps, state, MARK + 810)
+    assert counting_kc.get_trades_calls == 1
+
+def test_quote_tick_window_end_cleanup_processes_a_late_fill_first(tmp_path):
+    # A fill landing in the final seconds must still be recorded before the
+    # order is cancelled -- "poll prints once more, process fills, THEN
+    # cancel whatever's left."
+    deps, market, conn = _deps(tmp_path, 0.51)
+    kc = CountingTradesKC()
+    kc.trades = [{"trade_id": "t1", "ticker": "M1", "created_time": MARK + 790,
+                 "yes_price": "0.47", "count": "10", "taker_side": "no"}]
+    deps.kc = kc
+    oid = store.insert_paper_order(conn, prediction_id=1, ticker="M1", side="yes",
+        price_cents=47, contracts=10, placed_ts=MARK + 30)
+    state = scheduler._QuoteLoopState(cached_mark=MARK, cached_market=market)
+    scheduler._quote_tick(deps, state, MARK + 800)
+    trades = conn.execute("SELECT * FROM trades").fetchall()
+    assert len(trades) == 1 and trades[0]["contracts"] == 10
+    row = conn.execute("SELECT status, filled_contracts FROM paper_orders WHERE id=?",
+                       (oid,)).fetchone()
+    assert row["status"] == "filled" and row["filled_contracts"] == 10
+
+# --- FIX 4: any fill (partial or complete) cancels the sibling order. ---
+
+def test_process_fills_partial_fill_cancels_sibling_immediately(tmp_path):
+    deps, market, conn = _deps(tmp_path, 0.51)
+    yes_id = store.insert_paper_order(conn, prediction_id=1, ticker="M1", side="yes",
+        price_cents=48, contracts=10, placed_ts=MARK)
+    no_id = store.insert_paper_order(conn, prediction_id=1, ticker="M1", side="no",
+        price_cents=40, contracts=10, placed_ts=MARK)
+    store.insert_trade_prints(conn, [
+        ("t1", "M1", MARK + 10, 45, 5, "no"),    # partially fills the yes order (5 of 10)
+        ("t2", "M1", MARK + 11, 65, 20, "yes"),  # would fully fill the no order, IF reached
+    ])
+    scheduler._process_fills(deps, "M1", MARK + 90)
+    trades = conn.execute("SELECT * FROM trades").fetchall()
+    assert len(trades) == 1
+    assert trades[0]["side"] == "yes" and trades[0]["contracts"] == 5
+    assert conn.execute("SELECT COUNT(*) c FROM trades WHERE side='no'").fetchone()["c"] == 0
+    yes_row = conn.execute("SELECT status, filled_contracts FROM paper_orders WHERE id=?",
+                           (yes_id,)).fetchone()
+    assert yes_row["status"] == "open" and yes_row["filled_contracts"] == 5
+    no_row = conn.execute("SELECT status FROM paper_orders WHERE id=?", (no_id,)).fetchone()
+    assert no_row["status"] == "cancelled"

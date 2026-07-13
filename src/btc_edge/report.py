@@ -1,18 +1,49 @@
+def _p_mkt_for_trade(conn, t) -> tuple[float, bool]:
+    """Market probability used to score the b_brier_ok gate criterion.
+
+    For a maker (rest_%-originated) trade, `t["price_cents"]` is OUR
+    model-derived limit price, not a market observation -- it can be stale
+    by the time the order actually fills (first live fill was -8.5c vs mid),
+    which systematically flatters the model when scored against itself.
+    Instead, look up the quotes-table mid nearest the trade's ts, within
+    +/-90s, side-adjusted: (yes_bid+yes_ask)/200 for the yes side, 1 - that
+    mid for the no side. Falls back to the pre-fix price_cents/100 when no
+    quote lands in that window (the second return value flags the fallback
+    so it stays visible via `mkt_score_fallbacks` instead of silently
+    reintroducing the bias). Non-maker (taker) trades always use
+    price_cents/100 -- for those, price_cents already IS a market-observed
+    fill price, so there's nothing to fix.
+    """
+    if not (t["decided"] or "").startswith("rest_"):
+        return t["price_cents"] / 100, False
+    q = conn.execute(
+        """SELECT yes_bid, yes_ask FROM quotes WHERE ticker=?
+           AND ts BETWEEN ? AND ? ORDER BY ABS(ts - ?) LIMIT 1""",
+        (t["ticker"], t["ts"] - 90, t["ts"] + 90, t["ts"])).fetchone()
+    if q is None:
+        return t["price_cents"] / 100, True
+    mid = (q["yes_bid"] + q["yes_ask"]) / 200
+    p_mkt = mid if t["side"] == "yes" else 1 - mid
+    return p_mkt, False
+
 def paper_summary(conn) -> dict:
     rows = conn.execute(
-        """SELECT t.*, p.p_up FROM trades t JOIN predictions p ON p.id=t.prediction_id
+        """SELECT t.*, p.p_up, p.decided FROM trades t JOIN predictions p ON p.id=t.prediction_id
            WHERE t.status='settled' AND t.mode='paper' ORDER BY t.ts""").fetchall()
     if not rows:
         return {"days": 0.0, "settled": 0, "wins": 0, "pnl_cents": 0,
                 "brier_model": None, "brier_market": None,
-                "gaps": _gaps(conn), "daily": []}
+                "gaps": _gaps(conn), "daily": [], "mkt_score_fallbacks": 0}
     sq_m = sq_k = 0.0
     daily: dict[str, int] = {}
+    fallbacks = 0
     import datetime as dt
     for t in rows:
         won = 1.0 if t["result"] == t["side"] else 0.0
         p_model = t["p_up"] if t["side"] == "yes" else 1 - t["p_up"]
-        p_mkt = t["price_cents"] / 100
+        p_mkt, fell_back = _p_mkt_for_trade(conn, t)
+        if fell_back:
+            fallbacks += 1
         sq_m += (p_model - won) ** 2
         sq_k += (p_mkt - won) ** 2
         day = dt.datetime.fromtimestamp(t["ts"], dt.UTC).strftime("%Y-%m-%d")
@@ -22,7 +53,7 @@ def paper_summary(conn) -> dict:
             "wins": sum(1 for t in rows if t["result"] == t["side"]),
             "pnl_cents": sum(t["pnl_cents"] for t in rows),
             "brier_model": sq_m / len(rows), "brier_market": sq_k / len(rows),
-            "gaps": _gaps(conn),
+            "gaps": _gaps(conn), "mkt_score_fallbacks": fallbacks,
             "daily": [{"day": d, "pnl_cents": v} for d, v in sorted(daily.items())]}
 
 def _gaps(conn) -> int:
@@ -110,6 +141,11 @@ def render(s: dict) -> str:
         f"   Brier (market): {s['brier_market'] if s['brier_market'] is None else round(s['brier_market'], 5)}",
         f"  missed marks (gaps): {s['gaps']}",
     ]
+    mf = s.get("mkt_score_fallbacks")
+    if mf:
+        lines.append(f"  mkt-mid score fallbacks: {mf} "
+                     f"(rest trade(s) with no quote within +/-90s of fill; "
+                     f"scored via price_cents instead)")
     for d in s["daily"][-14:]:
         lines.append(f"    {d['day']}  {d['pnl_cents'] / 100:+9.2f}")
     fq = s.get("fill_quality")

@@ -74,3 +74,53 @@ def test_minute_brier_none_when_no_settled_trades(tmp_path):
     _settled(conn, pid=pid, ts=1060, side="yes", price_cents=52,
             result="yes", pnl_cents=47)
     assert report.minute_brier(conn) is None
+
+def test_paper_summary_rest_trade_scores_against_quote_mid(tmp_path):
+    # FIX 1: a rest_%-originated trade's price_cents is OUR model-derived
+    # limit price, not a market observation -- it can be stale by the time
+    # the order actually fills (first live fill was -8.5c vs mid), so
+    # scoring brier_market against it systematically flatters the model on
+    # the b_brier_ok gate criterion. For rest_% trades, brier_market must
+    # instead use the quotes-table mid nearest the trade's ts (within +/-90s),
+    # side-adjusted.
+    conn = store.connect(str(tmp_path / "t.db"))
+    ts = 1_750_000_000
+    pid = _pred(conn, mark_ts=ts - 100, p_up=0.4, decided="rest_no")
+    _settled(conn, pid=pid, ts=ts, side="no", price_cents=56,
+            result="no", pnl_cents=44)  # won: side=no, result=no
+    # Quote 30s before the fill: mid = (47+48)/200 = 0.475 -> no-side p_mkt
+    # = 1 - 0.475 = 0.525 (hand-checked in the fix spec).
+    store.insert_quote(conn, store.Quote("M", ts - 30, 47, 48, 52, 53))
+    s = report.paper_summary(conn)
+    # p_model = 1 - p_up = 0.6 (no side); won -> sq_m = (0.6-1)^2 = 0.16
+    assert s["brier_model"] == pytest.approx(0.16)
+    # p_mkt = 0.525; won -> sq_k = (0.525-1)^2 = 0.225625
+    assert s["brier_market"] == pytest.approx(0.225625)
+    assert s["mkt_score_fallbacks"] == 0
+
+def test_paper_summary_rest_trade_falls_back_without_nearby_quote(tmp_path):
+    # No quotes row at all within +/-90s -> falls back to the pre-fix
+    # price_cents/100 behavior, and the fallback is counted so it stays
+    # visible rather than silently reintroducing the bias.
+    conn = store.connect(str(tmp_path / "t.db"))
+    ts = 1_750_000_000
+    pid = _pred(conn, mark_ts=ts - 100, p_up=0.4, decided="rest_no")
+    _settled(conn, pid=pid, ts=ts, side="no", price_cents=56,
+            result="no", pnl_cents=44)
+    s = report.paper_summary(conn)
+    assert s["brier_market"] == pytest.approx((0.56 - 1.0) ** 2)
+    assert s["mkt_score_fallbacks"] == 1
+
+def test_paper_summary_non_rest_trade_unaffected_by_quote_mid_fix(tmp_path):
+    # Non-maker (taker) trades must keep scoring against price_cents/100
+    # directly -- the quote-mid fix is scoped to rest_%-originated trades
+    # only, even when a quote happens to exist nearby.
+    conn = store.connect(str(tmp_path / "t.db"))
+    ts = 1_750_000_000
+    pid = _pred(conn, mark_ts=ts - 100, p_up=0.4, decided="buy_no")
+    _settled(conn, pid=pid, ts=ts, side="no", price_cents=56,
+            result="no", pnl_cents=44)
+    store.insert_quote(conn, store.Quote("M", ts - 30, 10, 11, 89, 90))
+    s = report.paper_summary(conn)
+    assert s["brier_market"] == pytest.approx((0.56 - 1.0) ** 2)
+    assert s["mkt_score_fallbacks"] == 0

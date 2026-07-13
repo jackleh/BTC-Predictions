@@ -69,10 +69,22 @@ def run_maker_replay(conn, model, stats: dict, cfg: Config, price_source="binanc
                             next_id, mkt["ticker"], a.side, a.price_cents, a.contracts)
                         next_id += 1
             # Fills evaluate against minute m+1's candle ONLY -- an order never
-            # fills on the candle that priced it.
-            nxt = conn.execute(
+            # fills on the candle that priced it. Additionally (FIX 3, replay
+            # alignment with the live loop): the fill candle must satisfy
+            # candle_ts <= close_ts - 120 (i.e. no later than minute 13's own
+            # candle). The live quote loop only observes prints through
+            # quote_window_end_s (minute 13) -- minutes 13-15 are polled once
+            # more at window-end and then orders are cancelled (see
+            # scheduler._cleanup_window_end), so an order placed at minute 13
+            # never gets a live chance to fill against minute 14's prints.
+            # Without this, replay was more optimistic than live: it would
+            # let a minute-13 order fill on minute 14's candle, a fill the
+            # live loop can never observe.
+            fill_candle_ts = minute_ts + 60
+            nxt = (conn.execute(
                 "SELECT * FROM kalshi_candles WHERE ticker=? AND ts=?",
-                (mkt["ticker"], minute_ts + 60)).fetchone()
+                (mkt["ticker"], fill_candle_ts)).fetchone()
+                if fill_candle_ts <= mkt["close_ts"] - 120 else None)
             if nxt is not None and open_orders:
                 for side in ("yes", "no"):
                     order = open_orders.get(side)

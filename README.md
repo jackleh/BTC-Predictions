@@ -72,6 +72,16 @@ uv run btc-edge movestats
 uv run btc-edge train
 ```
 
+**Ops note:** `backfill-kalshi` (both the normal top-up and
+`--refresh-candles`) checkpoints its own WAL (`PRAGMA
+wal_checkpoint(TRUNCATE)`) when it finishes, but avoid running a bulk
+`backfill-kalshi` against the **live** DB (`data/btc_edge.db`) while the
+daemon is running — a V2 Task 3 incident saw a live refresh's write volume
+grow the WAL to 395MB mid-run, causing ~20 `database is locked` errors and
+one skipped daemon mark before the WAL was manually checkpointed. Prefer
+running bulk backfills against a copy of the DB, or during a window when the
+daemon is stopped.
+
 Sanity-check before going further:
 
 ```bash

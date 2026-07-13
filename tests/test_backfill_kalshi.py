@@ -1,3 +1,4 @@
+import os
 import httpx
 from btc_edge import backfill, store
 
@@ -126,6 +127,39 @@ def test_refresh_skips_404_market_without_losing_its_rows(tmp_path):
     assert (expired_row["yes_bid"], expired_row["yes_ask"], expired_row["yes_close"],
             expired_row["volume"], expired_row["yes_low"], expired_row["yes_high"]) == \
            (47, 52, 50, 120, None, None)
+
+def test_backfill_kalshi_checkpoints_wal(tmp_path):
+    # FIX 5: bulk backfill/refresh runs against the live DB (WAL mode) grew
+    # the WAL to 395MB in a real incident, causing ~20 "database is locked"
+    # errors and a skipped daemon mark. A wal_checkpoint(TRUNCATE) at the end
+    # of each bulk operation keeps the WAL small instead of relying on
+    # SQLite's default auto-checkpoint threshold (1000 pages), which a small
+    # per-call write volume like this may never even reach.
+    db_path = str(tmp_path / "t.db")
+    conn = store.connect(db_path)
+    backfill.backfill_kalshi(FakeKC(), conn, "KXBTC15M")
+    wal_path = db_path + "-wal"
+    assert os.path.exists(wal_path)
+    assert os.path.getsize(wal_path) == 0
+
+def test_refresh_kalshi_candles_checkpoints_wal(tmp_path):
+    db_path = str(tmp_path / "t.db")
+    conn = store.connect(db_path)
+    kc = FakeKC()
+    ticker = kc.market["ticker"]
+    store.upsert_kalshi_market(
+        conn, ticker=ticker, series="KXBTC15M",
+        open_ts=backfill.to_epoch(kc.market["open_time"]),
+        close_ts=backfill.to_epoch(kc.market["close_time"]),
+        strike=kc.market["floor_strike"], result=kc.market["result"], raw_json="{}")
+    conn.execute(
+        "INSERT INTO kalshi_candles(ticker, ts, yes_bid, yes_ask, yes_close, volume) "
+        "VALUES(?,?,?,?,?,?)", (ticker, 1783867560, 47, 52, 50, 120))
+    conn.commit()
+    backfill.refresh_kalshi_candles(kc, conn, "KXBTC15M")
+    wal_path = db_path + "-wal"
+    assert os.path.exists(wal_path)
+    assert os.path.getsize(wal_path) == 0
 
 def test_refresh_empty_response_preserves_old_rows(tmp_path):
     # Review finding (Critical): a 200 OK with ZERO candlestick items is not a 404, so the

@@ -127,6 +127,74 @@ def _v2_features(deps: Deps, market: dict, t0: int,
     f2["baseline_p"] = movestats.baseline_prob(deps.stats, hour, -delta_bps, minutes_left)
     return f2, float(strike), hour
 
+def _poll_prints(deps: Deps, ticker: str, mark_ts: int) -> None:
+    """Poll trade prints since our last checkpoint (defaulting to the
+    market's open) so fills.print_fill has fresh data to work with."""
+    conn = deps.conn
+    state_key = f"prints_ts:{ticker}"
+    last = store.get_state(conn, state_key)
+    last = int(last) if last is not None else mark_ts
+    out = deps.kc.get_trades(ticker, min_ts=last)
+    parsed = [kalshi.parse_print(t) for t in out.get("trades", [])]
+    if parsed:
+        store.insert_trade_prints(conn, parsed)
+        store.set_state(conn, state_key, str(max(p[2] for p in parsed)))
+
+def _process_fills(deps: Deps, ticker: str, now_ts: int) -> None:
+    """Apply fills against orders resting for `ticker`, from prints already
+    polled into `trade_prints` (by `_poll_prints`, called by the caller).
+
+    Any newly-filled quantity -- partial or complete -- cancels the resting
+    order on the opposite side: one position per market, so once either
+    side starts filling the other side must stop being live. (FIX 4: the
+    sibling cancel previously only fired on a COMPLETE fill, so a partial
+    fill left the opposite side's order open within the same iteration --
+    risking two opposing positions if it also filled before the next
+    position-teardown check.)
+    """
+    conn = deps.conn
+    open_orders = store.open_paper_orders(conn, ticker)
+    skip_ids = set()
+    for order in open_orders:
+        if order["id"] in skip_ids:
+            continue
+        resting = quoter.RestingOrder(order["id"], order["ticker"], order["side"],
+                                      order["price_cents"], order["contracts"])
+        prints = store.prints_since(conn, ticker, order["placed_ts"])
+        newly = fills.print_fill(resting, prints, order["filled_contracts"])
+        if newly > 0:
+            broker_mod.apply_paper_fill(conn, order, newly, now_ts)
+            # One position per market: ANY fill on one side -- partial or
+            # complete -- cancels the resting order on the other side.
+            for sib in open_orders:
+                if sib["side"] != order["side"] and sib["id"] not in skip_ids:
+                    store.cancel_paper_order(conn, sib["id"], now_ts)
+                    skip_ids.add(sib["id"])
+
+def _cleanup_window_end(deps: Deps, market: dict, now_ts: int) -> None:
+    """End-of-quote-window cleanup for orders still resting on `market`.
+
+    Live orders resting past `quote_window_end_s` were previously orphaned:
+    `_quote_tick` only calls `quote_iteration` inside the window, and `mark`
+    doesn't roll to the next interval until `now` crosses `mark+900`, so
+    minutes 13-15 of every interval had no polling at all -- any still-open
+    order stayed open until the daemon restarted. Poll prints once more (a
+    fill can land in the final seconds), process it, then cancel whatever's
+    left -- there's no more window left to fill it in.
+    """
+    conn = deps.conn
+    ticker = market["ticker"]
+    if not store.open_paper_orders(conn, ticker):
+        return
+    mark_ts = to_epoch(market["close_time"]) - deps.cfg.horizon_minutes * 60
+    _poll_prints(deps, ticker, mark_ts)
+    _process_fills(deps, ticker, now_ts)
+    remaining = store.open_paper_orders(conn, ticker)
+    for o in remaining:
+        store.cancel_paper_order(conn, o["id"], now_ts)
+    if remaining:
+        log.info("window end: %d orders cancelled", len(remaining))
+
 def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
     """One maker-loop body: poll prints, apply fills, then (if still flat)
     predict and either take the taker fallback or maintain resting orders.
@@ -144,36 +212,8 @@ def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
         quote = deps.kc.get_quote(ticker)
         store.insert_quote(conn, quote)
 
-        # Poll trade prints since our last checkpoint (defaulting to the
-        # market's open) so fills.print_fill has fresh data to work with.
-        state_key = f"prints_ts:{ticker}"
-        last = store.get_state(conn, state_key)
-        last = int(last) if last is not None else mark_ts
-        out = deps.kc.get_trades(ticker, min_ts=last)
-        parsed = [kalshi.parse_print(t) for t in out.get("trades", [])]
-        if parsed:
-            store.insert_trade_prints(conn, parsed)
-            store.set_state(conn, state_key, str(max(p[2] for p in parsed)))
-
-        # Fills first, against orders resting from prior iterations.
-        open_orders = store.open_paper_orders(conn, ticker)
-        skip_ids = set()
-        for order in open_orders:
-            if order["id"] in skip_ids:
-                continue
-            resting = quoter.RestingOrder(order["id"], order["ticker"], order["side"],
-                                          order["price_cents"], order["contracts"])
-            prints = store.prints_since(conn, ticker, order["placed_ts"])
-            newly = fills.print_fill(resting, prints, order["filled_contracts"])
-            if newly > 0:
-                broker_mod.apply_paper_fill(conn, order, newly, now_ts)
-                if order["filled_contracts"] + newly >= order["contracts"]:
-                    # One position per market: a completed fill on one side
-                    # cancels any resting order on the other side.
-                    for sib in open_orders:
-                        if sib["side"] != order["side"] and sib["id"] not in skip_ids:
-                            store.cancel_paper_order(conn, sib["id"], now_ts)
-                            skip_ids.add(sib["id"])
+        _poll_prints(deps, ticker, mark_ts)
+        _process_fills(deps, ticker, now_ts)
 
         # Position check: a fill (this iteration or a prior one) means we
         # already hold a position in this market -- paper orders are beliefs,
@@ -305,23 +345,49 @@ async def _reconcile_loop(deps: Deps):
             log.exception("reconcile error")
         await asyncio.sleep(60)
 
+@dataclasses.dataclass
+class _QuoteLoopState:
+    cached_mark: int | None = None
+    cached_market: dict | None = None
+
+def _quote_tick(deps: Deps, state: _QuoteLoopState, now_ts: int) -> None:
+    """One `_quote_loop` iteration, factored out for unit testing (an async
+    `while True` loop can't be driven a step at a time otherwise).
+
+    FIX 2: `cached_mark`/`cached_market` are only set TOGETHER, once the
+    market lookup actually finds a market -- previously `cached_mark` was
+    set unconditionally BEFORE the lookup, so a not-yet-listed market got
+    cached as None for the market's entire interval and was never retried.
+    Here, while `state.cached_mark != mark` the lookup re-runs every tick
+    until it succeeds.
+    """
+    cfg = deps.cfg
+    if cfg.execution != "maker":
+        return
+    mark = next_mark(now_ts) - 900
+    if mark != state.cached_mark:
+        markets = deps.kc.get_markets(series_ticker=cfg.series_ticker,
+                                      status="open")["markets"]
+        market = find_active_market(markets, mark + 900)
+        if market is not None:
+            state.cached_mark = mark
+            state.cached_market = market
+    have_current_market = state.cached_mark == mark and state.cached_market is not None
+    if mark + cfg.quote_window_start_s <= now_ts <= mark + cfg.quote_window_end_s:
+        if have_current_market:
+            quote_iteration(deps, state.cached_market, now_ts)
+    elif now_ts > mark + cfg.quote_window_end_s and state.cached_market is not None:
+        # FIX 3: minutes 13-15 (past quote_window_end_s, before the next
+        # interval's mark) previously had no polling at all -- resting
+        # orders from this interval were orphaned until daemon restart.
+        _cleanup_window_end(deps, state.cached_market, now_ts)
+
 async def _quote_loop(deps: Deps):
     cfg = deps.cfg
-    cached_mark = None
-    cached_market = None
+    state = _QuoteLoopState()
     while True:
         try:
-            now = deps.now()
-            mark = next_mark(now) - 900
-            if (cfg.execution == "maker"
-                    and mark + cfg.quote_window_start_s <= now <= mark + cfg.quote_window_end_s):
-                if mark != cached_mark:
-                    cached_mark = mark
-                    markets = deps.kc.get_markets(series_ticker=cfg.series_ticker,
-                                                  status="open")["markets"]
-                    cached_market = find_active_market(markets, mark + 900)
-                if cached_market is not None:
-                    quote_iteration(deps, cached_market, now)
+            _quote_tick(deps, state, deps.now())
         except Exception:
             log.exception("quote loop error")
         await asyncio.sleep(cfg.quote_loop_seconds)

@@ -48,3 +48,39 @@ def test_size_for_degenerate_cost_returns_zero():
     assert size_for(0.55, -5, flat_cfg) == 0
     # Kelly path is also guarded.
     assert size_for(0.55, 0, Config()) == 0
+
+# --- I1: size_cap_fn caps the desired size BEFORE the existing-order diff,
+# so a capped-and-already-matching order is a no-op instead of churn. ---
+
+def test_size_cap_fn_caps_before_diff_matching_order_is_noop():
+    from btc_edge.decision import size_for
+    # Uncapped desired size at p=0.55/price 48 is well above 2 (see
+    # test_place_both_sides_when_flat_and_wide_value: same p_hat/price/CFG
+    # produces a positive place with contracts > 0; size_for confirms it's
+    # >> 2 here). An existing order already resting at the CAPPED size (2)
+    # and the same price must register as a perfect-match no-op, not a
+    # cancel+place churn cycle.
+    uncapped = size_for(0.55, 48, CFG)
+    assert uncapped > 2   # sanity: the cap is actually binding for this case
+    existing = [RestingOrder(7, "M", "yes", 48, 2)]
+    acts = desired_orders(0.55, Q, existing, False, CFG,
+                          size_cap_fn=lambda side: 2 if side == "yes" else 999)
+    assert acts == []
+
+def test_size_cap_fn_zero_qty_drops_place_and_cancels_stale_existing():
+    # size_cap_fn returning 0 for a side (empty displayed depth) must drop
+    # any place on that side -- and cancel a stale existing order there,
+    # exactly like "no desired order on this side" today.
+    existing = [RestingOrder(7, "M", "yes", 48, 2)]
+    acts = desired_orders(0.55, Q, existing, False, CFG,
+                          size_cap_fn=lambda side: 0 if side == "yes" else 999)
+    assert [a.op for a in acts] == ["cancel"]
+    assert acts[0].order_id == 7
+
+def test_size_cap_fn_omitted_is_byte_identical_to_before():
+    # Paper callers (including replay_v2) pass nothing -- behavior must be
+    # unchanged from the pre-I1 signature.
+    from btc_edge.decision import size_for
+    n = size_for(0.55, 48, CFG)
+    existing = [RestingOrder(7, "M", "yes", 48, n)]
+    assert desired_orders(0.55, Q, existing, False, CFG) == []

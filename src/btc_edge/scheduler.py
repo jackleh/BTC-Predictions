@@ -188,19 +188,29 @@ def _process_fills(deps: Deps, ticker: str, now_ts: int) -> None:
 def _cleanup_window_end(deps: Deps, market: dict, now_ts: int) -> None:
     """End-of-quote-window cleanup for orders still resting on `market`.
 
-    Live orders resting past `quote_window_end_s` were previously orphaned:
+    Orders resting past `quote_window_end_s` were previously orphaned:
     `_quote_tick` only calls `quote_iteration` inside the window, and `mark`
     doesn't roll to the next interval until `now` crosses `mark+900`, so
     minutes 13-15 of every interval had no polling at all -- any still-open
-    order stayed open until the daemon restarted. Poll prints once more (a
-    fill can land in the final seconds), process it, then cancel whatever's
-    left -- there's no more window left to fill it in.
+    order stayed open until the daemon restarted (or, for live, until the
+    NEXT startup sweep -- real orders stayed live-resting the whole gap).
+
+    Live mode: poll real fills once more, then cancel every real order for
+    this ticker -- mirrors the paper cancel path below, via the engine.
+    Paper mode: poll prints once more (a fill can land in the final
+    seconds), process it, then cancel whatever's left -- there's no more
+    window left to fill it in.
     """
     conn = deps.conn
+    cfg = deps.cfg
     ticker = market["ticker"]
+    if cfg.mode == "live":
+        deps.engine.poll_fills(ticker, now_ts)
+        deps.engine.cancel_all(ticker=ticker, now_ts=now_ts)
+        return
     if not store.open_paper_orders(conn, ticker):
         return
-    mark_ts = to_epoch(market["close_time"]) - deps.cfg.horizon_minutes * 60
+    mark_ts = to_epoch(market["close_time"]) - cfg.horizon_minutes * 60
     _poll_prints(deps, ticker, mark_ts)
     _process_fills(deps, ticker, now_ts)
     remaining = store.open_paper_orders(conn, ticker)
@@ -222,12 +232,18 @@ def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
     ticker and stops REAL placement, but the tick still falls through and
     continues exactly like a paper daemon would -- off-book (on_book=0) --
     so the model record never stops; the one-position check reads live
-    trades only; normal resting-order placement diffs against
-    `engine.open_as_resting` and applies via `engine.apply`, each place
-    action first capped to 25% of that side's displayed bid depth (floor 1
-    contract; an empty side drops the place -- never be the only liquidity
-    resting at $100 scale). Paper mode (cfg.mode != "live") is completely
-    unchanged from before this branching was added.
+    trades only; the taker fallback NEVER executes (live is maker/resting
+    only -- config.py rejects live+taker outright) -- a taker-worthy edge
+    is recorded (reason="live_taker_suppressed") and falls through to the
+    maker section below rather than returning; normal resting-order
+    placement diffs against `engine.open_as_resting` and applies via
+    `engine.apply`, with each side's desired size capped to 25% of that
+    side's displayed bid depth BEFORE the diff (via `desired_orders`'s
+    `size_cap_fn`, floor 1 contract; an empty side caps to 0, dropping the
+    place -- never be the only liquidity resting at $100 scale, and never
+    churn cancel+place against an already-correctly-capped resting order).
+    Paper mode (cfg.mode != "live") is completely unchanged from before
+    this branching was added.
 
     Synchronous, never raises (same hardening pattern as process_mark): the
     whole body runs under a single try/except so a bad tick can't kill the
@@ -370,29 +386,31 @@ def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
         d = decision_mod.decide(p_hat, quote, cfg,
                                 decision_mod.RiskState() if money_halted else risk)
         if d.action != "skip":
-            pid = store.insert_prediction(conn, mark_ts=t0, ticker=ticker, p_up=p_hat,
-                baseline_p=baseline, strike=strike, typical_move_bps=typical,
-                features_json=json.dumps(f2), model_version=deps.model_v2.version,
-                decided=d.action, reason="taker_fallback")
-            try:
-                if live and money_halted:
-                    # Live money halt: never route a REAL taker order through
-                    # LiveBroker while halted -- the model record continues
-                    # on the paper broker instead (mode="paper", on_book=0).
-                    # NOTE: the one-position check above reads LIVE trades only
-                    # while halted, so a sustained halt can emit a fresh
-                    # off-book paper taker trade every tick (model-record noise,
-                    # but money-safe -- no real order, no live-ledger impact).
-                    broker_mod.PaperBroker(conn).execute(d, quote, pid, now_ts, on_book=on_book)
-                else:
-                    deps.broker.execute(d, quote, pid, now_ts, on_book=on_book)
-            except Exception:
-                log.exception("taker fallback execute failed for %s", ticker)
             if live:
-                deps.engine.cancel_all(ticker, now_ts=now_ts)
-            for o in store.open_paper_orders(conn, ticker):
-                store.cancel_paper_order(conn, o["id"], now_ts)
-            return
+                # Live is maker/resting-only (config.py rejects live+taker
+                # outright -- see load_config). The old code called
+                # deps.broker.execute here, which in live mode is a real
+                # LiveBroker: it POSTs a real GTC order AND immediately
+                # inserts a trades row at our price assuming a full instant
+                # fill -- no live_orders row, no confirmed real fill, and
+                # uncancellable by halt/killswitch (CRITICAL bug: fabricated
+                # fills). Suppress execution entirely, record that the
+                # taker-worthy edge existed, and fall through to the maker
+                # section below -- a resting order at the maker price for
+                # this p_hat still gets placed/maintained there.
+                record_view("live_taker_suppressed")
+            else:
+                pid = store.insert_prediction(conn, mark_ts=t0, ticker=ticker, p_up=p_hat,
+                    baseline_p=baseline, strike=strike, typical_move_bps=typical,
+                    features_json=json.dumps(f2), model_version=deps.model_v2.version,
+                    decided=d.action, reason="taker_fallback")
+                try:
+                    deps.broker.execute(d, quote, pid, now_ts, on_book=on_book)
+                except Exception:
+                    log.exception("taker fallback execute failed for %s", ticker)
+                for o in store.open_paper_orders(conn, ticker):
+                    store.cancel_paper_order(conn, o["id"], now_ts)
+                return
 
         # Maker: reconcile resting orders against the current prediction.
         # Real execution (use_engine) diffs against the live engine's own
@@ -404,24 +422,24 @@ def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
             open_orders = [quoter.RestingOrder(o["id"], o["ticker"], o["side"],
                                                o["price_cents"], o["contracts"])
                           for o in store.open_paper_orders(conn, ticker)]
-        acts = quoter.desired_orders(p_hat, quote, open_orders, False, cfg)
+        # Depth cap (live only): never be the majority of displayed liquidity
+        # on a side at $100 scale. Cap each side's size to 25% of its
+        # displayed bid size (floor 1 contract; zero displayed depth caps to
+        # 0, dropping the place -- never be the ONLY liquidity resting
+        # there). Applied INSIDE desired_orders (size_cap_fn), before the
+        # existing-order diff, so a resting order already at the capped
+        # size/price is a no-op instead of churning (cancel+place) every
+        # tick against an uncapped recomputation, which loses queue priority
+        # on a thin book.
+        def _depth_cap(side: str) -> int:
+            bid_qty = quote.yes_bid_qty if side == "yes" else quote.no_bid_qty
+            return max(1, int(0.25 * bid_qty)) if bid_qty > 0 else 0
+
+        acts = quoter.desired_orders(p_hat, quote, open_orders, False, cfg,
+                                     size_cap_fn=_depth_cap if use_engine else None)
 
         if use_engine:
-            # Depth cap: never be the majority of displayed liquidity on a
-            # side at $100 scale. Cap each place to 25% of that side's
-            # displayed bid size (floor 1 contract); a side with zero
-            # displayed depth drops the place entirely rather than becoming
-            # the ONLY liquidity resting there.
-            capped_acts = []
-            for act in acts:
-                if act.op == "place":
-                    bid_qty = quote.yes_bid_qty if act.side == "yes" else quote.no_bid_qty
-                    if bid_qty <= 0:
-                        continue
-                    act = dataclasses.replace(
-                        act, contracts=min(act.contracts, max(1, int(0.25 * bid_qty))))
-                capped_acts.append(act)
-            placed = any(a.op == "place" for a in capped_acts)
+            placed = any(a.op == "place" for a in acts)
 
             def _pid_for_place(act) -> int:
                 return store.insert_prediction(conn, mark_ts=t0, ticker=ticker, p_up=p_hat,
@@ -429,10 +447,10 @@ def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
                     features_json=json.dumps(f2), model_version=deps.model_v2.version,
                     decided=f"rest_{act.side}", reason="")
 
-            deps.engine.apply(capped_acts, ticker, _pid_for_place, now_ts)
+            deps.engine.apply(acts, ticker, _pid_for_place, now_ts)
             if placed:
                 desc = ", ".join(f"{a.side} {a.contracts}@{a.price_cents}c"
-                                 for a in capped_acts if a.op == "place")
+                                 for a in acts if a.op == "place")
                 notify.notify(f"[{cfg.env}/live] order placed", f"{ticker}: {desc}")
             else:
                 record_view("resting" if deps.engine.open_as_resting(ticker) else "no_edge")
@@ -492,19 +510,52 @@ async def _mark_loop(deps: Deps):
         await asyncio.sleep(max(0, mark + cfg.entry_delay_s - deps.now()))
         process_mark(deps, mark)
 
-async def _reconcile_loop(deps: Deps):
+def _reconcile_tick(deps: Deps) -> None:
+    """One `_reconcile_loop` iteration, factored out for unit testing (same
+    pattern as `_quote_tick`/`_quote_loop`: an async `while True` loop can't
+    be driven a step at a time otherwise).
+
+    Settles paper/live trades via the broker's result-lookup reconcile
+    (unchanged), then -- live mode only -- drives the live engine's own
+    reconcile/age-out-phantom-orders pass for every ticker with an open
+    local live order. Before this, `engine.reconcile` and
+    `age_out_phantom_orders` ran ONLY inside `live_startup_sweep`: a
+    long-lived daemon that never restarts never reconciled again, so a
+    mid-run ack-loss was unhealable and phantom/orphaned orders could
+    persist for the daemon's whole uptime. Each half is independently
+    exception-hardened (mirrors `process_mark`/`quote_iteration`'s pattern):
+    a bad pass here -- broker reconcile OR the live engine pass, or a single
+    ticker within it -- never kills the 60s loop.
+    """
     def result_of(ticker):
         try:
             return deps.kc.get_market(ticker).get("result") or None
         except Exception:
             log.exception("reconcile fetch %s", ticker)
             return None
-    while True:
+    try:
+        for tid, pnl in deps.broker.reconcile(result_of):
+            log.info("settled trade=%s pnl=%s¢", tid, pnl)
+    except Exception:
+        log.exception("reconcile error")
+
+    if deps.cfg.mode == "live" and deps.engine is not None:
         try:
-            for tid, pnl in deps.broker.reconcile(result_of):
-                log.info("settled trade=%s pnl=%s¢", tid, pnl)
+            now = deps.now()
+            tickers = {row["ticker"]
+                      for row in store.open_live_orders(deps.conn, env=deps.cfg.env)}
+            for ticker in tickers:
+                try:
+                    deps.engine.reconcile(ticker, now)
+                    deps.engine.age_out_phantom_orders(ticker, now)
+                except Exception:
+                    log.exception("live reconcile/age-out failed for %s", ticker)
         except Exception:
-            log.exception("reconcile error")
+            log.exception("live reconcile pass error")
+
+async def _reconcile_loop(deps: Deps):
+    while True:
+        _reconcile_tick(deps)
         await asyncio.sleep(60)
 
 @dataclasses.dataclass

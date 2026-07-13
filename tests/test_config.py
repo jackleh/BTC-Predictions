@@ -73,7 +73,11 @@ def test_unknown_gate_key_raises(tmp_path):
 
 def test_env_validation_and_demo_resolution(tmp_path, monkeypatch):
     p = tmp_path / "config.toml"
-    p.write_text('env = "demo"\nmode = "live"\n')   # no gate: demo needs none
+    # db_path set to a scratch path: env=demo now requires a non-default
+    # db_path (see I2's test_demo_env_rejects_default_db_path below) -- this
+    # test is about env/gate resolution, not that guard, so it opts out with
+    # a harmless custom path rather than tripping it.
+    p.write_text('env = "demo"\nmode = "live"\ndb_path = "data/demo.db"\n')   # no gate: demo needs none
     monkeypatch.setenv("KALSHI_DEMO_API_KEY_ID", "demo-key")
     monkeypatch.setenv("KALSHI_DEMO_PRIVATE_KEY_PATH", "/tmp/demo.pem")
     monkeypatch.setenv("KALSHI_API_KEY_ID", "prod-key")
@@ -105,8 +109,10 @@ def test_live_taker_combo_rejected(tmp_path, monkeypatch):
         assert False, "expected ValueError"
     except ValueError as e:
         assert "execution=maker" in str(e)
-    # live+maker+demo still loads fine
-    p.write_text('env = "demo"\nmode = "live"\nexecution = "maker"\n')
+    # live+maker+demo still loads fine (custom db_path: see I2's demo/db_path
+    # guard below -- unrelated to this test's execution-combo focus)
+    p.write_text('env = "demo"\nmode = "live"\nexecution = "maker"\n'
+                 'db_path = "data/demo.db"\n')
     assert load_config(str(p)).execution == "maker"
     # paper+taker is unaffected (no live real-money path)
     p.write_text('mode = "paper"\nexecution = "taker"\n')
@@ -120,3 +126,29 @@ def test_bad_env_rejected(tmp_path):
         assert False, "expected ValueError"
     except ValueError as e:
         assert "env" in str(e)
+
+# --- I2: env=demo must not share the production db_path (cheap guard --
+# trades has no env column, so a demo fill on a shared DB is indistinguishable
+# from prod in risk_state_from_db(mode=live), and a demo win could mask a
+# prod daily-loss halt). ---
+
+def test_demo_env_rejects_default_db_path(tmp_path):
+    p = tmp_path / "config.toml"
+    p.write_text('env = "demo"\n')   # db_path left at the Config default
+    try:
+        load_config(str(p))
+        assert False, "expected ValueError"
+    except ValueError as e:
+        assert "db_path" in str(e)
+
+def test_demo_env_with_custom_db_path_loads(tmp_path):
+    p = tmp_path / "config.toml"
+    p.write_text('env = "demo"\ndb_path = "data/demo.db"\n')
+    cfg = load_config(str(p))
+    assert cfg.env == "demo" and cfg.db_path == "data/demo.db"
+
+def test_prod_env_with_default_db_path_loads(tmp_path):
+    p = tmp_path / "config.toml"
+    p.write_text('env = "prod"\n')   # prod is exempt from the demo/db_path guard
+    cfg = load_config(str(p))
+    assert cfg.env == "prod" and cfg.db_path == "data/btc_edge.db"

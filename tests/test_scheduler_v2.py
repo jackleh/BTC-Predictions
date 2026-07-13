@@ -369,6 +369,28 @@ def test_live_quote_iteration_places_via_engine_with_depth_cap(tmp_path):
     scheduler.quote_iteration(deps, market, MARK + 120)
     assert ekc.created and ekc.created[0][2] == 2
 
+def test_live_depth_cap_no_churn_when_existing_already_at_capped_size(tmp_path):
+    # I1: the depth cap must be applied BEFORE the existing-order diff, so an
+    # order already resting at the capped size/price is a no-op -- not a
+    # cancel+place churn cycle every tick (losing queue priority on a thin
+    # book). Continues from the thin-book leg above: a working order is now
+    # resting at yes@48x2 (capped from an uncapped ~30). A further tick with
+    # the SAME thin book and SAME p_hat must place/cancel nothing.
+    deps, market, conn = _deps(tmp_path, 0.51)
+    import dataclasses
+    deps.cfg = dataclasses.replace(Config(), env="demo", mode="live")
+    from helpers import FakeKC as EngineKC
+    from btc_edge.live_engine import LiveOrderEngine
+    ekc = EngineKC()
+    deps.engine = LiveOrderEngine(conn, ekc, deps.cfg)
+    deps.kc.quote = store.Quote("M1", MARK + 90, 47, 48, 52, 53, 8, 150)  # thin: cap 2
+    scheduler.quote_iteration(deps, market, MARK + 90)
+    assert ekc.created and ekc.created[0][2] == 2   # first tick rests capped size 2
+    ekc.created.clear()
+    ekc.cancelled.clear()
+    scheduler.quote_iteration(deps, market, MARK + 120)   # second tick, same thin book
+    assert ekc.created == [] and ekc.cancelled == []       # no churn
+
 def test_live_money_halt_cancels_real_continues_paper_off_book(tmp_path):
     deps, market, conn = _deps(tmp_path, 0.51)
     import dataclasses
@@ -595,3 +617,136 @@ def test_live_startup_sweep_notifies_lost_order(tmp_path, monkeypatch):
     assert row["status"] == "lost"
     assert len(calls) == 1 and "order lost" in calls[0][0]
     assert "live_id=" in calls[0][1] and "kalshi_order_id=k1" in calls[0][1]
+
+# --- C1: live taker fallback must never fabricate a fill via LiveBroker --
+# it must suppress and fall through to the maker resting-order path. ---
+
+def test_live_taker_fallback_suppressed_falls_through_to_maker(tmp_path):
+    # p̂=0.55: taker EV = 55-48-2 = 5¢ >= min_ev -> decide() picks buy_yes,
+    # the taker-worthy edge that used to fire deps.broker.execute (a real
+    # LiveBroker POST assuming an instant full fill, with no live_orders row
+    # and no real fill -- uncancellable by halt/killswitch). Live is
+    # maker/resting-only; this must be suppressed, recorded, and fall
+    # through to the maker section so a resting order still gets placed.
+    deps, market, conn = _deps(tmp_path, 0.55)
+    import dataclasses
+    deps.cfg = dataclasses.replace(Config(), env="demo", mode="live")
+    from helpers import FakeKC as EngineKC
+    from btc_edge.live_engine import LiveOrderEngine
+    from btc_edge import broker as broker_mod
+    ekc = EngineKC()
+    deps.engine = LiveOrderEngine(conn, ekc, deps.cfg)
+
+    class CountingLiveBroker(broker_mod.LiveBroker):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.calls = 0
+        def execute(self, *a, **k):
+            self.calls += 1
+            return super().execute(*a, **k)
+
+    lb = CountingLiveBroker(conn, ekc)
+    deps.broker = lb   # mirrors run_daemon's real live wiring (LiveBroker)
+
+    scheduler.quote_iteration(deps, market, MARK + 90)
+
+    assert lb.calls == 0   # deps.broker.execute (LiveBroker) NEVER called
+    assert conn.execute(
+        "SELECT COUNT(*) c FROM trades WHERE mode='live'").fetchone()["c"] == 0
+    row = conn.execute(
+        "SELECT * FROM predictions WHERE reason='live_taker_suppressed'").fetchone()
+    assert row is not None
+    assert ekc.created != []   # maker path still placed a real resting order
+    assert store.open_live_orders(conn, "M1") != []
+
+def test_paper_taker_fallback_unchanged_on_big_edge(tmp_path):
+    # Paper mode taker fallback must be byte-identical to before C1: still
+    # executes via PaperBroker, on_book flag applied, returns (no maker
+    # fallthrough). This mirrors the pre-existing
+    # test_iteration_taker_fallback_fires_on_big_edge but adds the
+    # reason="taker_fallback" and no-maker-section checks C1 could regress.
+    deps, market, conn = _deps(tmp_path, 0.55)
+    scheduler.quote_iteration(deps, market, MARK + 90)
+    assert store.open_paper_orders(conn, "M1") == []
+    t = conn.execute("SELECT * FROM trades").fetchone()
+    assert t is not None and t["mode"] == "paper" and t["fee_cents"] > 0
+    pred = conn.execute(
+        "SELECT reason FROM predictions ORDER BY id DESC").fetchone()
+    assert pred["reason"] == "taker_fallback"
+
+# --- C2: live reconcile/cleanup must run mid-run (window-end cleanup and
+# the periodic reconcile loop), not just at daemon startup. ---
+
+def test_cleanup_window_end_live_polls_fills_and_cancels(tmp_path):
+    from helpers import FakeKC
+    import dataclasses
+    from btc_edge.live_engine import LiveOrderEngine
+    from btc_edge.quoter import QuoteAction
+    deps, market, conn = _deps(tmp_path, 0.51)
+    deps.cfg = dataclasses.replace(Config(), env="demo", mode="live")
+
+    class CountingKC(FakeKC):
+        def __init__(self):
+            super().__init__()
+            self.get_fills_calls = 0
+        def get_fills(self, ticker=None, min_ts=None, limit=100):
+            self.get_fills_calls += 1
+            return super().get_fills(ticker=ticker, min_ts=min_ts, limit=limit)
+
+    kc = CountingKC()
+    deps.kc = kc
+    deps.engine = LiveOrderEngine(conn, kc, deps.cfg)
+    deps.engine.apply([QuoteAction(op="place", side="yes", price_cents=47, contracts=5)],
+                      "M1", lambda a: 1, MARK)
+    assert store.open_live_orders(conn, "M1") != []
+
+    scheduler._cleanup_window_end(deps, market, MARK + 800)
+
+    assert kc.get_fills_calls == 1                 # fills polled once more
+    assert store.open_live_orders(conn, "M1") == [] # then cancelled
+    assert "k101" in kc.cancelled
+
+def test_reconcile_tick_runs_live_engine_reconcile_outside_startup(tmp_path):
+    # Before C2, engine.reconcile/age_out_phantom_orders only ran inside
+    # live_startup_sweep -- a daemon that never restarts never reconciles
+    # mid-run. _reconcile_tick (the extracted, unit-testable body of the
+    # 60s _reconcile_loop) must now also drive this for live mode.
+    from helpers import FakeKC
+    import dataclasses
+    from btc_edge.live_engine import LiveOrderEngine
+    deps, market, conn = _deps(tmp_path, 0.51)
+    deps.cfg = dataclasses.replace(Config(), env="demo", mode="live")
+    kc = FakeKC()
+    deps.kc = kc
+    deps.engine = LiveOrderEngine(conn, kc, deps.cfg)
+    store.insert_live_order(conn, kalshi_order_id="k1", client_order_id="be-1",
+        prediction_id=1, ticker="M1", env="demo", side="yes", price_cents=47,
+        contracts=5, placed_ts=100)
+    kc.resting = []   # API no longer resting it and it never filled -> 'lost'
+
+    scheduler._reconcile_tick(deps)
+
+    row = conn.execute(
+        "SELECT status FROM live_orders WHERE client_order_id='be-1'").fetchone()
+    assert row["status"] == "lost"
+
+def test_reconcile_tick_paper_mode_skips_live_engine_pass(tmp_path):
+    # cfg.mode != "live" (or no engine wired): the live reconcile/age-out
+    # pass must not run at all -- nothing to break if deps.engine is None,
+    # which is exactly the default paper daemon's wiring.
+    deps, market, conn = _deps(tmp_path, 0.51)
+    assert deps.engine is None
+    scheduler._reconcile_tick(deps)   # must not raise
+
+def test_reconcile_tick_never_raises_on_a_bad_pass(tmp_path, monkeypatch):
+    # Exception-hardened: a bad pass (e.g. store lookup blows up) must not
+    # kill the loop -- mirrors quote_iteration/process_mark's hardening.
+    from helpers import FakeKC
+    import dataclasses
+    from btc_edge.live_engine import LiveOrderEngine
+    deps, market, conn = _deps(tmp_path, 0.51)
+    deps.cfg = dataclasses.replace(Config(), env="demo", mode="live")
+    kc = FakeKC()
+    deps.engine = LiveOrderEngine(conn, kc, deps.cfg)
+    conn.close()   # any DB access in the reconcile pass now raises
+    scheduler._reconcile_tick(deps)   # must not raise

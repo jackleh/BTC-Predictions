@@ -85,4 +85,11 @@ def load_config(path: str | None = None) -> Config:
         # real taker orders blind to real live losses. Reject the combo
         # outright rather than ship an unsupported real-money path.
         raise ValueError("live mode requires execution=maker (taker live path unsupported)")
+    if cfg.env == "demo" and cfg.db_path == Config().db_path:
+        # Cheap guard (full fix deferred: trades has no env column). Without
+        # a separate db_path, a demo live fill is indistinguishable from a
+        # prod one in risk_state_from_db(mode="live") on a shared DB -- a
+        # demo win could mask a real prod daily-loss halt. Force a separate
+        # db_path for demo rather than ship that footgun.
+        raise ValueError("env=demo must not use the production db_path; set a separate db_path")
     return cfg

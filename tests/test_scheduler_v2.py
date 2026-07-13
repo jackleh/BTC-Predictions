@@ -76,6 +76,46 @@ def test_iteration_never_raises(tmp_path):
     conn.close()
     scheduler.quote_iteration(deps, market, MARK + 90)   # must not raise
 
+def test_quote_iteration_halts_on_daily_loss(tmp_path):
+    # Spec: ALL v1 risk halts gate the quoter, not just the taker fallback.
+    # Seed a settled loss beyond max_daily_loss_cents (5000) today (on a
+    # DIFFERENT ticker, so the position check doesn't short-circuit first);
+    # a pre-existing resting order must be cancelled and nothing new placed.
+    deps, market, conn = _deps(tmp_path, 0.51)   # 0.51 would normally rest yes@48
+    pid = store.insert_prediction(conn, mark_ts=MARK - 900, ticker="OTHER", p_up=.5,
+        baseline_p=.5, strike=100.0, typical_move_bps=8.0, features_json="{}",
+        model_version="x", decided="buy_yes", reason="")
+    tid = store.insert_trade(conn, prediction_id=pid, ticker="OTHER", mode="paper",
+        side="yes", contracts=100, price_cents=60, fee_cents=0, ts=MARK - 600)
+    store.settle_trade(conn, tid, "no", -6000)
+    oid = store.insert_paper_order(conn, prediction_id=pid, ticker="M1", side="yes",
+        price_cents=47, contracts=10, placed_ts=MARK + 30)
+    scheduler.quote_iteration(deps, market, MARK + 90)
+    row = conn.execute("SELECT status FROM paper_orders WHERE id=?", (oid,)).fetchone()
+    assert row["status"] == "cancelled"
+    assert store.open_paper_orders(conn, "M1") == []
+    assert conn.execute("SELECT COUNT(*) c FROM paper_orders").fetchone()["c"] == 1
+    assert conn.execute("SELECT COUNT(*) c FROM trades").fetchone()["c"] == 1  # only seed
+    assert conn.execute(
+        "SELECT COUNT(*) c FROM predictions WHERE decided LIKE 'rest_%'"
+        " OR reason='taker_fallback'").fetchone()["c"] == 0
+
+def test_quote_iteration_halts_on_killswitch(tmp_path):
+    import dataclasses
+    deps, market, conn = _deps(tmp_path, 0.51)
+    ks = tmp_path / "KILLSWITCH"
+    ks.touch()
+    deps.cfg = dataclasses.replace(Config(), killswitch_path=str(ks))
+    oid = store.insert_paper_order(conn, prediction_id=1, ticker="M1", side="yes",
+        price_cents=47, contracts=10, placed_ts=MARK + 30)
+    scheduler.quote_iteration(deps, market, MARK + 90)
+    row = conn.execute("SELECT status FROM paper_orders WHERE id=?", (oid,)).fetchone()
+    assert row["status"] == "cancelled"
+    assert store.open_paper_orders(conn, "M1") == []
+    assert conn.execute("SELECT COUNT(*) c FROM paper_orders").fetchone()["c"] == 1
+    assert conn.execute("SELECT COUNT(*) c FROM trades").fetchone()["c"] == 0
+    assert conn.execute("SELECT COUNT(*) c FROM predictions").fetchone()["c"] == 0
+
 def test_run_cycle_maker_mode_records_but_does_not_execute(tmp_path):
     # Default Config has execution="maker": run_cycle must still record its
     # per-mark decision (the v1 diagnostic prediction row, decided=buy_yes)

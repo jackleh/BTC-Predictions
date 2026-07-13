@@ -183,6 +183,25 @@ def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
                 store.cancel_paper_order(conn, o["id"], now_ts)
             return
 
+        # Risk halts gate the MAKER path too, not just the taker fallback
+        # (spec: ALL v1 halts -- daily loss, consecutive losses, killswitch --
+        # apply unchanged). Without this, decide()'s halt only stopped the
+        # fallback, and resting orders kept being placed while halted
+        # (observed live 2026-07-13: rest_no placed during daily_loss_halt).
+        # Cancel anything resting and stop; log only, no prediction-row spam.
+        risk = broker_mod.risk_state_from_db(conn, utc_midnight(now_ts), cfg.killswitch_path)
+        if (risk.killswitch
+                or risk.daily_loss_cents <= -cfg.max_daily_loss_cents
+                or risk.consecutive_losses >= cfg.max_consecutive_losses):
+            halt = ("killswitch" if risk.killswitch
+                    else "daily_loss_halt"
+                    if risk.daily_loss_cents <= -cfg.max_daily_loss_cents
+                    else "consec_loss_halt")
+            for o in store.open_paper_orders(conn, ticker):
+                store.cancel_paper_order(conn, o["id"], now_ts)
+            log.info("quote halt: %s -- orders cancelled for %s", halt, ticker)
+            return
+
         # Features at the last completed minute.
         t0 = now_ts // 60 * 60
         closes = store.recent_closes(conn, "coinbase", t0, 61)
@@ -200,8 +219,9 @@ def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
         typical = movestats.typical_move_bps(deps.stats, hour)
 
         # Taker fallback: only reachable when flat (position check above
-        # already returned otherwise), so no separate has_position guard here.
-        risk = broker_mod.risk_state_from_db(conn, utc_midnight(now_ts), cfg.killswitch_path)
+        # already returned otherwise), so no separate has_position guard
+        # here; `risk` was computed by the halt gate above (halted states
+        # already returned, but decide() re-checks harmlessly).
         d = decision_mod.decide(p_hat, quote, cfg, risk)
         if d.action != "skip":
             pid = store.insert_prediction(conn, mark_ts=t0, ticker=ticker, p_up=p_hat,

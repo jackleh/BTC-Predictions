@@ -197,22 +197,20 @@ sufficient. Before ever setting `mode = "live"` against real money, also:
    assuming every order fills in full at the requested price/size —
    `_reconcile_loop` today only checks market *result*, not actual fill
    quantity/price.
-6. **Resolve the `_mark_loop`/`_quote_loop` race** (observed live during the
-   V2 Task 10 deploy smoke, 2026-07-13). `run_daemon` always runs `_mark_loop`
-   (v1's `run_cycle`, taker path) *in addition to* `_quote_loop` whenever
-   `execution = "maker"` — the two loops are not mutually exclusive.
-   `run_cycle`'s `_has_position` guard only checks the `trades` table, not
-   `paper_orders`, so it does not see a maker order that is merely *resting*
-   (unfilled) — meaning `run_cycle` can (and, in the smoke test, reliably
-   did) take a taker position at `mark + entry_delay_s` on a market the
-   quote loop was still working, regardless of `execution`. Net effect
-   observed live: v1's taker path claims the position almost every interval
-   (entry_delay_s=75s is inside the quote loop's own decision window), so
-   `execution = "maker"` does not actually stop v1 taker trades from firing
-   today. Harmless for paper trading (it's why Track B will keep collecting
-   evidence either way) but must be fixed — e.g. gate `_mark_loop`'s trading
-   behind `execution == "taker"`, or make `_has_position` maker-aware —
-   before live money depends on `execution = "maker"` meaning what it says.
+6. ~~Resolve the `_mark_loop`/`_quote_loop` race~~ — **FIXED 2026-07-13**
+   (found live during the V2 Task 10 deploy smoke; fixed same day,
+   controller-authorized). `run_daemon` runs `_mark_loop` (v1's `run_cycle`)
+   *in addition to* `_quote_loop` in maker mode, and `run_cycle`'s
+   fixed-timing taker entry at `mark + entry_delay_s` (75s — only 15s after
+   the quote window opens) reliably claimed each market's one position
+   before the quote loop could rest an order, so `execution = "maker"`
+   never actually quoted. Fix: in maker mode, `run_cycle` still records its
+   per-mark prediction row (the v1 diagnostic record, `decided` unchanged)
+   but sets `reason = "maker_mode_no_exec"` and never calls
+   `broker.execute` — the quote loop is the only trader in maker mode (its
+   taker fallback covers big-edge cases, using the v2 model). v1 behavior is
+   preserved under `execution = "taker"`. Kept in this list as a record of
+   the failure mode; re-verify the suppression before any live flip.
 
 ### Sleep caveat
 
@@ -420,22 +418,36 @@ Rationale:
   activity confirmed: `quotes` snapshots with qty columns updating every
   ~30s, `trade_prints` growing continuously from live `/markets/trades`
   polling, zero exceptions in `logs/daemon.err` post-restart.
-- **Finding: no `rest_yes`/`rest_no` maker order was placed in either
-  watched interval.** `run_daemon` runs v1's `_mark_loop` (`run_cycle`,
-  taker path) unconditionally *alongside* `_quote_loop` whenever
-  `execution = "maker"` — the two are not mutually exclusive, and
-  `run_cycle`'s `_has_position` guard only checks the `trades` table, not
-  `paper_orders`, so a merely-*resting* maker order doesn't block it. With
-  `entry_delay_s=75` only 15s after `quote_window_start_s=60`, `run_cycle`
-  reliably claimed the position first in both observed intervals (e.g.
-  interval 14:45–15:00 UTC: `run_cycle` fired `buy_no` at mark+75s=14:46:16;
-  `quote_iteration`'s one earlier tick at 14:46:06 wrote no order). See
-  "Before ever flipping to live" item 6 for the full root-cause writeup and
-  fix recommendation. Net effect: as configured today, `execution = "maker"`
-  does not yet stop v1 taker trades from firing, so accumulating Track B
-  evidence right now is not cleanly maker-fill-only — worth fixing before
-  leaning on that evidence.
-- `uv run btc-edge report`'s fill-quality section will appear automatically
-  once any `paper_orders` row exists (currently none) — no further code
-  change needed once a maker order is actually placed.
+- **Finding (fixed same day): no `rest_yes`/`rest_no` maker order was
+  placed in the first two watched intervals.** v1's `_mark_loop`
+  (`run_cycle`, taker path) originally ran its trade unconditionally
+  *alongside* `_quote_loop` in maker mode, and with `entry_delay_s=75` only
+  15s after `quote_window_start_s=60`, `run_cycle` reliably claimed the
+  one-position-per-market slot before the quote loop could rest an order
+  (e.g. interval 14:45–15:00 UTC: `run_cycle` fired `buy_no` at
+  mark+75s=14:46:16; `quote_iteration`'s one earlier tick at 14:46:06 wrote
+  no order). **Fixed (controller-authorized, same day):** `run_cycle` in
+  maker mode now records its per-mark prediction row with
+  `reason="maker_mode_no_exec"` and never executes — the quote loop is the
+  only trader in maker mode. See "Before ever flipping to live" item 6 for
+  the full writeup. Note: v1-style taker trades recorded *before* this fix
+  (2026-07-13 and earlier) are in the `trades` table alongside maker fills;
+  `report.fill_quality`'s `filled_pnl_cents` already filters to
+  `rest_%`-originated trades only, but `paper_summary`'s headline Track B
+  numbers include both.
+- **First real maker fill (2026-07-13 15:16 UTC, post-fix):** the quote
+  loop rested `no` @ 56¢ × 61 on `KXBTC15M-26JUL131130-30` (prediction
+  `rest_no`, v2 model p_up=0.379) and it fully filled 30 seconds later
+  against real trade prints — a zero-fee maker trade, the first honest
+  Track B fill. `uv run btc-edge report` now includes the fill-quality
+  section automatically (it appears whenever `paper_orders` is non-empty).
+- **Second same-day fix (controller-authorized): risk halts now gate the
+  maker path.** The same smoke evidence showed that first order was placed
+  while the account was *daily-loss-halted*: `quote_iteration` routed only
+  its taker fallback through `decide()`'s risk halts, so maker placements
+  bypassed daily-loss/consecutive-loss/killswitch entirely — violating the
+  design spec's "all v1 risk halts apply unchanged". `quote_iteration` now
+  checks `risk_state_from_db` before quoting; when halted it cancels any
+  resting orders for the market, logs `quote halt: <reason>`, and places
+  nothing (log only, no prediction-row spam).
 

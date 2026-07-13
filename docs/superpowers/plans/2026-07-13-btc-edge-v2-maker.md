@@ -489,6 +489,8 @@ def test_train_with_custom_feature_names_roundtrip(tmp_path):
   - `decision.size_for(p_win: float, price_cents: int, cfg, fee1_cents: int = 0) -> int` — public, fee-parameterized sizing (maker callers pass the default 0; taker paths keep using the internal `_size`, which prices in the taker fee):
     ```python
     def size_for(p_win, price_cents, cfg, fee1_cents: int = 0) -> int:
+        if price_cents + fee1_cents <= 0:  # degenerate cost never sizes a trade (v1 _size pattern)
+            return 0
         n = (kelly_contracts(p_win, price_cents, fee1_cents, cfg.bankroll_cents,
                              cfg.kelly_fraction) if cfg.kelly_sizing else cfg.flat_contracts)
         cap = int(cfg.max_bankroll_pct * cfg.bankroll_cents) // max(1, price_cents + fee1_cents)

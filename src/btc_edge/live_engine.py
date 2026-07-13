@@ -32,12 +32,14 @@ class LiveOrderEngine:
         if row is None or row["status"] != "working":
             return
         if row["kalshi_order_id"] is None:
-            # Never got an ack from the API (create_order raised) -- nothing
-            # to cancel there. Close locally; if the order really was
-            # accepted and later surfaces in reconcile's resting scan, the
-            # client_order_id will no longer match a 'working' local row, so
-            # reconcile's orphan path cancels it via the API then.
-            store.close_live_order(self.conn, live_id, "cancelled", now_ts)
+            # Never got an ack from the API (create_order raised) -- but the
+            # real order may still exist server-side. Closing locally here
+            # would permanently foreclose adoption: if the order then fills,
+            # the fill is silently dropped and siblings stay unhedged. Leave
+            # it 'working'; reconcile adopts it by client id next pass, and
+            # the following quoter diff cancels it with a real order id.
+            log.info("cancel deferred: unacked order live_id=%s awaits reconcile",
+                     live_id)
             return
         try:
             self.kc.cancel_order(row["kalshi_order_id"])
@@ -70,8 +72,9 @@ class LiveOrderEngine:
 
     def _cancel_siblings(self, filled_row, now_ts: int) -> None:
         """One-position rule: a full fill on one side cancels every other
-        working order for the same ticker (across sides)."""
-        for sib in store.open_live_orders(self.conn, filled_row["ticker"]):
+        working order for the same ticker (across sides) -- within this
+        engine's env only; the other env's rows belong to another engine."""
+        for sib in store.open_live_orders(self.conn, filled_row["ticker"], self.cfg.env):
             if sib["id"] == filled_row["id"]:
                 continue
             try:
@@ -88,18 +91,24 @@ class LiveOrderEngine:
             "SELECT * FROM live_orders WHERE kalshi_order_id=?",
             (pf["kalshi_order_id"],)).fetchone()
         if row is None:
-            # Not (yet) one of ours -- e.g. an order reconcile hasn't
-            # adopted by client id yet. Nothing to record; a later poll
-            # after adoption will pick it up (it's not marked processed
-            # since we never set the state key).
+            # Not (yet) one of ours -- e.g. an ack-lost order reconcile hasn't
+            # adopted by client id yet. Do NOT claim the dedupe key: the fill
+            # retries every poll and matches naturally once adoption fills in
+            # the kalshi_order_id. Loud -- real money moved somewhere we can't
+            # yet account for.
+            log.error("unmatched live fill trade_id=%s order_id=%s ticker=%s "
+                      "count=%s -- no local order (yet); awaiting reconcile adoption",
+                      pf["trade_id"], pf["kalshi_order_id"], pf["ticker"], pf["count"])
             return None
-        store.record_live_fill(self.conn, row["id"], pf["count"], now_ts)
         fee = taker_fee_cents(pf["count"], pf["price_cents"]) if pf["is_taker"] else 0
-        trade_id = store.insert_trade(
-            self.conn, prediction_id=row["prediction_id"], ticker=pf["ticker"], mode="live",
-            side=pf["side"], contracts=pf["count"], price_cents=pf["price_cents"],
-            fee_cents=fee, ts=pf["ts"], on_book=on_book)
-        store.set_state(self.conn, state_key, "1")
+        # One transaction: dedupe claim + fill increment + trades row commit
+        # together or roll back together (a crash mid-way must never leave the
+        # ledger credited but the dedupe key unclaimed -> eternal double-credit).
+        trade_id = store.apply_live_fill_txn(
+            self.conn, live_id=row["id"], state_key=state_key,
+            prediction_id=row["prediction_id"], ticker=pf["ticker"], side=pf["side"],
+            contracts=pf["count"], price_cents=pf["price_cents"], fee_cents=fee,
+            ts=pf["ts"], on_book=on_book)
         updated = self.conn.execute(
             "SELECT * FROM live_orders WHERE id=?", (row["id"],)).fetchone()
         if updated is not None and updated["status"] == "filled":
@@ -140,13 +149,16 @@ class LiveOrderEngine:
         except Exception:
             log.exception("poll_fills: get_fills failed for %s", ticker)
             return trade_ids
-        for f in resp.get("fills", []):
-            try:
-                trade_id = self._process_one_fill(f, now_ts, on_book)
-                if trade_id is not None:
-                    trade_ids.append(trade_id)
-            except Exception:
-                log.exception("poll_fills: failed processing fill %r", f)
+        try:  # mirror reconcile: a malformed response must not raise out
+            for f in resp.get("fills", []):
+                try:
+                    trade_id = self._process_one_fill(f, now_ts, on_book)
+                    if trade_id is not None:
+                        trade_ids.append(trade_id)
+                except Exception:
+                    log.exception("poll_fills: failed processing fill %r", f)
+        except Exception:
+            log.exception("poll_fills: fatal error for %s", ticker)
         return trade_ids
 
     def reconcile(self, ticker: str, now_ts: int) -> None:
@@ -159,11 +171,11 @@ class LiveOrderEngine:
             api_orders = resp.get("orders", [])
             api_ids = {o.get("order_id") for o in api_orders if o.get("order_id")}
 
-            # (a) ours 'working' with a kalshi_order_id NOT in the API's
-            # resting set: poll for a fill we might have missed; if it's
-            # still not fully filled after that, the API no longer has it
-            # resting and it's not ours anymore -- flag it lost, loudly.
-            for row in store.open_live_orders(self.conn, ticker):
+            # (a) ours 'working' (this env only) with a kalshi_order_id NOT
+            # in the API's resting set: poll for a fill we might have missed;
+            # if it's still not fully filled after that, the API no longer
+            # has it resting and it's not ours anymore -- flag it lost, loudly.
+            for row in store.open_live_orders(self.conn, ticker, self.cfg.env):
                 if row["kalshi_order_id"] is None or row["kalshi_order_id"] in api_ids:
                     continue
                 try:
@@ -183,8 +195,9 @@ class LiveOrderEngine:
             # have a 'working' row with that client id and no kalshi_order_id
             # yet -- the create_order ack was lost but the order landed) or,
             # if we have no such claim on it, it's an orphan -- cancel it.
-            known_ids = {r["kalshi_order_id"] for r in store.open_live_orders(self.conn, ticker)
-                        if r["kalshi_order_id"]}
+            known_ids = {r["kalshi_order_id"]
+                         for r in store.open_live_orders(self.conn, ticker, self.cfg.env)
+                         if r["kalshi_order_id"]}
             for o in api_orders:
                 order_id = o.get("order_id")
                 coid = o.get("client_order_id") or ""

@@ -76,7 +76,11 @@ revisit features. No manual override that skips the gate.
   model probability vs YES ask and NO ask, minus Kalshi's real per-contract
   fee formula and any spread cost.
 - Trades only if EV ≥ configurable threshold (default 2¢/contract).
-- Sizing: fractional Kelly, capped by max contracts and max bankroll %.
+- Sizing: config parameter `kelly_sizing: on | off`.
+  - **on:** fractional Kelly from model edge, capped by max contracts and max
+    bankroll %.
+  - **off:** flat stake — a fixed, configurable number of contracts per trade.
+  - Caps (max contracts, max bankroll %, daily loss) apply in both modes.
 - Risk controls: max daily loss halt, consecutive-loss halt, kill-switch file
   (touch a file → daemon stops trading, keeps collecting).
 - Skips the window when: spread too wide, book too thin, data sources

@@ -1,0 +1,47 @@
+import json
+import math
+from btc_edge import replay, store
+from btc_edge.config import Config
+
+class StubModel:
+    version = "vstub"
+    train_end_ts = 0
+    def __init__(self, p): self.p = p
+    def predict_p_up(self, feats): return self.p
+
+def _seed(tmp_path, result="yes"):
+    conn = store.connect(str(tmp_path / "t.db"))
+    mark = 1783868400  # 15-min aligned (2026-07-12 15:00 UTC)
+    close_ts = mark + 900
+    rows = [store.Candle("binance", mark - (60 - i) * 60, 100, 100, 100,
+                         100 * math.exp(i / 1e4), 1) for i in range(61)]
+    store.insert_candles(conn, rows)
+    store.upsert_kalshi_market(conn, ticker="M1", series="KXBTC15M", open_ts=mark,
+        close_ts=close_ts, strike=100.0, result=result, raw_json="{}")
+    store.insert_kalshi_candles(conn, [("M1", mark + 60, 48, 52, 50, 10)])
+    return conn
+
+def test_replay_win(tmp_path):
+    conn = _seed(tmp_path, result="yes")
+    r = replay.run_replay(conn, StubModel(0.60), Config())
+    assert r.trades == 1 and r.wins == 1
+    # buys yes at 52; kelly sizing (defaults, bankroll cap 5% of $1000):
+    # fee1=2, cost=54, kelly→60 contracts, cap 5000//54=92 → 60
+    # fee(60@52)=ceil(0.07*60*.52*.48*100)=105; pnl=6000-3120-105=2775
+    assert r.pnl_cents == 2775
+    assert r.monthly_pnl == {"2026-07": 2775}
+    assert r.brier_market is not None and r.brier_model is not None
+
+def test_replay_no_leakage_and_skips(tmp_path):
+    conn = _seed(tmp_path)
+    m = StubModel(0.60)
+    m.train_end_ts = 2_000_000_000  # after the market → excluded
+    r = replay.run_replay(conn, m, Config())
+    assert r.trades == 0
+
+def test_replay_skip_reasons(tmp_path):
+    conn = _seed(tmp_path)
+    conn.execute("DELETE FROM kalshi_candles")
+    conn.commit()
+    r = replay.run_replay(conn, StubModel(0.60), Config())
+    assert r.skipped.get("no_quote") == 1

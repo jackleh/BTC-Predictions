@@ -1,8 +1,12 @@
 import csv
+import datetime as _dt
 import io
+import json as _json
+import time as _time
 import zipfile
 import httpx
 from . import store
+from .kalshi import _dollars_to_cents
 from .store import Candle
 
 _URL = "https://data.binance.vision/data/spot/monthly/klines/BTCUSDT/1m/BTCUSDT-1m-{m}.zip"
@@ -42,3 +46,75 @@ def backfill_binance(client: httpx.Client, conn, start_month: str, end_month: st
         r.raise_for_status()
         total += store.insert_candles(conn, parse_binance_zip(r.content, m))
     return total
+
+def to_epoch(v) -> int:
+    if isinstance(v, (int, float)):
+        return int(v)
+    return int(_dt.datetime.fromisoformat(str(v).replace("Z", "+00:00")).timestamp())
+
+def parse_market_row(m: dict) -> dict:
+    return {"ticker": m["ticker"],
+            "series": m.get("series_ticker", ""),
+            "open_ts": to_epoch(m["open_time"]),
+            "close_ts": to_epoch(m["close_time"]),
+            "strike": m.get("floor_strike"),
+            "result": m.get("result") or None}
+
+def _cs_row(ticker: str, item: dict) -> tuple:
+    # Live shape (confirmed 2026-07-12 against a real settled KXBTC15M market's candlesticks,
+    # same "_dollars"/"_fp" migration Task 5 found on the orderbook endpoint): nested
+    # yes_bid/yes_ask/price dicts carry a dollar-denominated STRING "close_dollars" field, not
+    # the brief-assumed integer-cent "close". Top-level volume is a fixed-point string field
+    # "volume_fp" (Kalshi supports fractional-contract volume), not an integer "volume". We
+    # convert dollars->cents with kalshi._dollars_to_cents (Decimal, ROUND_HALF_UP) -- reused
+    # unclamped, unlike get_quote's orderbook-quote-specific 99c clamp, since candlestick
+    # closes legitimately settle at $1.00 (100 cents). volume_fp is rounded to the nearest int
+    # to fit the INTEGER column.
+    def _cents(side: dict | None):
+        d = (side or {}).get("close_dollars")
+        return _dollars_to_cents(d) if d is not None else None
+    volume_fp = item.get("volume_fp")
+    volume = int(round(float(volume_fp))) if volume_fp is not None else 0
+    return (ticker, int(item["end_period_ts"]),
+            _cents(item.get("yes_bid")), _cents(item.get("yes_ask")),
+            _cents(item.get("price")), volume)
+
+def _with_retry(fn, *args, **kwargs):
+    # Adaptation to reality: the live Kalshi API rate-limits (HTTP 429) under sustained
+    # pagination/candlestick-fetch load during a full historical backfill. Not covered by the
+    # brief's pseudocode. Simple sleep-and-retry, max 3 tries, exponential backoff (1s, 2s).
+    max_tries = 3
+    for attempt in range(max_tries):
+        try:
+            return fn(*args, **kwargs)
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code == 429 and attempt < max_tries - 1:
+                _time.sleep(2 ** attempt)
+                continue
+            raise
+
+def backfill_kalshi(kc, conn, series: str, max_pages: int = 10000) -> tuple[int, int]:
+    n_markets = n_candles = 0
+    cursor = None
+    for _ in range(max_pages):
+        page = _with_retry(kc.get_markets, series_ticker=series, status="settled", cursor=cursor)
+        for m in page["markets"]:
+            row = parse_market_row(m)
+            # Live discovery: GET /markets returns "series_ticker": null on every market even
+            # when filtered by series_ticker=<series> (a second reality gap beyond the
+            # candlestick shape). Fall back to the known query param rather than storing None.
+            row["series"] = row["series"] or series
+            have = conn.execute("SELECT 1 FROM kalshi_candles WHERE ticker=? LIMIT 1",
+                                (row["ticker"],)).fetchone()
+            store.upsert_kalshi_market(conn, **row, raw_json=_json.dumps(m))
+            n_markets += 1
+            if have:
+                continue
+            items = _with_retry(kc.get_candlesticks, series, row["ticker"],
+                                row["open_ts"], row["close_ts"])
+            n_candles += store.insert_kalshi_candles(
+                conn, [_cs_row(row["ticker"], it) for it in items])
+        cursor = page.get("cursor") or None
+        if not cursor:
+            break
+    return n_markets, n_candles

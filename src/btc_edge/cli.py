@@ -43,6 +43,8 @@ def main(argv=None):
                          "against the v2 (market-anchored) model instead of v1's taker replay; "
                          "Track B (paper_summary) is unchanged")
     sub.add_parser("run")
+    wp = sub.add_parser("web")
+    wp.add_argument("--port", type=int, default=8080, help="port to listen on (default: 8080)")
     args = ap.parse_args(argv)
     if args.cmd == "discover":
         from . import kalshi
@@ -203,6 +205,11 @@ def main(argv=None):
             for r in gate_eval["reasons"]:
                 print(f"  - {r}")
         exit(0 if gate_eval["overall"] else 1)
+    elif args.cmd == "web":
+        from . import webapp
+        cfg = load_config()
+        app = webapp.create_app(cfg)
+        app.run(host="127.0.0.1", port=args.port)
     elif args.cmd == "run":
         from . import scheduler
         scheduler.run_daemon(load_config())

@@ -2,6 +2,7 @@ import dataclasses
 import os
 import sqlite3
 import time
+import pathlib
 
 @dataclasses.dataclass(frozen=True)
 class Candle:
@@ -69,6 +70,28 @@ def connect(db_path: str) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(_SCHEMA)
     _migrate(conn)
+    return conn
+
+
+def connect_ro(db_path: str) -> sqlite3.Connection:
+    """Open a read-only connection to an existing database.
+
+    Args:
+        db_path: Path to the database file
+
+    Returns:
+        sqlite3.Connection in read-only mode
+
+    Raises:
+        FileNotFoundError: If the database file does not exist
+    """
+    # Check that the file exists before attempting to open it
+    # (sqlite's ro-mode error message is cryptic)
+    if not pathlib.Path(db_path).exists():
+        raise FileNotFoundError(db_path)
+
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
     return conn
 
 def insert_candles(conn, candles: list[Candle]) -> int:

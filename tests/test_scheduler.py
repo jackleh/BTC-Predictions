@@ -50,6 +50,41 @@ def test_run_cycle_trades(tmp_path):
     assert len(preds) == 1 and preds[0]["decided"] == "buy_yes"
     assert len(store.open_trades(conn)) == 1
 
+def test_process_mark_survives_store_error(tmp_path):
+    conn = store.connect(str(tmp_path / "t.db"))
+    conn.close()
+    from btc_edge.broker import PaperBroker
+    deps = scheduler.Deps(conn=conn, cfg=Config(), kc=FakeKC(), model=FakeModel(),
+                          stats={"horizon_min": 15, "buckets": {"_all":
+                          {"n": 1, "mean_bps": 0, "std_bps": 1, "mean_abs_bps": 1, "p_up": .5}}},
+                          broker=PaperBroker(conn),
+                          kraken_close=lambda: (0, 0.0), now=lambda: 905)
+    scheduler.process_mark(deps, 900)  # must not raise despite closed connection
+
+def test_execute_failure_leaves_single_prediction_row(tmp_path):
+    import math
+    conn = store.connect(str(tmp_path / "t.db"))
+    mark = 1783868400
+    rows = [store.Candle("coinbase", mark - (60 - i) * 60,
+                         100.0 * math.exp(i / 1e4), 0, 0, 100.0 * math.exp(i / 1e4), 1)
+            for i in range(61)]
+    store.insert_candles(conn, rows)
+    stats = {"horizon_min": 15, "buckets": {"_all": {"n": 1000, "mean_bps": 0.0,
+             "std_bps": 10.0, "mean_abs_bps": 8.0, "p_up": 0.5}}}
+
+    class ExplodingBroker:
+        def execute(self, decision, quote, prediction_id, ts):
+            raise RuntimeError("boom")
+
+    deps = scheduler.Deps(conn=conn, cfg=Config(), kc=FakeKC(), model=FakeModel(),
+                          stats=stats, broker=ExplodingBroker(),
+                          kraken_close=lambda: (mark, rows[-1].close),
+                          now=lambda: mark + 5)
+    scheduler.run_cycle(deps, mark)  # must not raise
+    preds = conn.execute("SELECT * FROM predictions WHERE mark_ts=?", (mark,)).fetchall()
+    assert len(preds) == 1 and preds[0]["decided"] == "buy_yes"
+    assert conn.execute("SELECT * FROM trades").fetchall() == []
+
 def test_run_cycle_stale_data_skips(tmp_path):
     conn = store.connect(str(tmp_path / "t.db"))
     from btc_edge.broker import PaperBroker

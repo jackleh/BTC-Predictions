@@ -75,7 +75,10 @@ def run_cycle(deps: Deps, mark_ts: int) -> None:
     log.info("mark=%s p_up=%.3f baseline=%.3f strike=%s typical=%.1fbps -> %s %s",
              mark_ts, p_up, baseline, strike, typical, d.action, d.reason)
     if d.action != "skip":
-        deps.broker.execute(d, quote, pid, deps.now())
+        try:
+            deps.broker.execute(d, quote, pid, deps.now())
+        except Exception:
+            log.exception("broker execute failed at %s", mark_ts)
 
 async def _collector_loop(deps: Deps):
     import httpx
@@ -90,11 +93,8 @@ async def _collector_loop(deps: Deps):
             log.exception("collector error")
         await asyncio.sleep(60)
 
-async def _mark_loop(deps: Deps):
-    cfg = deps.cfg
-    while True:
-        mark = next_mark(deps.now())
-        await asyncio.sleep(max(0, mark + cfg.entry_delay_s - deps.now()))
+def process_mark(deps: Deps, mark: int) -> None:
+    try:
         last = store.get_state(deps.conn, "last_mark")
         for gap in missed_marks(int(last) if last else None, mark):
             store.insert_gap(deps.conn, gap)
@@ -104,6 +104,15 @@ async def _mark_loop(deps: Deps):
             log.exception("cycle error at %s", mark)
             _skip(deps, mark, None, "cycle_error")
         store.set_state(deps.conn, "last_mark", str(mark))
+    except Exception:
+        log.exception("mark processing error at %s", mark)
+
+async def _mark_loop(deps: Deps):
+    cfg = deps.cfg
+    while True:
+        mark = next_mark(deps.now())
+        await asyncio.sleep(max(0, mark + cfg.entry_delay_s - deps.now()))
+        process_mark(deps, mark)
 
 async def _reconcile_loop(deps: Deps):
     def result_of(ticker):

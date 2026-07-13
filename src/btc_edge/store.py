@@ -137,7 +137,10 @@ def upsert_kalshi_market(conn, *, ticker, series, open_ts, close_ts, strike, res
     conn.commit()
 
 def insert_kalshi_candles(conn, rows: list[tuple]) -> int:
-    cur = conn.executemany("INSERT OR IGNORE INTO kalshi_candles(ticker, ts, yes_bid, yes_ask, yes_close, volume) VALUES(?,?,?,?,?,?)", rows)
+    cur = conn.executemany(
+        "INSERT OR IGNORE INTO kalshi_candles"
+        "(ticker, ts, yes_bid, yes_ask, yes_close, volume, yes_low, yes_high) "
+        "VALUES(?,?,?,?,?,?,?,?)", rows)
     conn.commit()
     return cur.rowcount
 

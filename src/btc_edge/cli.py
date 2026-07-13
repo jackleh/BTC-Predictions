@@ -12,7 +12,11 @@ def main(argv=None):
     bp = sub.add_parser("backfill-prices")
     bp.add_argument("--start", required=True, help="YYYY-MM, first Binance monthly archive")
     bp.add_argument("--end", required=True, help="YYYY-MM, last full Binance monthly archive")
-    sub.add_parser("backfill-kalshi")
+    bk = sub.add_parser("backfill-kalshi")
+    bk.add_argument("--refresh-candles", action="store_true",
+                    help="re-pull candlesticks for settled markets whose stored candles are "
+                         "missing yes_low/yes_high (pre-V2-Task-3 rows), instead of the normal "
+                         "top-up backfill")
     sub.add_parser("movestats")
     tp = sub.add_parser("train")
     tp.add_argument("--end", help="YYYY-MM-DD; restrict training data to timestamps strictly before this UTC date (midnight cutoff)")
@@ -59,9 +63,13 @@ def main(argv=None):
         cfg = load_config()
         conn = store.connect(cfg.db_path)
         kc = kalshi.from_config(cfg)
-        n_markets, n_candles = backfill.backfill_kalshi(kc, conn, cfg.series_ticker)
-        print(f"kalshi markets upserted: {n_markets}")
-        print(f"kalshi candle rows inserted: {n_candles}")
+        if args.refresh_candles:
+            n_refreshed = backfill.refresh_kalshi_candles(kc, conn, cfg.series_ticker)
+            print(f"kalshi candle rows refreshed (low/high backfill): {n_refreshed}")
+        else:
+            n_markets, n_candles = backfill.backfill_kalshi(kc, conn, cfg.series_ticker)
+            print(f"kalshi markets upserted: {n_markets}")
+            print(f"kalshi candle rows inserted: {n_candles}")
     elif args.cmd == "movestats":
         import os
         from . import movestats, store

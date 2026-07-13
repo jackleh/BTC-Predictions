@@ -15,7 +15,7 @@ def main(argv=None):
     sub.add_parser("backfill-kalshi")
     sub.add_parser("movestats")
     tp = sub.add_parser("train")
-    tp.add_argument("--end", help="YYYY-MM-DD (UTC); restrict training data to on/before this date")
+    tp.add_argument("--end", help="YYYY-MM-DD; restrict training data to timestamps strictly before this UTC date (midnight cutoff)")
     tp.add_argument("--out", help="output dir for model artifacts (default: cfg.models_dir)")
     bt = sub.add_parser("backtest")
     bt.add_argument("--models-dir", help="model artifacts dir (default: cfg.models_dir)")

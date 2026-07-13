@@ -46,6 +46,28 @@ def test_replay_skip_reasons(tmp_path):
     r = replay.run_replay(conn, StubModel(0.60), Config())
     assert r.skipped.get("no_quote") == 1
 
+def test_replay_skips_stale_price_archive(tmp_path):
+    # recent_closes filters only ts<=end_ts, so when the price archive ends
+    # before mark_ts it still returns the latest 61 (stale) rows. The guard
+    # must notice the window doesn't reach mark_ts and skip as no_price_data
+    # instead of scoring out-of-date features.
+    conn = _seed(tmp_path)
+    mark = 1783868400
+    # Truncate the archive 5 minutes short of mark_ts...
+    conn.execute("DELETE FROM candles WHERE ts > ?", (mark - 300,))
+    # ...but extend it backwards so a full, contiguous, gapless 61-row window
+    # still exists (ending at mark-300). len(closes)==61 alone would accept
+    # it, and build_features would succeed on it — only the
+    # closes[-1][0]==mark_ts staleness check stands between these out-of-date
+    # features and a scored trade.
+    rows = [store.Candle("binance", mark - 3600 - i * 60, 100, 100, 100, 100.0, 1)
+            for i in range(1, 6)]
+    store.insert_candles(conn, rows)
+    conn.commit()
+    r = replay.run_replay(conn, StubModel(0.60), Config())
+    assert r.trades == 0
+    assert r.skipped.get("no_price_data") == 1
+
 def test_replay_excludes_boundary_market_used_in_training(tmp_path):
     # This market's mark_ts (1783868400) is the feature timestamp whose
     # label the model's isotonic calibrator was fit on last (train_end_ts).

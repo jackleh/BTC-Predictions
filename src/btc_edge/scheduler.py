@@ -224,13 +224,10 @@ def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
         _poll_prints(deps, ticker, mark_ts)
         _process_fills(deps, ticker, now_ts)
 
-        # Position check: a fill (this iteration or a prior one) means we
-        # already hold a position in this market -- paper orders are beliefs,
-        # not commitments, so tear down anything still resting and stop.
-        if _has_position(conn, ticker):
-            for o in store.open_paper_orders(conn, ticker):
-                store.cancel_paper_order(conn, o["id"], now_ts)
-            return
+        # NOTE: the position check happens AFTER feature/model computation
+        # below -- positions gate ORDERS, not evaluation. Every tick records
+        # the model's current view so the model record is a continuous p-hat
+        # stream and the signal page never goes stale mid-interval.
 
         # Risk caps halt the MONEY BOOK, not the daemon. The daemon's job in
         # paper mode is to test the model under load non-stop; what a live
@@ -274,6 +271,22 @@ def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
         baseline = movestats.baseline_prob(deps.stats, hour)  # plain, as in v1 run_cycle
         typical = movestats.typical_move_bps(deps.stats, hour)
 
+        def record_view(reason: str) -> int:
+            return store.insert_prediction(conn, mark_ts=t0, ticker=ticker,
+                p_up=p_hat, baseline_p=baseline, strike=strike,
+                typical_move_bps=typical, features_json=json.dumps(f2),
+                model_version=deps.model_v2.version, decided="skip", reason=reason)
+
+        # Position check: a fill (this iteration or a prior one) means we
+        # already hold a position in this market -- paper orders are beliefs,
+        # not commitments, so tear down anything still resting. Evaluation
+        # continues: record the view, place nothing.
+        if _has_position(conn, ticker):
+            for o in store.open_paper_orders(conn, ticker):
+                store.cancel_paper_order(conn, o["id"], now_ts)
+            record_view("position_held")
+            return
+
         # Taker fallback: only reachable when flat (position check above
         # already returned otherwise). When the money book is halted (paper),
         # decide() gets a neutral RiskState so the model record continues;
@@ -300,10 +313,12 @@ def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
                                               o["price_cents"], o["contracts"])
                           for o in open_orders]
         acts = quoter.desired_orders(p_hat, quote, resting_orders, False, cfg)
+        placed = False
         for act in acts:
             if act.op == "cancel":
                 store.cancel_paper_order(conn, act.order_id, now_ts)
             elif act.op == "place":
+                placed = True
                 pid = store.insert_prediction(conn, mark_ts=t0, ticker=ticker, p_up=p_hat,
                     baseline_p=baseline, strike=strike, typical_move_bps=typical,
                     features_json=json.dumps(f2), model_version=deps.model_v2.version,
@@ -311,6 +326,11 @@ def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
                 store.insert_paper_order(conn, prediction_id=pid, ticker=ticker,
                     side=act.side, price_cents=act.price_cents,
                     contracts=act.contracts, placed_ts=now_ts, on_book=on_book)
+        if not placed:
+            # Heartbeat: no order churn this tick, but the view is recorded --
+            # "resting" when orders are working, "no_edge" when nothing is.
+            record_view("resting" if store.open_paper_orders(conn, ticker)
+                        else "no_edge")
     except Exception:
         log.exception("quote_iteration error for %s", market.get("ticker"))
 

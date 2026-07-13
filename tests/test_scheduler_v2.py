@@ -308,3 +308,37 @@ def test_run_cycle_taker_paper_trades_off_book_when_capped(tmp_path):
     assert last["decided"] == "buy_yes" and last["reason"] == ""
     t = conn.execute("SELECT * FROM trades WHERE ticker='M1'").fetchone()
     assert t is not None and t["on_book"] == 0
+
+def test_quote_iteration_records_view_while_positioned(tmp_path):
+    # Positions gate ORDERS, not evaluation: with a position held, each tick
+    # still records the model's view (skip/position_held) so the signal page
+    # stays fresh and the model record gains a continuous p-hat stream.
+    deps, market, conn = _deps(tmp_path, 0.51)
+    pid = store.insert_prediction(conn, mark_ts=MARK, ticker="M1", p_up=.5,
+        baseline_p=.5, strike=100.0, typical_move_bps=8.0, features_json="{}",
+        model_version="x", decided="buy_no", reason="")
+    store.insert_trade(conn, prediction_id=pid, ticker="M1", mode="paper",
+        side="no", contracts=5, price_cents=50, fee_cents=0, ts=MARK + 40)
+    oid = store.insert_paper_order(conn, prediction_id=pid, ticker="M1", side="yes",
+        price_cents=47, contracts=10, placed_ts=MARK + 30)
+    scheduler.quote_iteration(deps, market, MARK + 90)
+    assert store.open_paper_orders(conn, "M1") == []          # teardown unchanged
+    last = conn.execute(
+        "SELECT decided, reason, p_up FROM predictions ORDER BY id DESC").fetchone()
+    assert (last["decided"], last["reason"]) == ("skip", "position_held")
+    assert abs(last["p_up"] - 0.51) < 1e-9
+    assert conn.execute("SELECT COUNT(*) c FROM trades").fetchone()["c"] == 1  # no new
+
+def test_quote_iteration_records_resting_heartbeat(tmp_path):
+    # Flat with a resting order that already matches the desired quote: no
+    # order churn, but the tick still records the current model view.
+    from btc_edge.decision import size_for
+    deps, market, conn = _deps(tmp_path, 0.51)
+    n = size_for(0.51, 48, Config())
+    store.insert_paper_order(conn, prediction_id=1, ticker="M1", side="yes",
+        price_cents=48, contracts=n, placed_ts=MARK + 30)
+    scheduler.quote_iteration(deps, market, MARK + 90)
+    assert len(store.open_paper_orders(conn, "M1")) == 1       # unchanged order
+    last = conn.execute(
+        "SELECT decided, reason FROM predictions ORDER BY id DESC").fetchone()
+    assert (last["decided"], last["reason"]) == ("skip", "resting")

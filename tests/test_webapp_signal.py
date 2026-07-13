@@ -228,3 +228,14 @@ def test_signal_risk_not_halted_when_within_cap(tmp_path):
     assert data["risk"] == {"max_daily_loss_cents": 5000,
                             "daily_loss_cents_today": 0, "halted": False,
                             "off_book_trades_today": 0, "mode": "paper"}
+
+def test_signal_fresh_from_position_held_row(tmp_path):
+    # The continuous-evaluation heartbeat rows (skip/position_held, skip/resting)
+    # count as fresh model views for the signal page.
+    app = _make_app(
+        tmp_path, close_ts=FIXED_NOW + 540, quote_ts=FIXED_NOW - 10,
+        p_up=0.40, decided="skip", created_ts=FIXED_NOW - 10,
+        reason="position_held")
+    data = app.test_client().get("/api/signal").get_json()
+    assert data["stale"] is False
+    assert data["p_hat"] == 0.40

@@ -29,6 +29,8 @@ def kelly_contracts(p_win, price_cents, fee1, bankroll_cents, fraction) -> int:
 
 def _size(p_win, price_cents, cfg: Config) -> int:
     fee1 = taker_fee_cents(1, price_cents)
+    if price_cents + fee1 <= 0:
+        return 0
     n = (kelly_contracts(p_win, price_cents, fee1, cfg.bankroll_cents, cfg.kelly_fraction)
          if cfg.kelly_sizing else cfg.flat_contracts)
     bankroll_cap = int(cfg.max_bankroll_pct * cfg.bankroll_cents) // (price_cents + fee1)
@@ -44,12 +46,18 @@ def decide(p_up: float, quote: Quote, cfg: Config, risk: RiskState) -> Decision:
     if (quote.yes_ask - quote.yes_bid > cfg.max_spread_cents
             or quote.yes_ask >= 100 or quote.yes_ask <= 0):
         return Decision("skip", reason="wide_or_empty_book")
-    ev_yes = p_up * 100 - quote.yes_ask - taker_fee_cents(1, quote.yes_ask)
-    ev_no = (1 - p_up) * 100 - quote.no_ask - taker_fee_cents(1, quote.no_ask)
+    # Per-side eligibility: an ask outside (0, 100) is degenerate (empty or
+    # crossed book); that side cannot trade, but the other side still may.
+    ev_yes = (p_up * 100 - quote.yes_ask - taker_fee_cents(1, quote.yes_ask)
+              if 0 < quote.yes_ask < 100 else float("-inf"))
+    ev_no = ((1 - p_up) * 100 - quote.no_ask - taker_fee_cents(1, quote.no_ask)
+             if 0 < quote.no_ask < 100 else float("-inf"))
     if ev_yes >= ev_no:
         action, ev, price, p_win = "buy_yes", ev_yes, quote.yes_ask, p_up
     else:
         action, ev, price, p_win = "buy_no", ev_no, quote.no_ask, 1 - p_up
+    if ev == float("-inf"):
+        return Decision("skip", reason="wide_or_empty_book")
     if ev < cfg.min_ev_cents:
         return Decision("skip", ev_cents=ev, reason="no_edge")
     n = _size(p_win, price, cfg)

@@ -42,6 +42,30 @@ def test_flat_sizing_toggle():
     d = decide(0.60, Q, flat_cfg, RiskState())
     assert d.contracts == 7
 
+def test_degenerate_book_skips():
+    dead = Quote("M", 0, yes_bid=100, yes_ask=100, no_bid=0, no_ask=0)
+    assert decide(0.4, dead, CFG, RiskState()).reason == "wide_or_empty_book"
+
+def test_degenerate_no_ask_skips_not_crashes():
+    # NO side favored (p_up=0.30) but no_ask=0 is degenerate: ineligible, must
+    # skip (not crash with ZeroDivisionError in sizing at cost 0).
+    q = Quote("M", 0, yes_bid=46, yes_ask=52, no_bid=44, no_ask=0)
+    d = decide(0.30, q, CFG, RiskState())
+    assert d.action == "skip"
+
+def test_one_sided_book_still_trades_valid_side():
+    # no_ask=100 makes NO ineligible, but YES side is fine → buy_yes at 52.
+    q = Quote("M", 0, yes_bid=48, yes_ask=52, no_bid=48, no_ask=100)
+    d = decide(0.60, q, CFG, RiskState())
+    assert d.action == "buy_yes" and d.price_cents == 52
+
+def test_size_guards_zero_cost():
+    import dataclasses
+    from btc_edge.decision import _size
+    flat_cfg = dataclasses.replace(CFG, kelly_sizing=False, flat_contracts=7)
+    assert _size(0.6, 0, flat_cfg) == 0  # price 0 + fee 0 → no divide-by-zero
+    assert kelly_contracts(0.6, 0, 0, 100_000, 0.25) == 0
+
 def test_caps_apply_in_both_modes():
     import dataclasses
     small = dataclasses.replace(CFG, kelly_sizing=False, flat_contracts=500,

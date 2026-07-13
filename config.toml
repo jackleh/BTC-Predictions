@@ -46,3 +46,11 @@ passed = false
 #   brief's literal contract (POST /portfolio/orders, action/side/type/yes_price/no_price in
 #   cents) since PaperBroker never calls it and KalshiBroker (live mode) is gated far
 #   downstream (Task 11+, requires gate.passed=true). RE-VERIFY before Task 11 goes live.
+
+# --- Kalshi history depth (Task 6, measured 2026-07-12 after full settled-market backfill) ---
+# KXBTC15M settled-market history reaches back to MIN(close_ts) = 1778025600
+# (2026-05-06 00:00:00 UTC) -- ~2.2 months, i.e. LESS than 3 months of history exists.
+# Per the spec rule for this case: Track A (historical replay) runs on ALL available
+# history, and the shortened-paper option waits until >= 3 months have accumulated.
+# Backfill is idempotent (re-runs skip markets that already have candles); re-run
+# `btc-edge backfill-kalshi` periodically to extend coverage forward.

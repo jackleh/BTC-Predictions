@@ -152,10 +152,19 @@ def refresh_kalshi_candles(kc, conn, series: str) -> int:
                 conn.rollback()
                 continue
             raise
+        if not items:
+            # Review finding (Critical): a 200 OK with zero items is not a 404, and
+            # insert_kalshi_candles(conn, []) commits unconditionally -- without this guard
+            # the pending DELETE would commit with no replacement rows, permanently erasing
+            # the market's candles. Treat like the 404 case: keep the legacy rows, move on.
+            conn.rollback()
+            continue
         # insert_kalshi_candles commits, so the DELETE above lands atomically with the
         # re-insert in the same transaction (no window where a market's old rows are gone but
         # its new ones aren't committed yet -- a crash mid-loop just leaves that market's rows
-        # untouched, uncommitted, and still NULL-low, so the next run re-picks it up).
+        # untouched, uncommitted, and still NULL-low, so the next run re-picks it up). Both
+        # the 404 and empty-response guards above roll the DELETE back before anything can
+        # commit it, so old rows are never lost without replacement rows landing.
         n += store.insert_kalshi_candles(
             conn, [_cs_row(r["ticker"], it) for it in items])
     return n

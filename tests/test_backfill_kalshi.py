@@ -126,3 +126,42 @@ def test_refresh_skips_404_market_without_losing_its_rows(tmp_path):
     assert (expired_row["yes_bid"], expired_row["yes_ask"], expired_row["yes_close"],
             expired_row["volume"], expired_row["yes_low"], expired_row["yes_high"]) == \
            (47, 52, 50, 120, None, None)
+
+def test_refresh_empty_response_preserves_old_rows(tmp_path):
+    # Review finding (Critical): a 200 OK with ZERO candlestick items is not a 404, so the
+    # 404 guard doesn't fire -- and insert_kalshi_candles(conn, []) commits unconditionally,
+    # which would commit the pending DELETE with no replacement rows, permanently erasing
+    # that market's candles. The refresh must treat an empty response like the 404 case:
+    # roll back the DELETE, keep the legacy (still-NULL-low) rows, and move on.
+    conn = store.connect(str(tmp_path / "t.db"))
+    kc = FakeKC()
+    ok_ticker = kc.market["ticker"]
+    empty_ticker = "KXBTC15M-26MAY080000-00"
+    for ticker in (ok_ticker, empty_ticker):
+        store.upsert_kalshi_market(
+            conn, ticker=ticker, series="KXBTC15M",
+            open_ts=backfill.to_epoch(kc.market["open_time"]),
+            close_ts=backfill.to_epoch(kc.market["close_time"]),
+            strike=kc.market["floor_strike"], result=kc.market["result"], raw_json="{}")
+        conn.execute(
+            "INSERT INTO kalshi_candles(ticker, ts, yes_bid, yes_ask, yes_close, volume) "
+            "VALUES(?,?,?,?,?,?)", (ticker, 1783867560, 47, 52, 50, 120))
+    conn.commit()
+
+    real_get = kc.get_candlesticks
+    def empty_get(series, ticker, start_ts, end_ts, period_interval=1):
+        if ticker == empty_ticker:
+            return []  # 200 OK, zero items -- NOT an HTTP error
+        return real_get(series, ticker, start_ts, end_ts, period_interval)
+    kc.get_candlesticks = empty_get
+
+    n = backfill.refresh_kalshi_candles(kc, conn, "KXBTC15M")
+    assert n == 1  # only ok_ticker's row was refreshed; empty_ticker contributed 0
+    # The empty-response market's original row must STILL EXIST, unchanged, lows still NULL.
+    old_row = conn.execute(
+        "SELECT yes_bid, yes_ask, yes_close, volume, yes_low, yes_high "
+        "FROM kalshi_candles WHERE ticker=?", (empty_ticker,)).fetchone()
+    assert old_row is not None
+    assert (old_row["yes_bid"], old_row["yes_ask"], old_row["yes_close"],
+            old_row["volume"], old_row["yes_low"], old_row["yes_high"]) == \
+           (47, 52, 50, 120, None, None)

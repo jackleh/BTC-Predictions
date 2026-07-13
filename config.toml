@@ -1,5 +1,10 @@
 mode = "paper"
 series_ticker = "KXBTC15M"
+# Kalshi lists each interval's market ~40s AFTER the nominal mark (observed live,
+# 2026-07-13: three consecutive marks all skipped no_market at +5s). 75s waits out
+# that listing latency with margin and matches the replay harness's effective entry
+# timing (first minute-candle at mark+60), keeping Track B comparable to Track A.
+entry_delay_s = 75
 
 [gate]
 passed = false

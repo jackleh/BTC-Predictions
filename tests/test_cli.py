@@ -284,6 +284,11 @@ def test_holdout_eval_verdict_both_criteria_pass(tmp_path, monkeypatch, capsys):
     from btc_edge import model as model_mod, movestats, replay_v2
     from btc_edge.replay import ReplayResult
 
+    # cwd isolation: the repo cwd now contains a real models/holdout/shrunk
+    # artifact (sanctioned T4 run), which would divert holdout-eval to the
+    # round-2 branch. This round-1 test needs the shrunk dir ABSENT; a tmp
+    # cwd provides that (loads/replays are mocked, so no other fs deps).
+    monkeypatch.chdir(tmp_path)
     db = str(tmp_path / "t.db")
     store.connect(db).close()
     cfg = dataclasses.replace(Config(), db_path=db, horizon_minutes=15,
@@ -353,6 +358,9 @@ def test_holdout_eval_verdict_fails_when_criterion_a_false(tmp_path, monkeypatch
     from btc_edge import model as model_mod, movestats, replay_v2
     from btc_edge.replay import ReplayResult
 
+    # cwd isolation: keep the repo's real models/holdout/shrunk (post-T4)
+    # from diverting this round-1 test to the round-2 branch.
+    monkeypatch.chdir(tmp_path)
     db = str(tmp_path / "t.db")
     store.connect(db).close()
     cfg = dataclasses.replace(Config(), db_path=db, horizon_minutes=15,
@@ -398,6 +406,9 @@ def test_holdout_eval_verdict_fails_when_brier_none_safe(tmp_path, monkeypatch, 
     from btc_edge import model as model_mod, movestats, replay_v2
     from btc_edge.replay import ReplayResult
 
+    # cwd isolation: keep the repo's real models/holdout/shrunk (post-T4)
+    # from diverting this round-1 test to the round-2 branch.
+    monkeypatch.chdir(tmp_path)
     db = str(tmp_path / "t.db")
     store.connect(db).close()
     cfg = dataclasses.replace(Config(), db_path=db, horizon_minutes=15)

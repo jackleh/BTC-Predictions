@@ -2,6 +2,8 @@ import argparse
 import dataclasses
 import datetime as dt
 import json
+import os
+import sys
 import time
 from .config import load_config
 
@@ -13,6 +15,14 @@ def _participation_arg(value: str) -> float:
         raise argparse.ArgumentTypeError(
             f"participation must be in (0, 1], got {value}")
     return f
+
+def _refuse_holdout_dir(path: str) -> None:
+    """Exit if path is models/holdout itself or anything inside it. os.sep-safe:
+    a naive string-prefix check would also block siblings like models/holdout2."""
+    holdout = os.path.abspath("models/holdout")
+    p = os.path.abspath(path)
+    if p == holdout or p.startswith(holdout + os.sep):
+        sys.exit("refusing to write into models/holdout (pinned evaluation artifacts)")
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="btc-edge")
@@ -128,17 +138,14 @@ def main(argv=None):
               f"std_bps={allb['std_bps']:.2f}, mean_abs_bps={allb['mean_abs_bps']:.2f}, "
               f"p_up={allb['p_up']:.4f}")
     elif args.cmd == "train":
-        import os
-        import sys
         from . import dataset, model, store
         # Guard: check for holdout writes early, before config/DB
-        if args.out and os.path.abspath(args.out).startswith(os.path.abspath("models/holdout")):
-            sys.exit("refusing to write into models/holdout (pinned evaluation artifacts)")
+        if args.out:
+            _refuse_holdout_dir(args.out)
         cfg = load_config()
         out_dir = args.out or cfg.models_dir
         # Also check the resolved out_dir in case default cfg.models_dir points into holdout
-        if os.path.abspath(out_dir).startswith(os.path.abspath("models/holdout")):
-            sys.exit("refusing to write into models/holdout (pinned evaluation artifacts)")
+        _refuse_holdout_dir(out_dir)
         conn = store.connect(cfg.db_path)
         end_ts = None
         if args.end:
@@ -150,17 +157,14 @@ def main(argv=None):
         print(f"trained model {version} -> {out_dir}")
     elif args.cmd == "train-v2":
         import numpy as np
-        import os
-        import sys
         from . import dataset, dataset_v2, model, movestats, store
         # Guard: check for holdout writes early, before config/DB
-        if args.out and os.path.abspath(args.out).startswith(os.path.abspath("models/holdout")):
-            sys.exit("refusing to write into models/holdout (pinned evaluation artifacts)")
+        if args.out:
+            _refuse_holdout_dir(args.out)
         cfg = load_config()
         out_dir = args.out or cfg.models_v2_dir
         # Also check the resolved out_dir in case default cfg.models_v2_dir points into holdout
-        if os.path.abspath(out_dir).startswith(os.path.abspath("models/holdout")):
-            sys.exit("refusing to write into models/holdout (pinned evaluation artifacts)")
+        _refuse_holdout_dir(out_dir)
         conn = store.connect(cfg.db_path)
         stats = movestats.load_stats("models/move_stats.json")
         X, y, ts, meta = dataset_v2.build_v2(conn, stats)

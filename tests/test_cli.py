@@ -169,6 +169,29 @@ def test_train_guards_models_holdout_early_before_config(tmp_path, monkeypatch, 
         cli.main(["train", "--out", "models/holdout/x"])
     assert "refusing to write into models/holdout" in str(ei.value.code)
 
+    # Bare models/holdout (exact match, no trailing component) is refused too
+    with pytest.raises(SystemExit) as ei:
+        cli.main(["train", "--out", "models/holdout"])
+    assert "refusing to write into models/holdout" in str(ei.value.code)
+
+
+def test_train_guard_allows_sibling_dirs_like_holdout2(monkeypatch):
+    """The guard must be os.sep-safe: a sibling dir such as models/holdout2/x
+    shares the string prefix 'models/holdout' but is NOT inside it, so the
+    guard must let execution proceed. We prove passage by monkeypatching
+    load_config with a fail-loud marker exception and asserting THAT marker
+    is raised (i.e. we got past the guard), not the refusal SystemExit."""
+    class GuardPassed(Exception):
+        pass
+    def marker(*args, **kwargs):
+        raise GuardPassed("reached load_config -- guard correctly let us through")
+    monkeypatch.setattr(cli, "load_config", marker)
+
+    with pytest.raises(GuardPassed):
+        cli.main(["train", "--out", "models/holdout2/x"])
+    with pytest.raises(GuardPassed):
+        cli.main(["train-v2", "--out", "models/holdout2/x"])
+
 
 def test_train_v2_guards_models_holdout_early_before_config(tmp_path, monkeypatch, capsys):
     """train-v2 --out models/holdout/x must exit early with the guard message,

@@ -7,7 +7,7 @@ earns on its own. See docs/superpowers/specs/2026-07-13-btc-edge-v2-maker-design
 """
 import dataclasses
 import datetime as dt
-from . import dataset_v2, store
+from . import dataset_v2
 from .config import Config
 from .fills import candle_fill, print_fill
 from .quoter import RestingOrder, desired_orders

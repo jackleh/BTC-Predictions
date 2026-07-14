@@ -747,3 +747,47 @@ def test_holdout_eval_shrunk_verdict_fail_exit_1(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "(a) shrunk traded-brier beats entry prices: False" in out
     assert "VERDICT: FAIL" in out
+
+
+def test_holdout_eval_shrunk_verdict_fail_when_crit_b_false_alone(tmp_path, monkeypatch, capsys):
+    """Pins crit_b into BOTH verdict gates: shrunk beats its entry prices
+    (a=True) and clears the trade floor (c=True) but does NOT beat the
+    same-run baseline (b=False) -> FAIL, exit 1. Kills two mutants the rest
+    of the suite misses: (1) PASS gate weakened to `crit_a and crit_c`
+    would wrongly PASS/exit 0 here; (2) INCONCLUSIVE gate weakened to
+    `if crit_a:` would wrongly exit 2 here. Beating the market but not the
+    same-run baseline means shrinkage added nothing over the plain model --
+    a refuted hypothesis, not a pass."""
+    from btc_edge import replay_v2
+    from btc_edge.replay import ReplayResult
+
+    _holdout_eval_shrunk_setup(tmp_path, monkeypatch)
+
+    def fake_replay(conn, m, stats, cfg_arg, price_source="binance",
+                    collect=None, fill_mode="candles", min_close_ts=None):
+        r = ReplayResult()
+        r.fill_mode = fill_mode
+        r.orders_placed = 300
+        r.orders_filled = 250
+        r.pnl_cents = 9000
+        r.brier_traded_price = 0.22
+        if "shrunk" in m.dir_path:
+            r.n_traded = 250             # c True (>= 200)
+            r.brier_traded_model = 0.20  # beats price 0.22 (a True) ...
+        else:
+            r.n_traded = 250
+            r.brier_traded_model = 0.15  # ... but NOT baseline 0.15 (b False)
+        return r
+    monkeypatch.setattr(replay_v2, "run_maker_replay", fake_replay)
+
+    with pytest.raises(SystemExit) as ei:
+        cli.main(["holdout-eval", "--pin-end", "1782431100"])
+    assert ei.value.code == 1
+
+    out = capsys.readouterr().out
+    assert "(a) shrunk traded-brier beats entry prices: True" in out
+    assert "(b) shrunk traded-brier beats same-run baseline: False" in out
+    assert "(c) n_traded >= 200: True (n=250)" in out
+    assert "VERDICT: FAIL" in out
+    assert "VERDICT: PASS" not in out
+    assert "INCONCLUSIVE" not in out

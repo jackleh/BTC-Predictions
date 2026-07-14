@@ -1161,3 +1161,19 @@ documentation only. `models/holdout/` (including `shrunk/`) remains a
 pinned evaluation artifact directory only; `train`/`train-v2` refuse to
 write into it.
 
+Deployment procedure notes (final-review conditions): back up the
+incumbent `models/v2/` first, and any ROLLBACK must also `rm
+models/v2/shrink.json` — `model.load` applies whatever shrink.json is
+present, so restoring the incumbent's three files without deleting the
+map silently pairs the old model with the new shrinkage. Before
+restarting, verify all FOUR files landed (model.json, calib.joblib,
+meta.json, shrink.json): a partial copy serves the new model UNSHRUNK
+with no error, because shrink.json absence is by design a silent no-op.
+After restart, confirm new predictions rows carry
+`model_version=v202607142217`. Post-deploy, `gate --v2` and
+`export-ledger` inherit shrinkage automatically via `model.load`, and
+the deployed `train_end_ts` moves to 1781826300 (2026-06-18, ~7 days
+earlier than the incumbent's) — the gate replay window widens
+accordingly and prior published gate numbers stop being directly
+comparable.
+

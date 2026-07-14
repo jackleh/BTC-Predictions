@@ -235,13 +235,28 @@ def evaluate_gate(paper: dict, replay_result) -> dict:
     months = replay_result.monthly_pnl
     a_span_ok = (replay_result.last_close_ts - replay_result.first_close_ts) >= 90 * 86400
     a_pnl_ok = replay_result.pnl_cents > 0
-    a_brier_ok = (replay_result.brier_model is not None
-                  and replay_result.brier_market is not None
-                  and replay_result.brier_model < replay_result.brier_market)
+    # Track A: use traded-subset brier for v2, all-quoted brier for v1 (legacy)
+    is_v2 = replay_result.fill_mode in ("prints", "candles")
+    if is_v2:
+        # V2 maker replay: requires traded-subset brier comparison
+        if replay_result.n_traded == 0:
+            a_brier_ok = False
+            brier_reason = "track A: no traded-subset brier (0 trades)"
+        else:
+            a_brier_ok = (replay_result.brier_traded_model is not None
+                          and replay_result.brier_traded_price is not None
+                          and replay_result.brier_traded_model < replay_result.brier_traded_price)
+            brier_reason = "track A: model Brier not better than market (traded subset)"
+    else:
+        # V1 taker replay (legacy): use all-quoted brier comparison
+        a_brier_ok = (replay_result.brier_model is not None
+                      and replay_result.brier_market is not None
+                      and replay_result.brier_model < replay_result.brier_market)
+        brier_reason = "track A: model Brier not better than market"
     track_a = a_span_ok and a_pnl_ok and a_brier_ok
     if not a_span_ok: reasons.append("track A: replay span < 90 days")
     if not a_pnl_ok: reasons.append("track A: replay P&L not positive")
-    if not a_brier_ok: reasons.append("track A: model Brier not better than market")
+    if not a_brier_ok: reasons.append(brier_reason)
     strong = track_a and all(v > 0 for v in months.values())
     req_days, req_trades = (7, 150) if strong else (14, 300)
     b_pnl_ok = paper["pnl_cents"] > 0

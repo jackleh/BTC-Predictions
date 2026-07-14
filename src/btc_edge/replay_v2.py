@@ -19,6 +19,7 @@ def run_maker_replay(conn, model, stats: dict, cfg: Config, price_source="binanc
     r = ReplayResult()
     r.fill_mode = fill_mode
     sq_m, sq_k, n_scored = 0.0, 0.0, 0
+    sq_m_traded, sq_p_traded = 0.0, 0.0
     # Same no-leakage boundary as v1's replay (see replay.run_replay's
     # comment): a market whose close_ts == train_end_ts + horizon carries the
     # exact (feature, label) pair the model's isotonic calibrator was last
@@ -128,7 +129,8 @@ def run_maker_replay(conn, model, stats: dict, cfg: Config, price_source="binanc
 
                     if filled > 0:
                         # First fill wins: one position per market.
-                        position = (side, order.price_cents, filled)
+                        # Include p_hat for traded-subset brier calculation.
+                        position = (side, order.price_cents, filled, p_hat)
                         r.orders_filled += 1
                         if collect is not None:
                             # p_hat/quote here are whatever the most recent minute
@@ -155,7 +157,7 @@ def run_maker_replay(conn, model, stats: dict, cfg: Config, price_source="binanc
         if not scored:
             r.skipped["no_price_data"] = r.skipped.get("no_price_data", 0) + 1
         if position is not None:
-            side, price, qty = position
+            side, price, qty, p_hat = position
             won = (side == "yes") == outcome_yes
             pnl = qty * 100 - qty * price if won else -qty * price
             r.trades += 1
@@ -163,6 +165,13 @@ def run_maker_replay(conn, model, stats: dict, cfg: Config, price_source="binanc
             r.pnl_cents += pnl
             month = dt.datetime.fromtimestamp(mkt["close_ts"], dt.UTC).strftime("%Y-%m")
             r.monthly_pnl[month] = r.monthly_pnl.get(month, 0) + pnl
+            # Traded-subset Brier: p_side from model, p_price from market at entry
+            outcome = 1.0 if won else 0.0
+            p_side = p_hat if side == "yes" else 1 - p_hat
+            sq_m_traded += (p_side - outcome) ** 2
+            p_price = price / 100 if side == "yes" else (100 - price) / 100
+            sq_p_traded += (p_price - outcome) ** 2
+            r.n_traded += 1
         # Orders still open (zero fills) when this market's walk ends: what
         # they WOULD have earned, had they filled -- adverse-selection measure.
         # Orders cancelled mid-interval (repriced away before ever filling)
@@ -175,4 +184,7 @@ def run_maker_replay(conn, model, stats: dict, cfg: Config, price_source="binanc
     if n_scored:
         r.brier_model = sq_m / n_scored
         r.brier_market = sq_k / n_scored
+    if r.n_traded:
+        r.brier_traded_model = sq_m_traded / r.n_traded
+        r.brier_traded_price = sq_p_traded / r.n_traded
     return r

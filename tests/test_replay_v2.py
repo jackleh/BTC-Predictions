@@ -103,6 +103,10 @@ def test_prints_mode_fills_only_from_real_prints(tmp_path):
     # kelly size 70 rests; eligible 30 * 0.5 = 15 filled (partial), NOT candle 20
     t_contracts = 15
     assert r.pnl_cents == t_contracts * (100 - 48)   # yes won, fee 0
+    # traded-subset brier: one trade, side yes won, p̂=0.55 entry 48
+    assert r.n_traded == 1
+    assert abs(r.brier_traded_model - (0.55 - 1.0) ** 2) < 1e-9
+    assert abs(r.brier_traded_price - (0.48 - 1.0) ** 2) < 1e-9
 
 def test_prints_mode_skips_marketless_prints(tmp_path):
     conn = _seed(tmp_path, result="yes", low2=1)   # NO prints seeded

@@ -21,6 +21,10 @@ class ReplayResult:
     orders_filled: int = 0
     unfilled_counterfactual_cents: int = 0
     fill_mode: str = ""
+    # Traded-subset Brier: calculated over EXECUTED trades only (n_traded > 0).
+    brier_traded_model: float | None = None
+    brier_traded_price: float | None = None
+    n_traded: int = 0
 
 def run_replay(conn, model, cfg, price_source="binance") -> ReplayResult:
     r = ReplayResult()

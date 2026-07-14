@@ -1046,9 +1046,11 @@ train_end_ts=1781826300 == baseline`.
 verbatim by `holdout-eval`):** PASS requires **all three**: (a) shrunk
 `brier_traded_model` < shrunk `brier_traded_price` (beats its own entry
 prices), (b) shrunk `brier_traded_model` < the **same-run** baseline's
-`brier_traded_model` (the baseline retrained and reevaluated inside this
-same `holdout-eval` invocation — not the round-1 published number, which
-may drift as the holdout window grows daily), (c) `n_traded >= 200` (a
+`brier_traded_model` (the baseline reevaluated inside this same
+`holdout-eval` invocation — the same frozen round-1 artifact
+(`v202607142053`), never retrained, given a fresh same-run replay — not
+the round-1 published number, which may drift as the holdout window
+grows daily), (c) `n_traded >= 200` (a
 trade-count floor so a PASS can't be won on a handful of lucky trades).
 If (a) and (b) hold but (c) doesn't, the verdict is **INCONCLUSIVE**
 (exit 2) — not a rollout trigger either way. Any other combination is
@@ -1096,6 +1098,19 @@ plainly: this holdout's OOF data does not support trusting the model's
 full disagreement with the market — small disagreements are treated as
 noise, and even large ones are only followed about halfway.
 
+**Skipped diagnostic (disclosed):** the task brief also called for
+per-regime OOF diagnostics — mean `|d|` and the mean `resid/d` slope by
+`minutes_left` tercile (informational, not a criterion). These were
+never computed during the pinned run, and `train-shrunk` persists only
+the fitted knots (`shrink.json`), not the raw 8,508 OOF `(d, resid,
+minutes_left)` triples — so for **this** pinned run they are
+**permanently unrecoverable**: regenerating them would require rerunning
+`train-shrunk`, which would violate the single-run discipline this
+verdict rests on. Follow-up for any future round: `train-shrunk` should
+persist the OOF triples (e.g. an `oof.npz` alongside `shrink.json`) so
+per-regime diagnostics can be computed after the fact without touching
+the run.
+
 **Full table (baseline + shrunk, same run, plus prior-round references
 for context):**
 
@@ -1107,10 +1122,20 @@ for context):**
 | *incumbent reference (deployed v2 gate replay, n=1,049)* | — | — | +$3,148.57 | 0.23575 | 0.22933 |
 
 This run's same-run baseline landed bit-identical to the round-1
-published baseline (same `PIN_TS`, same `build_v2` call, same
-walk-forward split, same 480-trade window) — the comparison below is a
-freshly-computed baseline, not a stale published number, and it happens
-to reproduce exactly.
+published baseline. That is *replay* determinism, not training-pipeline
+stability: `holdout-eval` never retrains anything — it loads the
+unchanged round-1 baseline artifact (`models/holdout/baseline`,
+`v202607142053`) and re-replays it, so bit-identical numbers mean only
+that the same frozen model file met the same frozen evaluation window
+(no new evaluable markets entered the holdout between the two runs).
+The comparison is still a fresh same-run replay, not a stale published
+number. On trade composition: both models trade the identical 480-market
+set (0 markets swapped in or out — the identical count is a
+fill-saturation ceiling, both models filling 100% of the 480
+price-data-covered holdout markets, not evidence of map inertness), but
+the shrunk model flips the traded *side* on 15/480 markets and changes
+the fill price on 45/480 — direct evidence the map alters real trading
+behavior, not just the scoring of otherwise-identical trades.
 
 **Criteria:**
 - (a) shrunk beats entry prices: **True** (0.22349 < 0.22596)
@@ -1118,10 +1143,14 @@ to reproduce exactly.
 - (c) n_traded >= 200: **True** (n=480)
 
 **VERDICT: PASS** (exit 0). The shrinkage map improves the traded Brier
-score against both the market's own entry prices and a freshly-trained,
-same-run baseline, on 480 held-out trades — clear of the 200-trade
-floor, so there is no INCONCLUSIVE ambiguity. P&L also improved
-(+$1,636.20 vs +$1,517.11) though P&L is contextual, not a criterion.
+score against both the market's own entry prices and the same-run
+baseline replay (the frozen round-1 artifact, freshly re-replayed), on
+480 held-out trades — clear of the 200-trade floor, so there is no
+INCONCLUSIVE ambiguity. P&L also improved (+$1,636.20 vs +$1,517.11)
+though P&L is contextual, not a criterion. Caveats: this is a single
+holdout window (one pinned split, one contiguous post-PIN_TS period —
+no cross-window replication yet), and the rollout target is the paper
+daemon only — no live capital rides on this verdict.
 
 **Next step per rollout policy (frozen, SHRINKAGE BUILD ledger, PASS
 branch):** deploy — copy the `models/holdout/shrunk` artifacts

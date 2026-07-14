@@ -887,3 +887,102 @@ control that's a true full stop with no continuation at all is
   resting orders for the market, logs `quote halt: <reason>`, and places
   nothing (log only, no prediction-row spam).
 
+## Order-flow features (2026-07-14)
+
+**Goal:** test whether 9 features computed from real Kalshi trade prints
+(order-flow imbalance, volume, VWAP deviation, recency, previous-market
+context) improve the v2 market-anchored model, on a pinned split with a
+pre-registered pass/fail bar, evaluated exactly once.
+
+**The 9 features** (`src/btc_edge/flow.py`, `FLOW_FEATURE_NAMES`; every
+value computed only from prints with `ts` in `(open_ts, t]` — strictly
+after the market opened, never after the prediction time `t`, so there is
+no leak):
+
+1. `flow_imb_open` — order-flow imbalance since market open:
+   `(yes_vol − no_vol) / (yes_vol + no_vol)` over every print from open
+   through `t` (`taker_side` = the outcome the aggressor bought).
+2. `flow_imb_3m` — same imbalance restricted to the trailing 3 minutes
+   (`ts > t − 180`).
+3. `flow_vol_rate` — total contracts traded since open, per minute elapsed.
+4. `flow_print_count` — number of trade prints since open through `t`.
+5. `flow_vwap_dev` — volume-weighted average trade price since open
+   (probability units) minus `market_mid`.
+6. `flow_last_dev` — most recent print's price (probability units) minus
+   `market_mid`.
+7. `flow_last_age_s` — seconds since the last print, capped at 900 (900 =
+   no prints yet this market).
+8. `flow_prev_imb_close` — order-flow imbalance in the last 5 minutes of
+   trading on the *previous* market in the same series (0.0 if absent or
+   printless — leak-safe, only reads the prior market's own closed
+   history).
+9. `flow_prev_volume` — `log1p(total contracts)` traded in the previous
+   market through its close.
+
+All 9 default to `0.0` on an empty window (`flow_last_age_s` defaults to
+`900.0`) — never `NaN`.
+
+**Pinned split (frozen before any holdout number was seen):**
+- `PIN_TS = 1782431100` (2026-06-25 23:45:00 UTC — the incumbent v2
+  model's own `train_end_ts`).
+- Two models trained by `train-holdout` on the identical dataset build
+  (`build_v2(..., max_close_ts=PIN_TS)`, walk-forward `train_days=30,
+  val_days=7`): `baseline` (the 18 existing v2 features) and `flow`
+  (baseline + the 9 features above, 27 total) — same rows, same split,
+  only the flow columns differ.
+- Holdout boundary for **both** models: `close_ts > PIN_TS +
+  horizon_minutes*60` = `close_ts > 1782432000` (2026-06-26 00:00:00
+  UTC) — markets that close strictly after the pin, entirely untouched
+  during training.
+- `holdout-eval` runs the maker replay (`fill_mode="prints"`,
+  `participation=0.5`, the config default) on that untouched window, once.
+
+**Pre-registered criteria (frozen, spec 2026-07-14 flow-features §4,
+printed verbatim by `holdout-eval`):** PASS requires **both** (a) flow
+`brier_traded_model` < flow `brier_traded_price` (beats its own entry
+prices) **and** (b) flow `brier_traded_model` < baseline
+`brier_traded_model` (beats the matched baseline). P&L is reported for
+context, **not** a criterion. `holdout-eval` runs once — no
+rerun-until-green.
+
+**Results (`train-holdout` then `holdout-eval`, single run, 2026-07-14):**
+
+Pinned dataset: `n=62267` rows, `27` columns (flow) / `18` columns
+(baseline slice). Both models: `train_end_ts=1781826300` (2026-06-18
+23:45:00 UTC, ≤ PIN_TS as required), version `v202607142053`.
+
+| model | n_traded | fill rate | P&L | brier_traded_model | brier_traded_price |
+|---|---|---|---|---|---|
+| baseline (18 feat) | 480 | 94.67% | +$1,517.11 | 0.23391 | 0.22632 |
+| flow (27 feat) | 480 | 94.12% | +$1,480.28 | 0.23615 | 0.22460 |
+| *incumbent reference (already-published deployed v2 gate replay, n=1,049, different window)* | — | — | +$3,148.57 | 0.23575 | 0.22933 |
+
+(The incumbent-reference row is kept for context only — different trade
+count and window than this holdout, not a like-for-like column. Both this
+holdout's baseline and flow briers land close to that reference, so the
+holdout window looks representative of the model family's usual
+behavior, not an outlier slice.)
+
+**Criteria:**
+- (a) flow beats entry prices: **False** (0.23615 > 0.22460)
+- (b) flow beats matched baseline: **False** (0.23615 > 0.23391)
+
+**VERDICT: FAIL.** The flow model is worse than both its own entry prices
+and the matched baseline on this untouched holdout — the 9 order-flow
+features did not add signal on this window; the baseline (no flow
+features) actually holds up marginally better than the flow variant here,
+though both remain worse than the market's own entry prices, consistent
+with the broader v2 pattern already documented above.
+
+**Next step per rollout policy (user-approved, frozen before this run
+per the FLOW-FEATURES BUILD ledger entry):** FAIL → **the incumbent v2
+model stays deployed, unchanged.** No config flip, no daemon restart —
+the live paper daemon (already gated to compute flow features only when
+a deployed model's `feature_names` demand them, so it stays inert for the
+incumbent) continues running exactly as before this task. This run is
+recorded as an edge-lab entry
+(`.superpowers/sdd/progress.md` FLOW-FEATURES BUILD section and
+`.superpowers/sdd/task-6-ff-report.md`), not deployed. `models/holdout/`
+(both `baseline/` and `flow/`) are pinned evaluation artifacts only —
+`train`/`train-v2` refuse to write into that directory.
+

@@ -20,6 +20,7 @@ class ReplayResult:
     orders_placed: int = 0
     orders_filled: int = 0
     unfilled_counterfactual_cents: int = 0
+    fill_mode: str = ""
 
 def run_replay(conn, model, cfg, price_source="binance") -> ReplayResult:
     r = ReplayResult()

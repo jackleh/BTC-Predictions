@@ -39,6 +39,7 @@ class Config:
     quote_window_start_s: int = 60
     quote_window_end_s: int = 780
     replay_fill_volume_fraction: float = 0.10
+    replay_print_participation: float = 0.5
     snapshot_seconds: int = 20
     models_v2_dir: str = "models/v2"
 

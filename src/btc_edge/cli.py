@@ -33,6 +33,10 @@ def main(argv=None):
     rv2 = sub.add_parser("replay-v2")
     rv2.add_argument("--models-dir", help="v2 model artifacts dir (default: cfg.models_v2_dir)")
     rv2.add_argument("--price-source", default="binance", help="candles source (default: binance)")
+    rv2.add_argument("--fill-mode", default="prints", choices=["prints", "candles"],
+                    help="fill evaluation mode: prints (default) or candles")
+    rv2.add_argument("--participation", type=float, default=None,
+                    help="participation fraction for prints mode (default: cfg.replay_print_participation)")
     sub.add_parser("report")
     gp = sub.add_parser("gate")
     gp.add_argument("--models-dir",
@@ -164,10 +168,14 @@ def main(argv=None):
     elif args.cmd == "replay-v2":
         from . import model as model_mod, movestats, replay_v2, store
         cfg = load_config()
+        # Override participation if specified via CLI
+        if args.participation is not None:
+            cfg = dataclasses.replace(cfg, replay_print_participation=args.participation)
         conn = store.connect(cfg.db_path)
         m = model_mod.load(args.models_dir or cfg.models_v2_dir)
         stats = movestats.load_stats("models/move_stats.json")
-        result = replay_v2.run_maker_replay(conn, m, stats, cfg, price_source=args.price_source)
+        result = replay_v2.run_maker_replay(conn, m, stats, cfg, price_source=args.price_source,
+                                            fill_mode=args.fill_mode)
         print(f"model={m.version} train_end_ts={m.train_end_ts} price_source={args.price_source}")
         print(json.dumps(dataclasses.asdict(result), indent=2))
         fill_rate = (result.orders_filled / result.orders_placed) if result.orders_placed else 0.0
@@ -198,7 +206,8 @@ def main(argv=None):
             models_dir = args.models_dir or cfg.models_v2_dir
             m = model_mod.load(models_dir)
             stats = movestats.load_stats("models/move_stats.json")
-            result = replay_v2.run_maker_replay(conn, m, stats, cfg, price_source=args.price_source)
+            result = replay_v2.run_maker_replay(conn, m, stats, cfg, price_source=args.price_source,
+                                                fill_mode="prints")
         else:
             # Default: models/gate if present, else cfg.models_dir; overridable via --models-dir
             models_dir = args.models_dir or (
@@ -234,7 +243,7 @@ def main(argv=None):
         for leg in ("binance", "coinbase"):
             collected = []
             result = replay_v2.run_maker_replay(
-                conn, m, stats, cfg, price_source=leg, collect=collected)
+                conn, m, stats, cfg, price_source=leg, collect=collected, fill_mode="prints")
             for rec in collected:
                 rec["leg"] = leg
             records.extend(collected)

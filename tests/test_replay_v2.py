@@ -108,6 +108,25 @@ def test_prints_mode_fills_only_from_real_prints(tmp_path):
     assert abs(r.brier_traded_model - (0.55 - 1.0) ** 2) < 1e-9
     assert abs(r.brier_traded_price - (0.48 - 1.0) ** 2) < 1e-9
 
+def test_prints_mode_no_side_traded_brier_uses_own_side_price(tmp_path):
+    # NO-side maker fill: p̂=0.45 → rest NO @53 (improve on no_bid 52;
+    # willing = 55-2 = 53). A maker fill's price_cents is ALREADY denominated
+    # in our own traded side's terms ("NO at price_cents ⇔ YES at
+    # 100-price_cents" -- fills.py), so the traded-price brier term must use
+    # 0.53 directly; only p̂ (always YES-denominated) takes the 1-p̂ flip.
+    conn = _seed(tmp_path, result="no")
+    # aggressive YES-buyer flow at yes_price 47 (= 100-53) in minute 1->2 window
+    _seed_prints(conn, MARK, [("p1", MARK + 90, 47, 30, "yes")])
+    r = replay_v2.run_maker_replay(conn, M2(0.45), STATS, Config(),
+                                   fill_mode="prints")
+    assert r.trades == 1 and r.wins == 1        # NO side, NO won
+    assert r.n_traded == 1
+    # model term: p_side = 1-0.45 = 0.55; won -> (0.55-1)^2 = 0.2025
+    assert abs(r.brier_traded_model - (0.55 - 1.0) ** 2) < 1e-9
+    # price term: our entry 53c IS our side's probability -> (0.53-1)^2
+    # = 0.2209, NOT the complement (0.47-1)^2 = 0.2809
+    assert abs(r.brier_traded_price - (0.53 - 1.0) ** 2) < 1e-9
+
 def test_prints_mode_skips_marketless_prints(tmp_path):
     conn = _seed(tmp_path, result="yes", low2=1)   # NO prints seeded
     r = replay_v2.run_maker_replay(conn, M2(0.55), STATS, Config(),

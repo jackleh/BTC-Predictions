@@ -45,7 +45,7 @@ def run_maker_replay(conn, model, stats: dict, cfg: Config, price_source="binanc
                 continue
 
         open_orders: dict[str, RestingOrder] = {}
-        position = None  # (side, price_cents, filled_contracts) once any order fills
+        position = None  # (side, price_cents, filled_contracts, p_hat_at_fill) once any order fills
         scored = False
         next_id = 1
         for m in range(1, 14):
@@ -165,11 +165,16 @@ def run_maker_replay(conn, model, stats: dict, cfg: Config, price_source="binanc
             r.pnl_cents += pnl
             month = dt.datetime.fromtimestamp(mkt["close_ts"], dt.UTC).strftime("%Y-%m")
             r.monthly_pnl[month] = r.monthly_pnl.get(month, 0) + pnl
-            # Traded-subset Brier: p_side from model, p_price from market at entry
+            # Traded-subset Brier: p_side from the model, p_price from our
+            # entry price. p_hat is always YES-denominated, so the NO side
+            # takes 1-p_hat; price_cents is ALREADY denominated in our own
+            # traded side's terms ("NO at price_cents ⇔ YES at
+            # 100-price_cents" -- fills.py), so it is used as-is with no
+            # side flip, same reason the pnl line above is side-agnostic.
             outcome = 1.0 if won else 0.0
             p_side = p_hat if side == "yes" else 1 - p_hat
             sq_m_traded += (p_side - outcome) ** 2
-            p_price = price / 100 if side == "yes" else (100 - price) / 100
+            p_price = price / 100
             sq_p_traded += (p_price - outcome) ** 2
             r.n_traded += 1
         # Orders still open (zero fills) when this market's walk ends: what

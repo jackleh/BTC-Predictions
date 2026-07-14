@@ -1,4 +1,3 @@
-import sqlite3
 import pytest
 from btc_edge import flow, store
 
@@ -78,3 +77,29 @@ def test_flow_last_age_capped(tmp_path):
     _print(conn, "CUR", OPEN + 1, 48, 10, "yes", "c1")
     f = flow.flow_features(conn, SERIES, "CUR", OPEN, OPEN + 940, MID)
     assert f["flow_last_age_s"] == 900.0
+
+def test_flow_imb_3m_boundary_excluded(tmp_path):
+    """A print at EXACTLY ts == t-180 is excluded from flow_imb_3m (strict >)
+    but still counts in flow_imb_open and flow_print_count. Pins the strict
+    inequality: a future > -> >= swap makes imb_3m 0.0 here and fails red."""
+    conn = _conn(tmp_path)
+    _print(conn, "CUR", T - 180, 50, 10, "no", "d1")   # exactly at 3m boundary: EXCLUDED
+    _print(conn, "CUR", T - 60, 50, 10, "yes", "d2")   # inside 3m window
+    f = flow.flow_features(conn, SERIES, "CUR", OPEN, T, MID)
+    # imb_open sees both: (10 yes - 10 no) / 20 = 0.0
+    assert f["flow_imb_open"] == pytest.approx(0.0)
+    assert f["flow_print_count"] == 2.0
+    # imb_3m sees only d2: (10 - 0) / 10 = 1.0; a >= swap would give 0.0
+    assert f["flow_imb_3m"] == pytest.approx(1.0)
+
+def test_flow_prev_exists_but_printless_close_window(tmp_path):
+    """Prev market row EXISTS and has prints, but none inside
+    (close_ts-300, close_ts]: imb_close stays 0.0 while prev_volume still
+    counts ALL its prints at ts <= close_ts. Distinct from deleted-row test."""
+    import math
+    conn = _conn(tmp_path)
+    _print(conn, "PREV", PREV_CLOSE - 300, 55, 25, "yes", "e1")  # ts == close-300: window EXCLUDED (strict >)
+    _print(conn, "PREV", PREV_CLOSE - 400, 45, 15, "no", "e2")   # well before window
+    f = flow.flow_features(conn, SERIES, "CUR", OPEN, T, MID)
+    assert f["flow_prev_imb_close"] == 0.0
+    assert f["flow_prev_volume"] == pytest.approx(math.log1p(40))

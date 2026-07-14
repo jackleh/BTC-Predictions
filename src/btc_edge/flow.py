@@ -52,8 +52,7 @@ def flow_features(conn, series: str, ticker: str, open_ts: int, t: int,
     if prev is not None:
         close_rows = _prints(conn, prev["ticker"], prev["close_ts"] - 300,
                              prev["close_ts"])
-        if close_rows:
-            f["flow_prev_imb_close"] = _imbalance(close_rows)
+        f["flow_prev_imb_close"] = _imbalance(close_rows)
         pv = conn.execute(
             "SELECT COALESCE(SUM(count),0) v FROM trade_prints WHERE ticker=?"
             " AND ts<=?", (prev["ticker"], prev["close_ts"])).fetchone()["v"]

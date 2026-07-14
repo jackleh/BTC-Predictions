@@ -70,6 +70,10 @@ uv run btc-edge movestats
 
 # Walk-forward train + isotonic-calibrate the model into models/
 uv run btc-edge train
+
+# Real Kalshi trade prints for every settled market (idempotent, resumable;
+# feeds --fill-mode prints below) -- see "Real prints backfill" ops note
+uv run btc-edge backfill-prints
 ```
 
 **Ops note:** `backfill-kalshi` (both the normal top-up and
@@ -81,6 +85,26 @@ grow the WAL to 395MB mid-run, causing ~20 `database is locked` errors and
 one skipped daemon mark before the WAL was manually checkpointed. Prefer
 running bulk backfills against a copy of the DB, or during a window when the
 daemon is stopped.
+
+**Real prints backfill:** `backfill-prints` pulls every settled market's
+actual trades from `GET /markets/trades` (read-only) into `trade_prints` —
+the data `--fill-mode prints` replay (and the live quote loop) score fills
+against. It is idempotent per market (a market with ≥1 print row already
+stored is skipped without an API call) and resumable (a mid-pagination
+transport error rolls back that market's partial rows and retries it next
+run), so it is safe to re-run repeatedly until `markets with no prints
+(retention gap)` stops shrinking between runs. **Scale warning (measured
+2026-07-14):** this series prints ~5K trades per 15-minute market in May
+2026 rising to ~15–36K by July — a full historical backfill is ~30M+ rows
+and, at the CLI's 100-prints-per-page pagination, hundreds of thousands of
+API calls (many hours), not the minutes the row counts alone would suggest.
+Note also `max_pages_per_market=200` caps a market at 20K prints at that
+page size — markets above it (common in July) get silently truncated.
+Prints inserts are small per-page rows, not one big candle rewrite, so WAL
+growth against the live DB is comparably mild — but still watch `ls -la
+data/*.wal` between passes and prefer running against a DB copy or a
+stopped daemon if it grows unexpectedly large. Retention floor observed:
+no prints served for markets closing before **2026-05-09 00:00 UTC**.
 
 Sanity-check before going further:
 
@@ -196,11 +220,28 @@ uv run btc-edge gate --v2  # same, but Track A runs the v2 maker replay
 
 Live mode requires **both** validation tracks to pass:
 
-- **Track A** (historical replay): positive P&L over a replay span of ≥90
-  days (`last_close_ts - first_close_ts`, not a count of calendar-month
-  buckets) and model Brier score better than the market's, using `uv run
-  btc-edge replay` (v1 taker) or `uv run btc-edge replay-v2` / `gate --v2`
-  (v2 maker) — same criteria, same `evaluate_gate` logic either way.
+- **Track A** (historical replay): a ≥90-day replay span
+  (`last_close_ts - first_close_ts`, not a count of calendar-month buckets)
+  plus two co-required criteria whose composition differs by strategy:
+  - **v1** (`uv run btc-edge replay`, taker): replay P&L positive, and
+    model Brier better than the market's, over **every quoted mark**
+    (`brier_model < brier_market`).
+  - **v2** (`uv run btc-edge replay-v2` / `gate --v2`, maker): **realistic
+    (prints-mode) replay ROI positive is the primary criterion** — P&L
+    measured against real historical trade prints (`--fill-mode prints`,
+    the default), not the optimistic candle-touch simulation (see
+    [Real prints backfill](#one-time-backfills-training-move-stats) and
+    the `--fill-mode`/`--participation` docs above). **Traded-subset
+    Brier is the supporting, co-required anti-luck filter**:
+    `brier_traded_model < brier_traded_price`, computed only over the
+    trades the replay actually executed (side-adjusted model probability
+    vs. the entry price as a forecast), not the all-quoted-market Brier
+    v1 uses. Rationale: a lucky run can produce a positive P&L on noise
+    alone, but it can't also hold a traded-subset Brier edge over a large
+    sample — the two together make the gate resistant to a fill model
+    (or a model) that got positive P&L for the wrong reasons. Both
+    tracks share the same `evaluate_gate` span/pass/reasons logic; only
+    which Brier feeds `a_brier_ok` differs by `fill_mode`.
 - **Track B** (paper trading): ≥7 days/150 settled trades (if Track A was
   "strong" — every month profitable) or ≥14 days/300 settled trades
   otherwise, with positive paper P&L and model Brier better than market.
@@ -306,25 +347,65 @@ architecture but changes three things at once (full design:
    `market_mid` (the Kalshi quote itself, as an input), and `baseline_p`.
    Because the market price is an input feature, this model only has to
    learn the *correction* to Kalshi's own pricing, not predict from scratch.
-3. **Honest, pessimistic fill simulation**, both live and in replay. Live:
-   a resting paper order only fills against real printed trades
-   (`trade_prints` table, polled from Kalshi's `/markets/trades` endpoint)
-   at or through its price — no imagined fills. Replay: `kalshi_candles` now
-   carries per-minute `yes_low`/`yes_high`; a resting order fills only if the
-   *next* minute's candle (never its own placement minute) traded through
-   it, sized to a configurable fraction (default 10%) of that candle's
-   volume.
+3. **Honest fill simulation**, both live and in replay. Live: a resting
+   paper order only fills against real printed trades (`trade_prints`
+   table, polled from Kalshi's `/markets/trades` endpoint) at or through
+   its price — no imagined fills. Replay (default `--fill-mode prints`,
+   since the realistic-fills build): the same print-based rule against
+   historically backfilled trade prints, scaled by the
+   `replay_print_participation` knob; fills still only evaluate against
+   prints strictly after the order's placement minute, and never inside
+   the last 120s the live loop can't observe. The original candle-touch
+   rule (`--fill-mode candles`, next-minute `yes_low`/`yes_high` trigger,
+   10%-of-volume sizing) is kept for comparison only.
 
 ### New commands
 
 ```bash
 uv run btc-edge train-v2          # walk-forward train the anchored model -> models/v2/
-uv run btc-edge replay-v2         # Track-A-style maker replay: pessimistic candle
-                                   # fills, P&L + Brier + fill-rate + counterfactual
-                                   # P&L of orders that never filled
+uv run btc-edge replay-v2         # Track-A-style maker replay: P&L + Brier + fill-rate +
+                                   # counterfactual P&L of orders that never filled
+uv run btc-edge replay-v2 --fill-mode candles     # legacy candle-triggered fill sim
+                                                   # (kept for comparison; see caveat below)
+uv run btc-edge replay-v2 --fill-mode prints \    # default mode: fills scored against
+  --participation 0.5                             # real trade_prints only, sized to a
+                                                    # claimed fraction of eligible printed
+                                                    # volume per fill check (see below)
 uv run btc-edge gate --v2         # live-money gate, Track A via the v2 maker replay
-                                   # (Track B/paper_summary is unchanged either way)
+                                   # (prints mode, cfg.replay_print_participation;
+                                   # Track B/paper_summary is unchanged either way)
 ```
+
+`--fill-mode` (default `prints`, also on `replay-v2`'s CLI; `gate --v2`
+always uses `prints`):
+
+- **`prints`** — an order fills only against real Kalshi trade prints
+  (`trade_prints`, populated by `backfill-prints`) that traded at or through
+  its price, scaled by `--participation`/`cfg.replay_print_participation`.
+  Markets with zero backfilled prints are skipped (`skipped.no_prints`), not
+  silently scored as no-fill — see `backfill-prints` above.
+- **`candles`** — the original (optimistic) rule: a fill triggers if the
+  *next* minute's candle traded through the order's price at all, sized to
+  a fixed fraction (`replay_fill_volume_fraction`, default 10%) of that
+  candle's volume, with no participation knob. Kept only as the historical
+  comparison point — see the candle-vs-prints caveat below.
+
+`--participation` (`replay_print_participation` in `config.toml`, prints
+mode only, default `0.5`): the fraction of a fill check's *eligible* printed
+volume (real opposite-side prints at-or-through the order's price, within
+the one-minute fill window) a resting order is allowed to claim. Historical
+replay has no way to know this order's actual queue position among however
+many other resting orders were also eligible for the same prints, so
+claiming 100% of eligible volume (`--participation 1.0`) is a deliberately
+optimistic upper bound, not a claim that queue position was favorable.
+`0.5` is the default/headline number — an arbitrary-but-documented midpoint,
+not a measured queue-position estimate — with `1.0` and `0.25` run
+alongside it as an explicit sensitivity band rather than presented as if a
+single number were ground truth. The live daemon itself is unaffected: its
+only production caller of `fills.print_fill` passes no `participation`
+kwarg, so it always uses the function's own default (`1.0`, i.e. claim every
+eligible print) — participation is a replay-only pessimism knob, not a
+change to what the live quoter actually claims against real fills.
 
 ### Fill-quality report
 
@@ -374,8 +455,26 @@ the next minute — but replay's candle-fill rule only checks whether price
 trade the *full size* at that exact price against *this* order specifically.
 In other words: **replay's pessimistic-by-construction fill rule is still
 too generous to measure real adverse selection** — the honest test needs
-Kalshi's actual trade prints, which only exist once orders are genuinely
-resting live.
+Kalshi's actual trade prints.
+
+**Realistic-fills follow-up (2026-07-14):** historical trade prints were
+backfilled (`backfill-prints`; ~29M prints; Kalshi's retention floor
+observed at 2026-05-09 00:00 UTC) and the replay re-run in prints mode.
+Result: the fill *rate* did **not** collapse (99.8% → 94–95%) — on a series
+printing tens of thousands of trades per 15-minute market, some opposite-
+side print at-or-through a resting order's price lands within the next
+minute almost surely, and the first-fill-wins rule converts any nonzero
+claimed size into a trade. What prints mode *does* change is fill **size**
+(participation caps the claimed share of eligible printed volume) and
+therefore P&L: the checkpoint's +$4,412.95 candle-mode P&L becomes
+**+$3,222.25 / +$3,148.57 / +$2,865.27** at participation 1.0 / 0.5 / 0.25
+over the *same* 1,049 trades, and the traded-subset model Brier is **worse
+than the entry price's** in every configuration (e.g. 0.23575 vs 0.22933
+n-weighted at the 0.5 default) — so `gate --v2` under the restructured
+Track A criteria prints `overall: false`, failing on both span (<90 days of
+print-era history) and the traded-subset Brier anti-luck filter. The
+positive-but-shrinking P&L with a failing traded-subset Brier is exactly
+the pattern the co-required criteria were designed to catch.
 
 Given that, the controller/user made an explicit, documented decision
 (2026-07-13, recorded in `.superpowers/sdd/progress.md` and
@@ -444,27 +543,34 @@ uv run btc-edge export-ledger       # writes <cfg.models_dir>/ledger.json
 
 Until that file exists, the Results page shows a "no ledger yet" panel with
 this same command instead of the simulator. Read the caveats panel on that
-page before trusting a simulated number — in particular, verbatim:
+page before trusting a simulated number. The key fill-realism caveat has
+CHANGED since the panel was written:
 
-> **Candle-fill optimism** — Digging into *why* the fill rate was so high
-> (99.8%, essentially zero counterfactual P&L left on the table by unfilled
-> orders) showed this isn't a logic bug: Kalshi's 1-minute candle width on
-> `KXBTC15M` has a median of 12¢ (mean 14.5¢) on a genuinely volatile
-> underlying, so a maker order resting 1¢ inside the touch is very likely
-> triggered by *some* trade within the next minute — but replay's
-> candle-fill rule only checks whether price *traded through* the order, not
-> whether a real counterparty was willing to trade the *full size* at that
-> exact price against *this* order specifically. In other words:
-> **replay's pessimistic-by-construction fill rule is still too generous to
-> measure real adverse selection** — the honest test needs Kalshi's actual
-> trade prints, which only exist once orders are genuinely resting live.
+> **Prints-mode fills (current).** `export-ledger` now generates the ledger
+> with `fill_mode="prints"`: a replayed resting order fills only against
+> real historical trade prints at or through its price, scaled by
+> `replay_print_participation` (see the `--fill-mode`/`--participation`
+> docs under [New commands](#new-commands)). Markets whose prints predate
+> Kalshi's trade-retention window are skipped entirely rather than
+> candle-filled. This replaces the old candle-touch rule that produced the
+> V2 checkpoint's 99.8% fill rate.
+>
+> **Candle-fill optimism (historical).** The V2 checkpoint numbers
+> (+$4,412.95 / 1,049 trades) were produced under the old
+> `fill_mode="candles"` rule, which triggered a fill whenever the next
+> minute's candle *traded through* the order price — Kalshi's 1-minute
+> candle width on `KXBTC15M` (median 12¢, mean 14.5¢) made that nearly
+> always true, without ever checking that a real counterparty traded the
+> full size at that price against *this* order. That rule is kept only as
+> `--fill-mode candles` for comparison; the web panel's caveat text
+> (`templates/simulator.html`) still describes the historical rule.
 
 (The simulator replays the exported ledger's real recorded outcomes under
 counterfactual bankroll/Kelly parameters — it is a backtest of history you
 already have, not a forecast. Sizing uses the same `kelly_contracts` formula
 and the daemon's `max_contracts` cap, but assumes every historical fill was
-available at the simulated size — real book depth (and the replay's
-10%-of-volume fill cap) would constrain large stakes further.)
+available at the simulated size — real book depth (and prints mode's
+participation cap) would constrain large stakes further.)
 
 ## Live stack (demo-proven)
 
@@ -707,7 +813,24 @@ control that's a true full stop with no continuation at all is
   out to be a genuine property of Kalshi's 1-minute candle width on this
   series (median 12¢) rather than a bug, but it also means replay's
   candle-fill rule can't measure real adverse selection — only live trade
-  prints can.
+  prints can. (Historical: candle-mode numbers, kept for the side-by-side
+  below.)
+- **Realistic-fills replay (2026-07-14, prints mode, real backfilled
+  trade prints, same window/model as the checkpoint — in-sample caveat
+  unchanged):** same 1,049 trades on both legs; fill rate 99.81% (candles)
+  vs 94.68% / 94.42% / 94.08% (prints @ participation 1.0 / 0.5 / 0.25);
+  P&L +$4,412.95 (candles) vs **+$3,222.25 / +$3,148.57 / +$2,865.27** —
+  participation caps fill *size*, not fill *events*, on a series printing
+  ~15–36K trades per 15-minute market, so the fill-rate "collapse" the
+  prints methodology was expected to show did not materialize; the P&L
+  haircut (-27% to -35%) is the real effect. Traded-subset Brier
+  (`brier_traded_model` vs `brier_traded_price`, n=1,049, n-weighted
+  across legs): 0.23616 vs 0.22957 (@1.0), 0.23575 vs 0.22933 (@0.5),
+  0.23606 vs 0.22990 (@0.25) — **model worse than its own entry prices in
+  every configuration**, so the restructured Track A fails its anti-luck
+  filter honestly. `uv run btc-edge gate --v2` verdict: **`overall:
+  false`** (track A: span <90d + traded-subset Brier; track B: sample
+  size + Brier). Full numbers: `.superpowers/sdd/task-4-rf-report.md`.
 - **Deployed anyway (controller/user decision, 2026-07-13):** paper only,
   no real money; Track B's live print-based fill engine is specifically the
   honest test replay's fill model can't provide; **the live-money gate

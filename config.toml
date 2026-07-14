@@ -37,6 +37,12 @@ max_daily_loss_cents = 5000
 # a clear FAIL (the 5s-era numbers, -$6,851.47, are preserved in task-13's report).
 entry_delay_s = 75
 execution = "maker"
+# replay_print_participation: fraction (0, 1] of eligible printed volume a
+# replayed resting order may claim per fill check. Historical queue position is
+# unknowable; 1.0 (claim every eligible print) is optimistic. Replay-only --
+# the live daemon always uses 1.0 (fills.print_fill's default). Values outside
+# (0, 1] FAIL LOUDLY at startup. Default shown; uncomment to change:
+#   replay_print_participation = 0.5
 
 [gate]
 passed = false

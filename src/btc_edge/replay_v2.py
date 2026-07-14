@@ -47,8 +47,6 @@ def run_maker_replay(conn, model, stats: dict, cfg: Config, price_source="binanc
         position = None  # (side, price_cents, filled_contracts) once any order fills
         scored = False
         next_id = 1
-        # For prints mode, track accumulated fills per order side
-        already_filled_by_side: dict[str, int] = {}
         for m in range(1, 14):
             minute_ts = open_ts + m * 60
             feats = dataset_v2.sample_features(conn, stats, mkt, minute_ts, price_source)
@@ -109,11 +107,16 @@ def run_maker_replay(conn, model, stats: dict, cfg: Config, price_source="binanc
                         next_minute_ts = fill_candle_ts
                         window_end = min(next_minute_ts, mkt["close_ts"] - 120)
                         window_prints = [p for p in market_prints if minute_ts < p["ts"] <= window_end]
-                        already_filled = already_filled_by_side.get(side, 0)
-                        filled = print_fill(order, window_prints, already_filled,
+                        # already_filled is intentionally a literal 0: replay does
+                        # NOT accumulate partial fills across minute steps, because
+                        # the live quoter cancels ALL resting orders at the first
+                        # tick after any fill creates a position (see
+                        # quoter.desired_orders' has_position branch) -- a partially
+                        # filled order's remainder never survives more than ~30s
+                        # live. First-fill-wins here mirrors that, at minute
+                        # granularity instead of 30s.
+                        filled = print_fill(order, window_prints, 0,
                                            participation=cfg.replay_print_participation)
-                        if filled > 0:
-                            already_filled_by_side[side] = already_filled + filled
                     else:  # fill_mode == "candles"
                         nxt = conn.execute(
                             "SELECT * FROM kalshi_candles WHERE ticker=? AND ts=?",

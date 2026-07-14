@@ -5,6 +5,15 @@ import json
 import time
 from .config import load_config
 
+def _participation_arg(value: str) -> float:
+    """argparse type fn: participation must be in (0, 1] -- an out-of-range
+    value (e.g. 5.0) would silently scale replay fills 5x."""
+    f = float(value)
+    if not 0 < f <= 1:
+        raise argparse.ArgumentTypeError(
+            f"participation must be in (0, 1], got {value}")
+    return f
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="btc-edge")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -35,8 +44,9 @@ def main(argv=None):
     rv2.add_argument("--price-source", default="binance", help="candles source (default: binance)")
     rv2.add_argument("--fill-mode", default="prints", choices=["prints", "candles"],
                     help="fill evaluation mode: prints (default) or candles")
-    rv2.add_argument("--participation", type=float, default=None,
-                    help="participation fraction for prints mode (default: cfg.replay_print_participation)")
+    rv2.add_argument("--participation", type=_participation_arg, default=None,
+                    help="participation fraction in (0, 1] for prints mode "
+                         "(default: cfg.replay_print_participation)")
     sub.add_parser("report")
     gp = sub.add_parser("gate")
     gp.add_argument("--models-dir",

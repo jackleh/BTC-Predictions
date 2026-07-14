@@ -77,6 +77,18 @@ def test_run_passes_config_flag_path_to_load_config(monkeypatch):
     assert seen["cfg"] == "CFG"
 
 
+def test_replay_v2_participation_flag_rejects_out_of_range(capsys):
+    """--participation outside (0, 1] must error cleanly at argparse time
+    (exit 2), never reaching the replay with a silent 5x fill multiplier."""
+    for bad in ("0.0", "5.0", "-0.5"):
+        try:
+            cli.main(["replay-v2", "--participation", bad])
+            assert False, "expected SystemExit"
+        except SystemExit as e:
+            assert e.code == 2
+    assert "participation" in capsys.readouterr().err
+
+
 def test_run_without_config_flag_uses_default(monkeypatch):
     """No `--config` given -> load_config() gets no path arg (None), i.e.
     the existing default-`config.toml`-in-cwd behavior is unchanged."""

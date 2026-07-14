@@ -1,3 +1,4 @@
+import httpx
 from btc_edge import backfill, store
 
 class PrintsKC:
@@ -44,3 +45,54 @@ def test_backfill_idempotent_skips_markets_with_prints(tmp_path):
     assert inserted2 == 0
     # M1 skipped without any API call; only M2 (still empty) re-attempted
     assert [c for c in kc.calls[calls_before:] if c[0] == "M1"] == []
+
+def test_backfill_scopes_to_series(tmp_path):
+    conn = _seed(tmp_path)
+    # settled market in a DIFFERENT series; earliest close_ts so an unscoped
+    # query would attempt it first (PrintsKC has no pages for it -> KeyError)
+    store.upsert_kalshi_market(conn, ticker="MX", series="OTHER", open_ts=100,
+        close_ts=1000, strike=100.0, result="no", raw_json="{}")
+    kc = PrintsKC()
+    done, inserted, empty = backfill.backfill_prints_history(kc, conn, "S")
+    # MX never fetched and counted in no counter: totals identical to the S-only run
+    assert [c for c in kc.calls if c[0] == "MX"] == []
+    assert (done, inserted, empty) == (1, 2, 1)
+    assert conn.execute("SELECT COUNT(*) c FROM trade_prints WHERE ticker='MX'") \
+        .fetchone()["c"] == 0
+
+class FailMidM1KC:
+    """M1 page 1 succeeds, M1 page 2 raises HTTP 500; M2 serves one full page."""
+    def __init__(self):
+        self.calls = []
+        self.pages = {
+            ("M1", None): {"trades": [
+                {"trade_id": "t1", "ticker": "M1", "created_time": 1000,
+                 "yes_price_dollars": "0.47", "count_fp": "5", "taker_side": "no"}],
+                "cursor": "c1"},
+            ("M2", None): {"trades": [
+                {"trade_id": "t3", "ticker": "M2", "created_time": 2500,
+                 "yes_price_dollars": "0.52", "count_fp": "2", "taker_side": "yes"}],
+                "cursor": ""},
+        }
+    def get_trades(self, ticker, min_ts=None, cursor=None, limit=100):
+        self.calls.append((ticker, cursor))
+        if (ticker, cursor) == ("M1", "c1"):
+            req = httpx.Request("GET", "https://api.test/markets/trades")
+            resp = httpx.Response(500, request=req)
+            raise httpx.HTTPStatusError("server error", request=req, response=resp)
+        return self.pages[(ticker, cursor)]
+
+def test_backfill_midmarket_failure_contained(tmp_path):
+    conn = _seed(tmp_path)
+    kc = FailMidM1KC()
+    done, inserted, empty = backfill.backfill_prints_history(kc, conn, "S")
+    # M1's partial page rolled back; M1 counted as not-covered-this-run
+    assert conn.execute("SELECT COUNT(*) c FROM trade_prints WHERE ticker='M1'") \
+        .fetchone()["c"] == 0
+    # M2 unaffected: fully inserted despite M1's mid-pagination failure
+    rows = conn.execute("SELECT trade_id FROM trade_prints WHERE ticker='M2'").fetchall()
+    assert [r["trade_id"] for r in rows] == ["t3"]
+    assert (done, inserted, empty) == (1, 1, 1)
+    # second run: M1 has no rows, so it is re-attempted (not falsely "done")
+    backfill.backfill_prints_history(kc, conn, "S")
+    assert ("M1", None) in kc.calls[3:]

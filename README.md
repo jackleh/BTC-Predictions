@@ -997,3 +997,183 @@ recorded as an edge-lab entry
 (both `baseline/` and `flow/`) are pinned evaluation artifacts only —
 `train`/`train-v2` refuse to write into that directory.
 
+## Deviation shrinkage (2026-07-14)
+
+**Goal:** the flow-features round above showed extra features didn't add
+signal on this holdout. This round asks a different question: instead of
+adding inputs, can we *right-size how much we trust the model's existing
+disagreement with the market*? For every prediction the model already
+disagrees with `market_mid` by some amount `d = p_hat - market_mid`; the
+question is whether that raw `d` should be taken at face value, shrunk
+toward zero, or (in principle) amplified, and by how much depending on
+the size of `d` itself.
+
+**Mechanism:** fit an isotonic (monotone) regression mapping the model's
+raw disagreement `d = p_hat - market_mid` to the *actual* residual
+`y - market_mid` observed on held-out data (`src/btc_edge/shrink.py`,
+`fit_deviation_map`). The map is anchored so `map(0) = 0` exactly — a
+prediction that agrees with the market is never nudged away from it —
+and extrapolates flat beyond the observed deviation range (no
+unconstrained behavior on `d` values larger than anything seen in
+training). At serve time (`model.predict_p_up`, gated on `shrink.json`
+being present), the model's raw `p_hat` is replaced by `market_mid +
+map(d)`, clipped to `[0.01, 0.99]`.
+
+**OOF-purity rule:** the map is fit *only* on out-of-fold rows — the
+walk-forward loop's validation-fold predictions, which the model never
+saw during its own fitting or calibration. The final isotonic
+calibrator's own validation rows are excluded from the fit set, because
+a residual measured on data the calibrator was tuned against would look
+artificially trustworthy and understate the shrinkage actually needed at
+serve time. This is enforced structurally (`train(..., oof_out=)` only
+captures fold-loop `va` rows, which are disjoint from the final
+calibrator's rows by construction of walk-forward non-overlap) and by a
+CLI floor: `train-shrunk` exits before fitting if fewer than 1,000 OOF
+rows are available.
+
+**Pinned run, controlled pair:** `PIN_TS=1782431100`, same as the
+flow-features round. `train-shrunk` trains a fresh model on
+`build_v2(..., max_close_ts=PIN_TS)` — same dataset build, same
+walk-forward `train_days=30, val_days=7` — as `models/holdout/baseline`,
+then asserts its `train_end_ts` and `feature_names` match
+`models/holdout/baseline/meta.json` exactly before writing anything,
+refusing to pair a shrink map with a different underlying model
+(controlled pair). This run: `train_end_ts=1781826300` (== baseline),
+18 features — `train-shrunk` printed `controlled pair OK:
+train_end_ts=1781826300 == baseline`.
+
+**Frozen criteria (spec 2026-07-14 deviation-shrinkage §4, printed
+verbatim by `holdout-eval`):** PASS requires **all three**: (a) shrunk
+`brier_traded_model` < shrunk `brier_traded_price` (beats its own entry
+prices), (b) shrunk `brier_traded_model` < the **same-run** baseline's
+`brier_traded_model` (the baseline reevaluated inside this same
+`holdout-eval` invocation — the same frozen round-1 artifact
+(`v202607142053`), never retrained, given a fresh same-run replay — not
+the round-1 published number, which may drift as the holdout window
+grows daily), (c) `n_traded >= 200` (a
+trade-count floor so a PASS can't be won on a handful of lucky trades).
+If (a) and (b) hold but (c) doesn't, the verdict is **INCONCLUSIVE**
+(exit 2) — not a rollout trigger either way. Any other combination is
+**FAIL** (exit 1). `holdout-eval` runs once — no rerun-until-green.
+
+**Results (`train-shrunk` then `holdout-eval`, single run, 2026-07-14):**
+
+Pinned dataset: `n=62267` rows (identical build to the flow-features
+round — `max_close_ts=PIN_TS`). Model version `v202607142217`,
+`train_end_ts=1781826300`. OOF capture: `n_oof=8508` rows (well above
+the 1,000-row floor).
+
+**The shrink map itself** (`models/holdout/shrunk/shrink.json`, 65
+isotonic knots fit on the 8,508 OOF `(d, resid)` pairs):
+- `x` (raw deviation `p_hat - market_mid`) range: `[-0.7738, +0.9175]`
+- `y` (mapped/trusted deviation) range: `[-0.8795, +0.9655]`
+- anchored: `map(0) = 0` exactly
+- flat extrapolation for any `d` outside the observed `x` range
+
+Sample points — what the map does with a raw disagreement `d` (how much
+of it survives into `market_mid + map(d)`):
+
+| raw deviation `d` | mapped/trusted deviation | fraction trusted |
+|---|---|---|
+| −0.10 | −0.0627 | 63% |
+| −0.05 | −0.0268 | 54% |
+| −0.02 | 0.0000 | 0% (dead zone) |
+| 0.00 | 0.0000 | — (anchor) |
+| +0.02 | +0.0272 | 136%\* |
+| +0.05 | +0.0272 | 54% |
+| +0.10 | +0.0604 | 60% |
+
+\*The `+0.02` point falls inside a flat isotonic step (knots at
+`d=0.01676` and `d=0.05214` both map to `+0.02717`), so its "fraction
+trusted" briefly exceeds 100% — a piecewise-constant-fit artifact, not a
+claim that 2-cent disagreements carry more signal than 5-cent ones; the
+map remains monotone non-decreasing in `d` throughout.
+
+There is a **dead zone** at `d ∈ [-0.038, +0.012]`: any raw disagreement
+in that band maps to exactly zero — whenever the model's own estimate is
+within roughly 1 to 4 cents of the market's, it defers to the market
+entirely. Outside the dead zone, the map keeps roughly half to two-thirds
+of the raw disagreement (54–63% at the ±0.05/±0.10 points above). Put
+plainly: this holdout's OOF data does not support trusting the model's
+full disagreement with the market — small disagreements are treated as
+noise, and even large ones are only followed about halfway.
+
+**Skipped diagnostic (disclosed):** the task brief also called for
+per-regime OOF diagnostics — mean `|d|` and the mean `resid/d` slope by
+`minutes_left` tercile (informational, not a criterion). These were
+never computed during the pinned run, and `train-shrunk` persists only
+the fitted knots (`shrink.json`), not the raw 8,508 OOF `(d, resid,
+minutes_left)` triples — so for **this** pinned run they are
+**permanently unrecoverable**: regenerating them would require rerunning
+`train-shrunk`, which would violate the single-run discipline this
+verdict rests on. Follow-up for any future round: `train-shrunk` should
+persist the OOF triples (e.g. an `oof.npz` alongside `shrink.json`) so
+per-regime diagnostics can be computed after the fact without touching
+the run.
+
+**Full table (baseline + shrunk, same run, plus prior-round references
+for context):**
+
+| model | n_traded | fill rate | P&L | brier_traded_model | brier_traded_price |
+|---|---|---|---|---|---|
+| baseline (this run, 18 feat) | 480 | 94.67% | +$1,517.11 | 0.23391 | 0.22632 |
+| shrunk (18 feat + shrink.json) | 480 | 94.49% | +$1,636.20 | 0.22349 | 0.22596 |
+| *round-1 baseline reference (published, same PIN_TS)* | 480 | 94.67% | +$1,517.11 | 0.23391 | 0.22632 |
+| *incumbent reference (deployed v2 gate replay, n=1,049)* | — | — | +$3,148.57 | 0.23575 | 0.22933 |
+
+This run's same-run baseline landed bit-identical to the round-1
+published baseline. That is *replay* determinism, not training-pipeline
+stability: `holdout-eval` never retrains anything — it loads the
+unchanged round-1 baseline artifact (`models/holdout/baseline`,
+`v202607142053`) and re-replays it, so bit-identical numbers mean only
+that the same frozen model file met the same frozen evaluation window
+(no new evaluable markets entered the holdout between the two runs).
+The comparison is still a fresh same-run replay, not a stale published
+number. On trade composition: both models trade the identical 480-market
+set (0 markets swapped in or out — the identical count is a
+fill-saturation ceiling, both models filling 100% of the 480
+price-data-covered holdout markets, not evidence of map inertness), but
+the shrunk model flips the traded *side* on 15/480 markets and changes
+the fill price on 45/480 — direct evidence the map alters real trading
+behavior, not just the scoring of otherwise-identical trades.
+
+**Criteria:**
+- (a) shrunk beats entry prices: **True** (0.22349 < 0.22596)
+- (b) shrunk beats same-run baseline: **True** (0.22349 < 0.23391)
+- (c) n_traded >= 200: **True** (n=480)
+
+**VERDICT: PASS** (exit 0). The shrinkage map improves the traded Brier
+score against both the market's own entry prices and the same-run
+baseline replay (the frozen round-1 artifact, freshly re-replayed), on
+480 held-out trades — clear of the 200-trade floor, so there is no
+INCONCLUSIVE ambiguity. P&L also improved (+$1,636.20 vs +$1,517.11)
+though P&L is contextual, not a criterion. Caveats: this is a single
+holdout window (one pinned split, one contiguous post-PIN_TS period —
+no cross-window replication yet), and the rollout target is the paper
+daemon only — no live capital rides on this verdict.
+
+**Next step per rollout policy (frozen, SHRINKAGE BUILD ledger, PASS
+branch):** deploy — copy the `models/holdout/shrunk` artifacts
+(including `shrink.json`) to `models/v2` and restart the daemon during a
+quiet zone (no open positions). This is a controller/user-owned
+operation, not automated by this task — Task 4 delivers the verdict and
+documentation only. `models/holdout/` (including `shrunk/`) remains a
+pinned evaluation artifact directory only; `train`/`train-v2` refuse to
+write into it.
+
+Deployment procedure notes (final-review conditions): back up the
+incumbent `models/v2/` first, and any ROLLBACK must also `rm
+models/v2/shrink.json` — `model.load` applies whatever shrink.json is
+present, so restoring the incumbent's three files without deleting the
+map silently pairs the old model with the new shrinkage. Before
+restarting, verify all FOUR files landed (model.json, calib.joblib,
+meta.json, shrink.json): a partial copy serves the new model UNSHRUNK
+with no error, because shrink.json absence is by design a silent no-op.
+After restart, confirm new predictions rows carry
+`model_version=v202607142217`. Post-deploy, `gate --v2` and
+`export-ledger` inherit shrinkage automatically via `model.load`, and
+the deployed `train_end_ts` moves to 1781826300 (2026-06-18, ~7 days
+earlier than the incumbent's) — the gate replay window widens
+accordingly and prior published gate numbers stop being directly
+comparable.
+

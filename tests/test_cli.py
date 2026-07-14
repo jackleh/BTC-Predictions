@@ -1,4 +1,5 @@
 import dataclasses
+import os
 
 import pytest
 
@@ -283,6 +284,11 @@ def test_holdout_eval_verdict_both_criteria_pass(tmp_path, monkeypatch, capsys):
     from btc_edge import model as model_mod, movestats, replay_v2
     from btc_edge.replay import ReplayResult
 
+    # cwd isolation: the repo cwd now contains a real models/holdout/shrunk
+    # artifact (sanctioned T4 run), which would divert holdout-eval to the
+    # round-2 branch. This round-1 test needs the shrunk dir ABSENT; a tmp
+    # cwd provides that (loads/replays are mocked, so no other fs deps).
+    monkeypatch.chdir(tmp_path)
     db = str(tmp_path / "t.db")
     store.connect(db).close()
     cfg = dataclasses.replace(Config(), db_path=db, horizon_minutes=15,
@@ -352,6 +358,9 @@ def test_holdout_eval_verdict_fails_when_criterion_a_false(tmp_path, monkeypatch
     from btc_edge import model as model_mod, movestats, replay_v2
     from btc_edge.replay import ReplayResult
 
+    # cwd isolation: keep the repo's real models/holdout/shrunk (post-T4)
+    # from diverting this round-1 test to the round-2 branch.
+    monkeypatch.chdir(tmp_path)
     db = str(tmp_path / "t.db")
     store.connect(db).close()
     cfg = dataclasses.replace(Config(), db_path=db, horizon_minutes=15,
@@ -397,6 +406,9 @@ def test_holdout_eval_verdict_fails_when_brier_none_safe(tmp_path, monkeypatch, 
     from btc_edge import model as model_mod, movestats, replay_v2
     from btc_edge.replay import ReplayResult
 
+    # cwd isolation: keep the repo's real models/holdout/shrunk (post-T4)
+    # from diverting this round-1 test to the round-2 branch.
+    monkeypatch.chdir(tmp_path)
     db = str(tmp_path / "t.db")
     store.connect(db).close()
     cfg = dataclasses.replace(Config(), db_path=db, horizon_minutes=15)
@@ -433,3 +445,360 @@ def test_holdout_eval_verdict_fails_when_brier_none_safe(tmp_path, monkeypatch, 
     out = capsys.readouterr().out
     assert "(a) flow traded-brier beats entry prices: False" in out
     assert "VERDICT: FAIL" in out
+
+
+# ---------------------------------------------------------------------------
+# train-shrunk (Task 3, round 2: deviation-shrinkage pinned artifact)
+# ---------------------------------------------------------------------------
+
+def test_train_shrunk_happy_path_anchored_map_and_controlled_pair_ok(tmp_path, monkeypatch, capsys):
+    """`btc-edge train-shrunk` pins a dataset at --pin-end, trains via
+    model.train with oof_out capture, fits a deviation map from the OOF
+    (p_cal, mid, y) triples, saves it (shrink.save_map), then re-loads the
+    shrunk model and checks it against models/holdout/baseline/meta.json for
+    the controlled-pair invariant (same train_end_ts + feature_names). The
+    saved map must be anchored: map(0) == 0 exactly, per shrink.fit_deviation_map's
+    contract (it subtracts the fitted value at d=0 from every y so a zero
+    deviation never moves a prediction off mid)."""
+    import json
+    import numpy as np
+    from btc_edge import dataset_v2, model, movestats, shrink
+
+    monkeypatch.chdir(tmp_path)
+    db = str(tmp_path / "t.db")
+    store.connect(db).close()
+    cfg = dataclasses.replace(Config(), db_path=db)
+    monkeypatch.setattr(cli, "load_config", lambda: cfg)
+    monkeypatch.setattr(movestats, "load_stats", lambda p: {"buckets": {}})
+
+    # Baseline meta.json the controlled-pair check compares against -- the
+    # CLI reads this from a hardcoded relative path, hence the chdir above.
+    os.makedirs("models/holdout/baseline", exist_ok=True)
+    with open("models/holdout/baseline/meta.json", "w") as f:
+        json.dump({"train_end_ts": 1782000000,
+                   "feature_names": dataset_v2.V2_FEATURE_NAMES}, f)
+
+    n = 1500
+    rng = np.random.default_rng(0)
+    mid_col = dataset_v2.V2_FEATURE_NAMES.index("market_mid")
+    X = rng.normal(size=(n, len(dataset_v2.V2_FEATURE_NAMES)))
+    X[:, mid_col] = rng.uniform(0.05, 0.95, n)  # market_mid must be a valid prob
+    y = rng.integers(0, 2, n)
+    ts = np.arange(n, dtype=float)
+
+    def fake_build_v2(conn, stats, max_close_ts=None):
+        return X, y, ts, {}
+    monkeypatch.setattr(dataset_v2, "build_v2", fake_build_v2)
+
+    def fake_train(X_arg, y_arg, ts_arg, out_dir, feature_names=None,
+                   train_days=None, val_days=None, oof_out=None):
+        oof_out["idx"] = np.arange(n)
+        oof_out["p_cal"] = np.clip(X_arg[:, mid_col] + rng.normal(0, 0.05, n), 0.01, 0.99)
+        oof_out["final_va_idx"] = np.array([], dtype=int)
+        return "v-fake-shrunk"
+    monkeypatch.setattr(model, "train", fake_train)
+
+    saved = {}
+    def fake_save_map(art, models_dir):
+        saved["art"] = art
+        saved["dir"] = models_dir
+    monkeypatch.setattr(shrink, "save_map", fake_save_map)
+
+    class FakeShrunkModel:
+        train_end_ts = 1782000000
+        feature_names = dataset_v2.V2_FEATURE_NAMES
+    monkeypatch.setattr(model, "load", lambda d: FakeShrunkModel())
+
+    cli.main(["train-shrunk", "--pin-end", "1782431100", "--out", "models/holdout/shrunk"])
+
+    out = capsys.readouterr().out
+    assert "pinned dataset: n=1500 pin_end=1782431100" in out
+    assert "controlled pair OK: train_end_ts=1782000000" in out
+    assert "shrunk model v-fake-shrunk -> models/holdout/shrunk (n_oof=1500)" in out
+
+    assert saved["dir"] == "models/holdout/shrunk"
+    art = saved["art"]
+    assert np.interp(0.0, art["x"], art["y"]) == pytest.approx(0.0, abs=1e-9)
+    assert art["n_oof"] == 1500
+    assert art["pin_ts"] == 1782431100
+
+
+def test_train_shrunk_exits_on_controlled_pair_mismatch(tmp_path, monkeypatch, capsys):
+    """When the shrunk model's train_end_ts/feature_names don't match
+    models/holdout/baseline/meta.json, train-shrunk must exit non-zero with
+    a controlled-pair mismatch message rather than silently saving a map fit
+    against a differently-trained baseline."""
+    import json
+    import numpy as np
+    from btc_edge import dataset_v2, model, movestats, shrink
+
+    monkeypatch.chdir(tmp_path)
+    db = str(tmp_path / "t.db")
+    store.connect(db).close()
+    cfg = dataclasses.replace(Config(), db_path=db)
+    monkeypatch.setattr(cli, "load_config", lambda: cfg)
+    monkeypatch.setattr(movestats, "load_stats", lambda p: {"buckets": {}})
+
+    os.makedirs("models/holdout/baseline", exist_ok=True)
+    with open("models/holdout/baseline/meta.json", "w") as f:
+        json.dump({"train_end_ts": 999999,  # deliberately mismatched
+                   "feature_names": dataset_v2.V2_FEATURE_NAMES}, f)
+
+    n = 1500
+    rng = np.random.default_rng(1)
+    mid_col = dataset_v2.V2_FEATURE_NAMES.index("market_mid")
+    X = rng.normal(size=(n, len(dataset_v2.V2_FEATURE_NAMES)))
+    X[:, mid_col] = rng.uniform(0.05, 0.95, n)
+    y = rng.integers(0, 2, n)
+    ts = np.arange(n, dtype=float)
+
+    monkeypatch.setattr(dataset_v2, "build_v2",
+                        lambda conn, stats, max_close_ts=None: (X, y, ts, {}))
+
+    def fake_train(X_arg, y_arg, ts_arg, out_dir, feature_names=None,
+                   train_days=None, val_days=None, oof_out=None):
+        oof_out["idx"] = np.arange(n)
+        oof_out["p_cal"] = np.clip(X_arg[:, mid_col] + rng.normal(0, 0.05, n), 0.01, 0.99)
+        oof_out["final_va_idx"] = np.array([], dtype=int)
+        return "v-fake-shrunk"
+    monkeypatch.setattr(model, "train", fake_train)
+    monkeypatch.setattr(shrink, "save_map", lambda art, models_dir: None)
+
+    class FakeShrunkModel:
+        train_end_ts = 1782000000  # differs from baseline's 999999
+        feature_names = dataset_v2.V2_FEATURE_NAMES
+    monkeypatch.setattr(model, "load", lambda d: FakeShrunkModel())
+
+    with pytest.raises(SystemExit) as ei:
+        cli.main(["train-shrunk", "--pin-end", "1782431100", "--out", "models/holdout/shrunk"])
+    assert "controlled-pair mismatch" in str(ei.value.code)
+
+
+def test_train_shrunk_exits_on_insufficient_oof_rows(tmp_path, monkeypatch, capsys):
+    """When model.train's OOF capture yields fewer than 1000 rows, the
+    shrinkage fit would be unreliable -- train-shrunk must exit before
+    fitting or saving any map."""
+    import numpy as np
+    from btc_edge import dataset_v2, model, movestats, shrink
+
+    monkeypatch.chdir(tmp_path)
+    db = str(tmp_path / "t.db")
+    store.connect(db).close()
+    cfg = dataclasses.replace(Config(), db_path=db)
+    monkeypatch.setattr(cli, "load_config", lambda: cfg)
+    monkeypatch.setattr(movestats, "load_stats", lambda p: {"buckets": {}})
+
+    n = 1500
+    rng = np.random.default_rng(2)
+    X = rng.normal(size=(n, len(dataset_v2.V2_FEATURE_NAMES)))
+    y = rng.integers(0, 2, n)
+    ts = np.arange(n, dtype=float)
+    monkeypatch.setattr(dataset_v2, "build_v2",
+                        lambda conn, stats, max_close_ts=None: (X, y, ts, {}))
+
+    def fake_train(X_arg, y_arg, ts_arg, out_dir, feature_names=None,
+                   train_days=None, val_days=None, oof_out=None):
+        oof_out["idx"] = np.arange(500)  # < 1000
+        oof_out["p_cal"] = np.full(500, 0.5)
+        oof_out["final_va_idx"] = np.array([], dtype=int)
+        return "v-fake"
+    monkeypatch.setattr(model, "train", fake_train)
+
+    def fail_save_map(*a, **k):
+        raise AssertionError("save_map must not be called when OOF rows < 1000")
+    monkeypatch.setattr(shrink, "save_map", fail_save_map)
+
+    with pytest.raises(SystemExit) as ei:
+        cli.main(["train-shrunk", "--pin-end", "1782431100", "--out", "models/holdout/shrunk"])
+    assert "insufficient OOF rows" in str(ei.value.code)
+    assert "500" in str(ei.value.code)
+
+
+# ---------------------------------------------------------------------------
+# holdout-eval shrinkage verdict (Task 3, round 2)
+# ---------------------------------------------------------------------------
+
+def _holdout_eval_shrunk_setup(tmp_path, monkeypatch):
+    """Shared scaffolding for the three holdout-eval-with-shrunk-dir tests:
+    tmp cwd with models/holdout/shrunk present, tmp DB, and model_mod.load
+    faked to distinguish baseline vs shrunk by directory path."""
+    from btc_edge import model as model_mod, movestats
+
+    monkeypatch.chdir(tmp_path)
+    os.makedirs("models/holdout/shrunk", exist_ok=True)
+    db = str(tmp_path / "t.db")
+    store.connect(db).close()
+    cfg = dataclasses.replace(Config(), db_path=db, horizon_minutes=15,
+                              replay_print_participation=0.5)
+    monkeypatch.setattr(cli, "load_config", lambda: cfg)
+
+    class FakeModel:
+        def __init__(self, dir_path):
+            self.version = "test-v1"
+            self.train_end_ts = 0
+            self.feature_names = ["f1", "f2"]
+            self.dir_path = dir_path
+    monkeypatch.setattr(model_mod, "load", lambda d: FakeModel(d))
+    monkeypatch.setattr(movestats, "load_stats", lambda p: {"buckets": {}})
+    return cfg
+
+
+def test_holdout_eval_shrunk_verdict_pass_exit_0(tmp_path, monkeypatch, capsys):
+    """With models/holdout/shrunk present, holdout-eval evaluates baseline +
+    shrunk only (flow is skipped -- it was refuted by the round-1 verdict)
+    and prints the ROUND-2 verdict block. All three criteria true -> PASS,
+    exit 0."""
+    from btc_edge import replay_v2
+    from btc_edge.replay import ReplayResult
+
+    _holdout_eval_shrunk_setup(tmp_path, monkeypatch)
+
+    replay_calls = []
+    def fake_replay(conn, m, stats, cfg_arg, price_source="binance",
+                    collect=None, fill_mode="candles", min_close_ts=None):
+        replay_calls.append({"dir": m.dir_path, "fill_mode": fill_mode,
+                             "min_close_ts": min_close_ts})
+        r = ReplayResult()
+        r.fill_mode = fill_mode
+        r.orders_placed = 300
+        r.orders_filled = 250
+        r.pnl_cents = 9000
+        r.brier_traded_price = 0.22
+        if "shrunk" in m.dir_path:
+            r.n_traded = 250          # >= 200
+            r.brier_traded_model = 0.15  # beats price (0.22) and baseline (0.25)
+        else:
+            r.n_traded = 250
+            r.brier_traded_model = 0.25
+        return r
+    monkeypatch.setattr(replay_v2, "run_maker_replay", fake_replay)
+
+    with pytest.raises(SystemExit) as ei:
+        cli.main(["holdout-eval", "--pin-end", "1782431100"])
+    assert ei.value.code == 0
+
+    out = capsys.readouterr().out
+    assert len(replay_calls) == 2  # baseline + shrunk only, flow skipped
+    for call in replay_calls:
+        assert call["fill_mode"] == "prints"
+        assert call["min_close_ts"] == 1782431100 + 900
+    assert "flow: n_traded=" not in out  # flow evaluation disclosed as skipped
+    assert "skipping flow evaluation" in out
+    assert "PRE-REGISTERED CRITERIA (spec 2026-07-14 deviation-shrinkage §4):" in out
+    assert "(a) shrunk traded-brier beats entry prices: True" in out
+    assert "(b) shrunk traded-brier beats same-run baseline: True" in out
+    assert "(c) n_traded >= 200: True (n=250)" in out
+    assert "VERDICT: PASS" in out
+
+
+def test_holdout_eval_shrunk_verdict_inconclusive_exit_2(tmp_path, monkeypatch, capsys):
+    """a & b true but n_traded=150 (< 200 floor) -> INCONCLUSIVE, exit 2."""
+    from btc_edge import replay_v2
+    from btc_edge.replay import ReplayResult
+
+    _holdout_eval_shrunk_setup(tmp_path, monkeypatch)
+
+    def fake_replay(conn, m, stats, cfg_arg, price_source="binance",
+                    collect=None, fill_mode="candles", min_close_ts=None):
+        r = ReplayResult()
+        r.fill_mode = fill_mode
+        r.orders_placed = 200
+        r.orders_filled = 150
+        r.pnl_cents = 4000
+        r.brier_traded_price = 0.22
+        if "shrunk" in m.dir_path:
+            r.n_traded = 150  # below 200 floor
+            r.brier_traded_model = 0.15
+        else:
+            r.n_traded = 150
+            r.brier_traded_model = 0.25
+        return r
+    monkeypatch.setattr(replay_v2, "run_maker_replay", fake_replay)
+
+    with pytest.raises(SystemExit) as ei:
+        cli.main(["holdout-eval", "--pin-end", "1782431100"])
+    assert ei.value.code == 2
+
+    out = capsys.readouterr().out
+    assert "(a) shrunk traded-brier beats entry prices: True" in out
+    assert "(b) shrunk traded-brier beats same-run baseline: True" in out
+    assert "(c) n_traded >= 200: False (n=150)" in out
+    assert "VERDICT: INCONCLUSIVE (trade-count floor)" in out
+
+
+def test_holdout_eval_shrunk_verdict_fail_exit_1(tmp_path, monkeypatch, capsys):
+    """Criterion (a) false (shrunk traded-brier does not beat entry prices)
+    -> FAIL, exit 1, regardless of n_traded."""
+    from btc_edge import replay_v2
+    from btc_edge.replay import ReplayResult
+
+    _holdout_eval_shrunk_setup(tmp_path, monkeypatch)
+
+    def fake_replay(conn, m, stats, cfg_arg, price_source="binance",
+                    collect=None, fill_mode="candles", min_close_ts=None):
+        r = ReplayResult()
+        r.fill_mode = fill_mode
+        r.orders_placed = 300
+        r.orders_filled = 250
+        r.pnl_cents = 9000
+        r.brier_traded_price = 0.22
+        if "shrunk" in m.dir_path:
+            r.n_traded = 250
+            r.brier_traded_model = 0.30  # worse than price -> crit_a False
+        else:
+            r.n_traded = 250
+            r.brier_traded_model = 0.25
+        return r
+    monkeypatch.setattr(replay_v2, "run_maker_replay", fake_replay)
+
+    with pytest.raises(SystemExit) as ei:
+        cli.main(["holdout-eval", "--pin-end", "1782431100"])
+    assert ei.value.code == 1
+
+    out = capsys.readouterr().out
+    assert "(a) shrunk traded-brier beats entry prices: False" in out
+    assert "VERDICT: FAIL" in out
+
+
+def test_holdout_eval_shrunk_verdict_fail_when_crit_b_false_alone(tmp_path, monkeypatch, capsys):
+    """Pins crit_b into BOTH verdict gates: shrunk beats its entry prices
+    (a=True) and clears the trade floor (c=True) but does NOT beat the
+    same-run baseline (b=False) -> FAIL, exit 1. Kills two mutants the rest
+    of the suite misses: (1) PASS gate weakened to `crit_a and crit_c`
+    would wrongly PASS/exit 0 here; (2) INCONCLUSIVE gate weakened to
+    `if crit_a:` would wrongly exit 2 here. Beating the market but not the
+    same-run baseline means shrinkage added nothing over the plain model --
+    a refuted hypothesis, not a pass."""
+    from btc_edge import replay_v2
+    from btc_edge.replay import ReplayResult
+
+    _holdout_eval_shrunk_setup(tmp_path, monkeypatch)
+
+    def fake_replay(conn, m, stats, cfg_arg, price_source="binance",
+                    collect=None, fill_mode="candles", min_close_ts=None):
+        r = ReplayResult()
+        r.fill_mode = fill_mode
+        r.orders_placed = 300
+        r.orders_filled = 250
+        r.pnl_cents = 9000
+        r.brier_traded_price = 0.22
+        if "shrunk" in m.dir_path:
+            r.n_traded = 250             # c True (>= 200)
+            r.brier_traded_model = 0.20  # beats price 0.22 (a True) ...
+        else:
+            r.n_traded = 250
+            r.brier_traded_model = 0.15  # ... but NOT baseline 0.15 (b False)
+        return r
+    monkeypatch.setattr(replay_v2, "run_maker_replay", fake_replay)
+
+    with pytest.raises(SystemExit) as ei:
+        cli.main(["holdout-eval", "--pin-end", "1782431100"])
+    assert ei.value.code == 1
+
+    out = capsys.readouterr().out
+    assert "(a) shrunk traded-brier beats entry prices: True" in out
+    assert "(b) shrunk traded-brier beats same-run baseline: False" in out
+    assert "(c) n_traded >= 200: True (n=250)" in out
+    assert "VERDICT: FAIL" in out
+    assert "VERDICT: PASS" not in out
+    assert "INCONCLUSIVE" not in out

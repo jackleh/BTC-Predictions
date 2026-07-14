@@ -37,7 +37,7 @@ def _seed(tmp_path, result="yes", low2=46, high2=58):
 def test_collect_records_one_fill_with_expected_fields(tmp_path):
     conn = _seed(tmp_path, result="yes", low2=46)
     collected = []
-    r = replay_v2.run_maker_replay(conn, M2(0.55), STATS, Config(), collect=collected)
+    r = replay_v2.run_maker_replay(conn, M2(0.55), STATS, Config(), collect=collected, fill_mode="candles")
     # Same fill as test_replay_v2.test_maker_replay_fill_and_win: order rests at
     # minute 1 (p_hat=.55 -> yes@48c), minute 2's candle low=46<=48 triggers the fill.
     assert r.trades == 1 and r.orders_filled == 1
@@ -59,7 +59,7 @@ def test_collect_none_default_leaves_existing_behavior_untouched(tmp_path):
     # collect=None (the default, no argument passed) must produce the exact same
     # ReplayResult as the pre-existing (Task 9) call signature.
     conn = _seed(tmp_path, result="yes", low2=46)
-    r_default = replay_v2.run_maker_replay(conn, M2(0.55), STATS, Config())
+    r_default = replay_v2.run_maker_replay(conn, M2(0.55), STATS, Config(), fill_mode="candles")
     assert r_default.trades == 1 and r_default.orders_filled == 1
     assert r_default.pnl_cents == 1040
 
@@ -67,7 +67,7 @@ def test_collect_none_default_leaves_existing_behavior_untouched(tmp_path):
 def test_collect_no_fill_appends_nothing(tmp_path):
     conn = _seed(tmp_path, result="yes", low2=49, high2=51)  # never reaches 48
     collected = []
-    r = replay_v2.run_maker_replay(conn, M2(0.55), STATS, Config(), collect=collected)
+    r = replay_v2.run_maker_replay(conn, M2(0.55), STATS, Config(), collect=collected, fill_mode="candles")
     assert r.trades == 0
     assert collected == []
 
@@ -105,7 +105,7 @@ def test_ledger_endpoint_404_when_missing(tmp_path):
 # --- CLI export-ledger orchestration (legs merged, sorted by ts, "leg" tagged) ---
 
 def test_export_ledger_cli_merges_legs_sorted_by_ts(tmp_path, monkeypatch):
-    def fake_run_maker_replay(conn, model, stats, cfg, price_source="binance", collect=None):
+    def fake_run_maker_replay(conn, model, stats, cfg, price_source="binance", collect=None, fill_mode="prints"):
         if collect is not None:
             if price_source == "binance":
                 collect.append({"ts": 200, "ticker": "A", "minute": 2, "side": "yes",

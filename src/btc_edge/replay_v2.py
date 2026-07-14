@@ -9,15 +9,17 @@ import dataclasses
 import datetime as dt
 from . import dataset_v2
 from .config import Config
-from .fills import candle_fill
+from .fills import candle_fill, print_fill
 from .quoter import RestingOrder, desired_orders
 from .replay import ReplayResult
 from .store import Quote
 
 def run_maker_replay(conn, model, stats: dict, cfg: Config, price_source="binance",
-                     collect: list | None = None) -> ReplayResult:
+                     collect: list | None = None, fill_mode: str = "prints") -> ReplayResult:
     r = ReplayResult()
+    r.fill_mode = fill_mode
     sq_m, sq_k, n_scored = 0.0, 0.0, 0
+    sq_m_traded, sq_p_traded = 0.0, 0.0
     # Same no-leakage boundary as v1's replay (see replay.run_replay's
     # comment): a market whose close_ts == train_end_ts + horizon carries the
     # exact (feature, label) pair the model's isotonic calibrator was last
@@ -31,8 +33,19 @@ def run_maker_replay(conn, model, stats: dict, cfg: Config, price_source="binanc
     for mkt in markets:
         open_ts = mkt["close_ts"] - cfg.horizon_minutes * 60
         outcome_yes = mkt["result"] == "yes"
+
+        # For prints mode, pre-fetch all prints for this market and check emptiness
+        market_prints = None
+        if fill_mode == "prints":
+            market_prints = conn.execute(
+                "SELECT * FROM trade_prints WHERE ticker=? ORDER BY ts",
+                (mkt["ticker"],)).fetchall()
+            if not market_prints:
+                r.skipped["no_prints"] = r.skipped.get("no_prints", 0) + 1
+                continue
+
         open_orders: dict[str, RestingOrder] = {}
-        position = None  # (side, price_cents, filled_contracts) once any order fills
+        position = None  # (side, price_cents, filled_contracts, p_hat_at_fill) once any order fills
         scored = False
         next_id = 1
         for m in range(1, 14):
@@ -82,20 +95,42 @@ def run_maker_replay(conn, model, stats: dict, cfg: Config, price_source="binanc
             # let a minute-13 order fill on minute 14's candle, a fill the
             # live loop can never observe.
             fill_candle_ts = minute_ts + 60
-            nxt = (conn.execute(
-                "SELECT * FROM kalshi_candles WHERE ticker=? AND ts=?",
-                (mkt["ticker"], fill_candle_ts)).fetchone()
-                if fill_candle_ts <= mkt["close_ts"] - 120 else None)
-            if nxt is not None and open_orders:
+            can_fill = fill_candle_ts <= mkt["close_ts"] - 120
+
+            if can_fill and open_orders:
                 for side in ("yes", "no"):
                     order = open_orders.get(side)
                     if order is None:
                         continue
-                    filled = candle_fill(order, nxt["yes_low"], nxt["yes_high"],
-                                         nxt["volume"], cfg.replay_fill_volume_fraction)
+
+                    if fill_mode == "prints":
+                        # Filter prints for the window (minute_ts, min(next_minute_ts, close_ts-120)]
+                        next_minute_ts = fill_candle_ts
+                        window_end = min(next_minute_ts, mkt["close_ts"] - 120)
+                        window_prints = [p for p in market_prints if minute_ts < p["ts"] <= window_end]
+                        # already_filled is intentionally a literal 0: replay does
+                        # NOT accumulate partial fills across minute steps, because
+                        # the live quoter cancels ALL resting orders at the first
+                        # tick after any fill creates a position (see
+                        # quoter.desired_orders' has_position branch) -- a partially
+                        # filled order's remainder never survives more than ~30s
+                        # live. First-fill-wins here mirrors that, at minute
+                        # granularity instead of 30s.
+                        filled = print_fill(order, window_prints, 0,
+                                           participation=cfg.replay_print_participation)
+                    else:  # fill_mode == "candles"
+                        nxt = conn.execute(
+                            "SELECT * FROM kalshi_candles WHERE ticker=? AND ts=?",
+                            (mkt["ticker"], fill_candle_ts)).fetchone()
+                        if nxt is None:
+                            continue
+                        filled = candle_fill(order, nxt["yes_low"], nxt["yes_high"],
+                                             nxt["volume"], cfg.replay_fill_volume_fraction)
+
                     if filled > 0:
                         # First fill wins: one position per market.
-                        position = (side, order.price_cents, filled)
+                        # Include p_hat for traded-subset brier calculation.
+                        position = (side, order.price_cents, filled, p_hat)
                         r.orders_filled += 1
                         if collect is not None:
                             # p_hat/quote here are whatever the most recent minute
@@ -103,7 +138,7 @@ def run_maker_replay(conn, model, stats: dict, cfg: Config, price_source="binanc
                             # active when this order was last placed/repriced,
                             # even if that was an earlier minute than the fill.
                             collect.append({
-                                "ts": minute_ts + 60,
+                                "ts": fill_candle_ts,
                                 "ticker": mkt["ticker"],
                                 "minute": m + 1,
                                 "side": side,
@@ -122,7 +157,7 @@ def run_maker_replay(conn, model, stats: dict, cfg: Config, price_source="binanc
         if not scored:
             r.skipped["no_price_data"] = r.skipped.get("no_price_data", 0) + 1
         if position is not None:
-            side, price, qty = position
+            side, price, qty, p_hat = position
             won = (side == "yes") == outcome_yes
             pnl = qty * 100 - qty * price if won else -qty * price
             r.trades += 1
@@ -130,6 +165,18 @@ def run_maker_replay(conn, model, stats: dict, cfg: Config, price_source="binanc
             r.pnl_cents += pnl
             month = dt.datetime.fromtimestamp(mkt["close_ts"], dt.UTC).strftime("%Y-%m")
             r.monthly_pnl[month] = r.monthly_pnl.get(month, 0) + pnl
+            # Traded-subset Brier: p_side from the model, p_price from our
+            # entry price. p_hat is always YES-denominated, so the NO side
+            # takes 1-p_hat; price_cents is ALREADY denominated in our own
+            # traded side's terms ("NO at price_cents ⇔ YES at
+            # 100-price_cents" -- fills.py), so it is used as-is with no
+            # side flip, same reason the pnl line above is side-agnostic.
+            outcome = 1.0 if won else 0.0
+            p_side = p_hat if side == "yes" else 1 - p_hat
+            sq_m_traded += (p_side - outcome) ** 2
+            p_price = price / 100
+            sq_p_traded += (p_price - outcome) ** 2
+            r.n_traded += 1
         # Orders still open (zero fills) when this market's walk ends: what
         # they WOULD have earned, had they filled -- adverse-selection measure.
         # Orders cancelled mid-interval (repriced away before ever filling)
@@ -142,4 +189,7 @@ def run_maker_replay(conn, model, stats: dict, cfg: Config, price_source="binanc
     if n_scored:
         r.brier_model = sq_m / n_scored
         r.brier_market = sq_k / n_scored
+    if r.n_traded:
+        r.brier_traded_model = sq_m_traded / r.n_traded
+        r.brier_traded_price = sq_p_traded / r.n_traded
     return r

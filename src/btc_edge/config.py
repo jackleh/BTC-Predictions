@@ -39,6 +39,7 @@ class Config:
     quote_window_start_s: int = 60
     quote_window_end_s: int = 780
     replay_fill_volume_fraction: float = 0.10
+    replay_print_participation: float = 0.5
     snapshot_seconds: int = 20
     models_v2_dir: str = "models/v2"
 
@@ -78,6 +79,11 @@ def load_config(path: str | None = None) -> Config:
         raise ValueError(f"unknown mode {cfg.mode!r}")
     if cfg.execution not in ("maker", "taker"):
         raise ValueError(f"unknown execution {cfg.execution!r}")
+    if not 0 < cfg.replay_print_participation <= 1:
+        # Out-of-range participation (e.g. 5.0) would silently scale replay
+        # fills 5x, corrupting every gate/replay number downstream.
+        raise ValueError(
+            f"replay_print_participation must be in (0, 1], got {cfg.replay_print_participation}")
     if cfg.mode == "live" and cfg.execution == "taker":
         # The live rails wire only the maker/quote-loop path: run_cycle's v1
         # taker entry is suppressed in maker mode (maker_mode_no_exec), and

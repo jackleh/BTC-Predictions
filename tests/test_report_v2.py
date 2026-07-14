@@ -1,6 +1,21 @@
 import pytest
 from btc_edge import report, store
 
+def _paper(days=15, settled=10, pnl_cents=100, brier_model=0.10, brier_market=0.20):
+    """Helper to create a paper summary dict for gate testing."""
+    return {
+        "days": days,
+        "settled": settled,
+        "wins": 5,
+        "pnl_cents": pnl_cents,
+        "brier_model": brier_model,
+        "brier_market": brier_market,
+        "gaps": 0,
+        "daily": [],
+        "mkt_score_fallbacks": 0,
+        "off_book_settled": 0,
+    }
+
 def test_fill_quality_counts(tmp_path):
     conn = store.connect(str(tmp_path / "t.db"))
     a = store.insert_paper_order(conn, prediction_id=1, ticker="M", side="yes",
@@ -166,3 +181,27 @@ def test_model_record_summary_empty(tmp_path):
     conn = store.connect(str(tmp_path / "t.db"))
     s = report.model_record_summary(conn)
     assert s["settled"] == 0 and s["brier_model"] is None
+
+def test_gate_track_a_uses_traded_subset_brier():
+    from btc_edge import report
+    from btc_edge.replay_v2 import ReplayResult
+    r = ReplayResult()
+    r.fill_mode = "prints"  # Mark as v2 replay
+    r.pnl_cents = 1000
+    r.first_close_ts, r.last_close_ts = 0, 91 * 86400
+    r.monthly_pnl = {"2026-05": 500, "2026-06": 500}
+    r.n_traded, r.brier_traded_model, r.brier_traded_price = 200, 0.20, 0.22
+    r.brier_model, r.brier_market = 0.30, 0.20   # all-quoted WORSE: must not matter now
+    g = report.evaluate_gate(_paper(days=15, settled=310), r)
+    assert g["track_a_pass"] is True
+
+def test_gate_track_a_fails_without_trades():
+    from btc_edge import report
+    from btc_edge.replay_v2 import ReplayResult
+    r = ReplayResult()
+    r.fill_mode = "prints"  # Mark as v2 replay
+    r.pnl_cents = 1000
+    r.first_close_ts, r.last_close_ts = 0, 91 * 86400
+    g = report.evaluate_gate(_paper(), r)
+    assert g["track_a_pass"] is False
+    assert any("traded-subset" in s for s in g["reasons"])

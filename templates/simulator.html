@@ -242,19 +242,18 @@
         <p class="label">Read before you trust this number</p>
         <ul>
             <li>
-                <strong>Candle-fill optimism</strong>
-                Digging into <em>why</em> the fill rate was so high (99.8%, essentially zero
-                counterfactual P&amp;L left on the table by unfilled orders) showed this isn't
-                a logic bug: Kalshi's 1-minute candle width on <code>KXBTC15M</code> has a
-                median of 12&cent; (mean 14.5&cent;) on a genuinely volatile underlying, so a
-                maker order resting 1&cent; inside the touch is very likely triggered by
-                <em>some</em> trade within the next minute — but replay's candle-fill rule only
-                checks whether price <em>traded through</em> the order, not whether a real
-                counterparty was willing to trade the <em>full size</em> at that exact price
-                against <em>this</em> order specifically. In other words:
-                <strong>replay's pessimistic-by-construction fill rule is still too generous to
-                measure real adverse selection</strong> — the honest test needs Kalshi's actual
-                trade prints, which only exist once orders are genuinely resting live.
+                <strong>Which fill rule produced this ledger?</strong>
+                <code>export-ledger</code> now generates <em>print-based</em> fills: a replayed
+                resting order fills only against real historical trade prints at or through its
+                price, scaled by <code>replay_print_participation</code> (default 0.5 — claim at
+                most half the eligible printed volume; queue position is unknowable). Ledgers
+                exported <em>before 2026-07-14</em> — including the one shipped with the V2
+                release — were <strong>candle-mode: optimistic</strong> (fill whenever the next
+                minute's candle traded through the price; the 99.8%-fill-rate, +$4,412.95
+                checkpoint numbers). The realistic prints-mode replay of the same window is
+                <strong>+$3,148.57 at the 0.5 default</strong> — same 1,049 trades, smaller
+                honest sizes. If this page's totals look like the checkpoint's, the ledger is
+                candle-era: regenerate with <code>uv run btc-edge export-ledger</code>.
             </li>
             <li>
                 <strong>Past &ne; promise</strong>
@@ -262,8 +261,8 @@
                 parameters you control — it is a backtest, not a forecast. Past performance does
                 not indicate future results. Sizing uses the same <code>kelly_contracts</code>
                 formula and the daemon's <code>max_contracts</code> cap, but assumes every
-                historical fill was available at the simulated size — real book depth (and the
-                replay's 10%-of-volume fill cap) would constrain large stakes further.
+                historical fill was available at the simulated size — real book depth (and
+                prints mode's participation cap) would constrain large stakes further.
             </li>
             <li>
                 <strong>Checkpoint verdict: formal NO-GO</strong>

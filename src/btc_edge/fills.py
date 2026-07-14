@@ -6,16 +6,18 @@ Pure module, no I/O.
 from .quoter import RestingOrder
 
 
-def print_fill(order: RestingOrder, prints: list, already_filled: int) -> int:
+def print_fill(order: RestingOrder, prints: list, already_filled: int, participation: float = 1.0) -> int:
     """Compute newly filled contracts from a list of trade prints.
 
     Implements stateless correctness: repeated calls over a growing prints window
-    never double-count. Returns max(0, min(eligible_total, order.contracts) - already_filled).
+    never double-count. Returns max(0, min(scaled, order.contracts) - already_filled),
+    where scaled = int(eligible_total * participation).
 
     Args:
         order: RestingOrder with side ("yes"/"no"), price_cents, and contracts.
         prints: List of print rows (dicts with ts, yes_price, count, taker_side).
         already_filled: Number of contracts already filled (prevents double-counting).
+        participation: Fraction of eligible volume to participate in (default 1.0).
 
     Returns:
         Number of contracts newly filled by this call.
@@ -46,8 +48,9 @@ def print_fill(order: RestingOrder, prints: list, already_filled: int) -> int:
             if taker_side == "yes" and yes_price >= 100 - order.price_cents:
                 eligible_total += count
 
-    # Cap at order.contracts and subtract already_filled
-    return max(0, min(eligible_total, order.contracts) - already_filled)
+    # Scale by participation, cap at order.contracts, and subtract already_filled
+    scaled = int(eligible_total * participation)
+    return max(0, min(scaled, order.contracts) - already_filled)
 
 
 def candle_fill(

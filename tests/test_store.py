@@ -30,3 +30,30 @@ def test_state_and_gaps(tmp_path):
     assert store.get_state(conn, "last_mark") == "1800"
     store.insert_gap(conn, 900)
     store.insert_gap(conn, 900)  # idempotent
+
+def test_trade_prints_index_exists_on_fresh_db(tmp_path):
+    conn = _conn(tmp_path)
+    result = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_trade_prints_ticker_ts'"
+    ).fetchone()
+    assert result is not None, "idx_trade_prints_ticker_ts index should exist"
+
+def test_trade_prints_index_recreated_on_migration(tmp_path):
+    db_path = str(tmp_path / "t.db")
+    # Create DB with schema
+    conn = store.connect(db_path)
+    # Verify index exists
+    result = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_trade_prints_ticker_ts'"
+    ).fetchone()
+    assert result is not None
+    # Drop the index
+    conn.execute("DROP INDEX idx_trade_prints_ticker_ts")
+    conn.commit()
+    conn.close()
+    # Reopen via store.connect - should recreate the index
+    conn = store.connect(db_path)
+    result = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_trade_prints_ticker_ts'"
+    ).fetchone()
+    assert result is not None, "idx_trade_prints_ticker_ts index should be recreated on reconnect"

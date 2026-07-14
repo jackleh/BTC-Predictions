@@ -2,12 +2,15 @@ import csv
 import datetime as _dt
 import io
 import json as _json
+import logging
 import time as _time
 import zipfile
 import httpx
 from . import store
-from .kalshi import _dollars_to_cents
+from .kalshi import _dollars_to_cents, parse_print as kalshi_parse_print
 from .store import Candle
+
+log = logging.getLogger("btc_edge")
 
 _URL = "https://data.binance.vision/data/spot/monthly/klines/BTCUSDT/1m/BTCUSDT-1m-{m}.zip"
 
@@ -177,3 +180,60 @@ def refresh_kalshi_candles(kc, conn, series: str) -> int:
     # function's comment and README's ops note.
     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     return n
+
+def backfill_prints_history(kc, conn, series: str,
+                            max_pages_per_market: int = 200) -> tuple[int, int, int]:
+    """Backfill real trade prints for every settled market (idempotent).
+
+    Markets that already have >=1 print row are skipped without an API call;
+    markets the API returns zero prints for (retention gap) are counted and
+    re-attempted on the next run -- same accepted pattern as the candle
+    refresh's zero-volume tickers.
+    """
+    markets_done = prints_inserted = markets_empty = 0
+    rows = conn.execute(
+        "SELECT ticker FROM kalshi_markets WHERE series=? AND result IN ('yes','no') "
+        "ORDER BY close_ts", (series,)).fetchall()
+    for r in rows:
+        ticker = r["ticker"]
+        if conn.execute("SELECT 1 FROM trade_prints WHERE ticker=? LIMIT 1",
+                        (ticker,)).fetchone():
+            continue
+        inserted_here = 0
+        cursor = None
+        try:
+            for _ in range(max_pages_per_market):
+                page = _with_retry(kc.get_trades, ticker, cursor=cursor, limit=1000)
+                parsed = [kalshi_parse_print(t) for t in page.get("trades", [])]
+                if parsed:
+                    inserted_here += store.insert_trade_prints(conn, parsed)
+                cursor = page.get("cursor") or None
+                if not cursor:
+                    break
+        except httpx.HTTPError as e:
+            # Per-market failure containment: earlier pages for this market are
+            # already committed (insert_trade_prints commits per page). Leaving
+            # them in place would make the next run's >=1-row idempotency check
+            # permanently treat this market as done with pages missing, so
+            # delete the partial rows and count the market as not-covered --
+            # it re-enters the query next run, same retry-next-run semantics
+            # as the retention-gap (zero-print) markets. HTTPError (not just
+            # HTTPStatusError) so TransportError subclasses -- ReadTimeout,
+            # ConnectError, RemoteProtocolError -- are contained too; those
+            # carry no .response, hence the None-safe status extraction.
+            resp = getattr(e, "response", None)
+            reason = f"HTTP {resp.status_code}" if resp is not None else type(e).__name__
+            conn.execute("DELETE FROM trade_prints WHERE ticker=?", (ticker,))
+            conn.commit()
+            log.warning("prints backfill: %s on %s mid-pagination; "
+                        "partial prints rolled back, market retried next run",
+                        reason, ticker)
+            markets_empty += 1
+            continue
+        if inserted_here:
+            markets_done += 1
+            prints_inserted += inserted_here
+        else:
+            markets_empty += 1
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    return markets_done, prints_inserted, markets_empty

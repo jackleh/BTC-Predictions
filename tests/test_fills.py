@@ -52,3 +52,11 @@ def test_candle_fill_rules():
     assert candle_fill(N, 46, 61, 200, 0.10) == 8    # high ≥ 60, cap contracts
     assert candle_fill(N, 46, 59, 200, 0.10) == 0
     assert candle_fill(Y, None, None, 200, 0.10) == 0
+
+def test_print_fill_participation_scales_eligible_before_cap():
+    prints = [_p(47, 10, "no"), _p(46, 10, "no")]   # eligible 20
+    assert print_fill(Y, prints, 0) == 10                      # cap by contracts (10)
+    assert print_fill(Y, prints, 0, participation=0.5) == 10   # 20*0.5=10 -> 10
+    assert print_fill(Y, prints, 0, participation=0.25) == 5   # 20*0.25=5
+    assert print_fill(Y, prints, 3, participation=0.25) == 2   # 5-3
+    assert print_fill(Y, prints, 0, participation=0.0) == 0

@@ -52,6 +52,9 @@ CREATE TABLE IF NOT EXISTS paper_orders(
 CREATE TABLE IF NOT EXISTS trade_prints(
   trade_id TEXT PRIMARY KEY, ticker TEXT NOT NULL, ts INTEGER NOT NULL,
   yes_price INTEGER NOT NULL, count INTEGER NOT NULL, taker_side TEXT);
+CREATE INDEX IF NOT EXISTS idx_trade_prints_ticker_ts ON trade_prints(ticker, ts);
+-- built once on first connect against a pre-index DB (~30-90s on 30M rows, one-time);
+-- required because prints_since is on the daemon's 30s poll path
 CREATE TABLE IF NOT EXISTS live_orders(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   kalshi_order_id TEXT UNIQUE, client_order_id TEXT NOT NULL,

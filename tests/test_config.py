@@ -152,3 +152,24 @@ def test_prod_env_with_default_db_path_loads(tmp_path):
     p.write_text('env = "prod"\n')   # prod is exempt from the demo/db_path guard
     cfg = load_config(str(p))
     assert cfg.env == "prod" and cfg.db_path == "data/btc_edge.db"
+
+# --- Realistic-Fills Task 2 fix wave 1: replay_print_participation must be in
+# (0, 1] -- an out-of-range value (e.g. 5.0) would silently scale replay fills
+# 5x, corrupting every gate/replay number downstream. ---
+
+def test_replay_print_participation_in_range_accepted(tmp_path):
+    p = tmp_path / "config.toml"
+    p.write_text('replay_print_participation = 0.25\n')
+    assert load_config(str(p)).replay_print_participation == 0.25
+    p.write_text('replay_print_participation = 1.0\n')
+    assert load_config(str(p)).replay_print_participation == 1.0
+
+def test_replay_print_participation_out_of_range_rejected(tmp_path):
+    p = tmp_path / "config.toml"
+    for bad in ("0.0", "1.5"):
+        p.write_text(f'replay_print_participation = {bad}\n')
+        try:
+            load_config(str(p))
+            assert False, "expected ValueError"
+        except ValueError as e:
+            assert "replay_print_participation" in str(e)

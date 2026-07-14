@@ -1,5 +1,5 @@
 import math
-from btc_edge import replay_v2, store
+from btc_edge import flow, replay_v2, store
 from btc_edge.config import Config
 
 STATS = {"horizon_min": 15, "buckets": {"_all": {"n": 1000, "mean_bps": 0.0,
@@ -8,8 +8,21 @@ MARK = 1783868400
 
 class M2:
     version = "vstub"; train_end_ts = 0
+    feature_names: list = []  # no flow names -> needs_flow gate stays False
     def __init__(self, p): self.p = p
     def predict_p_up(self, f): return self.p
+
+class M2Recording(M2):
+    """Same fixed-p behavior as M2, but records every feats dict it's handed
+    so wiring (did sample_features get flow=True and pass flow keys through)
+    can be asserted directly, not just inferred from trade outcomes."""
+    def __init__(self, p, feature_names):
+        super().__init__(p)
+        self.feature_names = feature_names
+        self.seen_feats = []
+    def predict_p_up(self, f):
+        self.seen_feats.append(f)
+        return self.p
 
 def _seed(tmp_path, result="yes", low2=46, high2=58):
     conn = store.connect(str(tmp_path / "t.db"))
@@ -141,3 +154,34 @@ def test_candles_mode_unchanged(tmp_path):
                                    fill_mode="candles")
     assert r.fill_mode == "candles"
     assert r.pnl_cents == 1040                      # the long-standing hand-computed case
+
+def test_maker_replay_flow_model_wiring_matches_non_flow_trades(tmp_path):
+    # Model's fixed-p behavior means trades are identical regardless of flow
+    # gating -- this proves the flow=True/series wiring runs without breaking
+    # anything (not that flow signal moves p_hat, which it deliberately
+    # doesn't here). Wiring itself is confirmed via seen_feats below.
+    conn = _seed(tmp_path, result="yes", low2=1)   # candle low would fill everything
+    _seed_prints(conn, MARK, [("p1", MARK + 90, 48, 30, "no")])
+    cfg = Config()
+    non_flow = M2Recording(0.55, ["delta_bps"])
+    flowed = M2Recording(0.55, ["delta_bps", "flow_imb_open"])
+    r1 = replay_v2.run_maker_replay(conn, non_flow, STATS, cfg, fill_mode="prints")
+    r2 = replay_v2.run_maker_replay(conn, flowed, STATS, cfg, fill_mode="prints")
+    assert r1.trades == r2.trades == 1
+    assert r1.orders_filled == r2.orders_filled == 1
+    assert r1.pnl_cents == r2.pnl_cents
+    # wiring proof: the flow model's feats carry flow keys, the non-flow
+    # model's don't.
+    assert not any(k in feats for feats in non_flow.seen_feats
+                   for k in flow.FLOW_FEATURE_NAMES)
+    assert all(k in feats for feats in flowed.seen_feats
+               for k in flow.FLOW_FEATURE_NAMES)
+
+def test_maker_replay_min_close_ts_raises_boundary(tmp_path):
+    conn = _seed(tmp_path, result="yes", low2=46)
+    baseline = replay_v2.run_maker_replay(conn, M2(0.55), STATS, Config(),
+                                          fill_mode="candles")
+    assert baseline.trades == 1                     # sanity: this market normally trades
+    r = replay_v2.run_maker_replay(conn, M2(0.55), STATS, Config(),
+                                   fill_mode="candles", min_close_ts=MARK + 901)
+    assert r.trades == 0 and r.orders_placed == 0    # close_ts == MARK+900, now below boundary

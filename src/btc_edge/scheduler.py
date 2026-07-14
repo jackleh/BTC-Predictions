@@ -9,6 +9,7 @@ from typing import Callable
 from . import broker as broker_mod
 from . import decision as decision_mod
 from . import features, fills, kalshi, movestats, notify, quoter, store
+from . import flow as flow_mod
 from .backfill import to_epoch
 from .live_engine import LiveOrderEngine
 
@@ -139,6 +140,18 @@ def _v2_features(deps: Deps, market: dict, t0: int,
     f2["minutes_left"] = minutes_left
     f2["market_mid"] = (quote.yes_bid + quote.yes_ask) / 200
     f2["baseline_p"] = movestats.baseline_prob(deps.stats, hour, -delta_bps, minutes_left)
+    # Flow features (trade_prints-derived) are only computed when model_v2
+    # actually consumes at least one -- keeps the incumbent (non-flow)
+    # model's live path byte-identical: no flow.py touched, no extra SQL,
+    # gate check short-circuits before any flow query runs. Mirrors
+    # replay_v2.run_maker_replay's needs_flow gate (same rationale, live
+    # path instead of replay).
+    m = getattr(deps, "model_v2", None)
+    if m is not None and any(n in m.feature_names for n in flow_mod.FLOW_FEATURE_NAMES):
+        open_ts = to_epoch(market["close_time"]) - 900
+        f2.update(flow_mod.flow_features(deps.conn, deps.cfg.series_ticker,
+                                         market["ticker"], open_ts, t0,
+                                         f2["market_mid"]))
     return f2, float(strike), hour
 
 def _poll_prints(deps: Deps, ticker: str, mark_ts: int) -> None:

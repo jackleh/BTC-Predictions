@@ -8,6 +8,7 @@ earns on its own. See docs/superpowers/specs/2026-07-13-btc-edge-v2-maker-design
 import dataclasses
 import datetime as dt
 from . import dataset_v2
+from . import flow as flow_mod
 from .config import Config
 from .fills import candle_fill, print_fill
 from .quoter import RestingOrder, desired_orders
@@ -15,7 +16,8 @@ from .replay import ReplayResult
 from .store import Quote
 
 def run_maker_replay(conn, model, stats: dict, cfg: Config, price_source="binance",
-                     collect: list | None = None, fill_mode: str = "prints") -> ReplayResult:
+                     collect: list | None = None, fill_mode: str = "prints",
+                     min_close_ts: int | None = None) -> ReplayResult:
     r = ReplayResult()
     r.fill_mode = fill_mode
     sq_m, sq_k, n_scored = 0.0, 0.0, 0
@@ -24,8 +26,14 @@ def run_maker_replay(conn, model, stats: dict, cfg: Config, price_source="binanc
     # comment): a market whose close_ts == train_end_ts + horizon carries the
     # exact (feature, label) pair the model's isotonic calibrator was last
     # fit on, so it must be excluded even though a bare `close_ts > train_end_ts`
-    # filter would admit it.
-    train_boundary_close_ts = model.train_end_ts + cfg.horizon_minutes * 60
+    # filter would admit it. min_close_ts (e.g. a pinned holdout start) can
+    # only raise this boundary further, never lower it.
+    train_boundary_close_ts = max(model.train_end_ts + cfg.horizon_minutes * 60,
+                                  (min_close_ts or 0))
+    # Flow features (trade_prints-derived) are only computed when the model
+    # actually consumes at least one -- keeps non-flow models' replay path
+    # byte-identical (no flow.py touched, no extra queries per minute).
+    needs_flow = any(n in model.feature_names for n in flow_mod.FLOW_FEATURE_NAMES)
     markets = conn.execute(
         """SELECT * FROM kalshi_markets WHERE result IN ('yes','no') AND strike IS NOT NULL
            AND close_ts > ? ORDER BY close_ts""",
@@ -50,7 +58,8 @@ def run_maker_replay(conn, model, stats: dict, cfg: Config, price_source="binanc
         next_id = 1
         for m in range(1, 14):
             minute_ts = open_ts + m * 60
-            feats = dataset_v2.sample_features(conn, stats, mkt, minute_ts, price_source)
+            feats = dataset_v2.sample_features(conn, stats, mkt, minute_ts, price_source,
+                                               flow=needs_flow, series=cfg.series_ticker)
             if feats is not None:
                 c = conn.execute(
                     "SELECT * FROM kalshi_candles WHERE ticker=? AND ts=?",

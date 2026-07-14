@@ -1,5 +1,5 @@
 import math
-from btc_edge import scheduler, store
+from btc_edge import flow, scheduler, store
 from btc_edge.config import Config
 from btc_edge.broker import PaperBroker
 
@@ -18,8 +18,16 @@ class KC:
 
 class M2:
     version = "v2test"; train_end_ts = 0
+    feature_names: list = []  # no flow names -> gate stays inert by default
     def __init__(self, p): self.p = p
     def predict_p_up(self, f): return self.p
+
+class M2Flow(M2):
+    """Same fixed-p behavior as M2, but with caller-supplied feature_names --
+    used to flip the live flow-feature gate on for parity/inertness tests."""
+    def __init__(self, p, feature_names):
+        super().__init__(p)
+        self.feature_names = feature_names
 
 def _deps(tmp_path, p_hat):
     conn = store.connect(str(tmp_path / "t.db"))
@@ -753,3 +761,61 @@ def test_reconcile_tick_never_raises_on_a_bad_pass(tmp_path, monkeypatch):
     deps.engine = LiveOrderEngine(conn, kc, deps.cfg)
     conn.close()   # any DB access in the reconcile pass now raises
     scheduler._reconcile_tick(deps)   # must not raise
+
+# --- Task 5 (flow-features): model-driven flow features on the live path. ---
+
+def test_v2_features_flow_model_parity_with_direct_flow_call(tmp_path):
+    # A model whose feature_names include a flow name flips the gate on:
+    # _v2_features must add all 9 flow keys, matching a direct flow.
+    # flow_features call over the identical (series, ticker, open_ts, t0,
+    # market_mid) window -- proving the live wiring, not just gate presence.
+    deps, market, conn = _deps(tmp_path, 0.51)
+    deps.model_v2 = M2Flow(0.51, list(flow.FLOW_FEATURE_NAMES))
+    store.insert_trade_prints(conn, [
+        ("p1", "M1", MARK + 30, 48, 10, "yes"),
+        ("p2", "M1", MARK + 45, 46, 5, "no"),
+    ])
+    t0 = MARK + 60
+    closes = store.recent_closes(conn, "coinbase", t0, 61)
+    quote = deps.kc.get_quote("M1")
+    built = scheduler._v2_features(deps, market, t0, closes, quote)
+    assert built is not None
+    f2, strike, hour = built
+    assert all(k in f2 for k in flow.FLOW_FEATURE_NAMES)
+    market_mid = (quote.yes_bid + quote.yes_ask) / 200
+    direct = flow.flow_features(conn, deps.cfg.series_ticker, "M1",
+                                MARK, t0, market_mid)
+    for k in flow.FLOW_FEATURE_NAMES:
+        assert f2[k] == direct[k]
+
+def test_v2_features_inert_for_non_flow_model(tmp_path, monkeypatch):
+    # Inertness: with the incumbent model (feature_names carries no flow
+    # name, the default for M2/_deps), _v2_features must (a) add no flow
+    # keys and (b) never even call flow.flow_features -- the gate check
+    # short-circuits BEFORE any flow SQL runs. The monkeypatch raises if
+    # it's reached at all, proving the short-circuit rather than merely
+    # inferring it from output shape.
+    deps, market, conn = _deps(tmp_path, 0.51)
+    def _boom(*a, **k):
+        raise AssertionError("flow.flow_features must not be called for a non-flow model")
+    monkeypatch.setattr(scheduler.flow_mod, "flow_features", _boom)
+    t0 = MARK + 60
+    closes = store.recent_closes(conn, "coinbase", t0, 61)
+    quote = deps.kc.get_quote("M1")
+    built = scheduler._v2_features(deps, market, t0, closes, quote)
+    assert built is not None
+    f2, strike, hour = built
+    assert not any(k in f2 for k in flow.FLOW_FEATURE_NAMES)
+
+def test_v2_features_output_byte_identical_with_and_without_model_v2(tmp_path):
+    # Inertness, output form: a non-flow model_v2 (or none at all) must
+    # yield the exact same f2 dict -- the gate must not perturb existing
+    # v2 feature computation in any way for models that don't ask for flow.
+    deps, market, conn = _deps(tmp_path, 0.51)
+    t0 = MARK + 60
+    closes = store.recent_closes(conn, "coinbase", t0, 61)
+    quote = deps.kc.get_quote("M1")
+    with_model = scheduler._v2_features(deps, market, t0, closes, quote)
+    deps.model_v2 = None
+    without_model = scheduler._v2_features(deps, market, t0, closes, quote)
+    assert with_model == without_model

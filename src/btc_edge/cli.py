@@ -46,6 +46,9 @@ def main(argv=None):
     th = sub.add_parser("train-holdout")
     th.add_argument("--pin-end", type=int, default=1782431100)
     th.add_argument("--out-root", default="models/holdout")
+    tsk = sub.add_parser("train-shrunk")
+    tsk.add_argument("--pin-end", type=int, default=1782431100)
+    tsk.add_argument("--out", default="models/holdout/shrunk")
     bt = sub.add_parser("backtest")
     bt.add_argument("--models-dir", help="model artifacts dir (default: cfg.models_dir)")
     bt.add_argument("--price-source", default="binance", help="candles source (default: binance)")
@@ -200,6 +203,40 @@ def main(argv=None):
                              feature_names=dataset_v2.V2_FLOW_FEATURE_NAMES,
                              train_days=30, val_days=7)
         print(f"baseline={v_base} flow={v_flow} -> {args.out_root}")
+    elif args.cmd == "train-shrunk":
+        import os
+        import numpy as np
+        from . import dataset_v2, model, movestats, shrink, store
+        cfg = load_config()
+        conn = store.connect(cfg.db_path)
+        stats = movestats.load_stats("models/move_stats.json")
+        X, y, ts, meta = dataset_v2.build_v2(conn, stats, max_close_ts=args.pin_end)
+        print(f"pinned dataset: n={len(X)} pin_end={args.pin_end}")
+        oof = {}
+        version = model.train(X, y, ts, args.out,
+                              feature_names=dataset_v2.V2_FEATURE_NAMES,
+                              train_days=30, val_days=7, oof_out=oof)
+        if len(oof["idx"]) < 1000:
+            sys.exit(f"insufficient OOF rows for shrinkage fit ({len(oof['idx'])})")
+        mid_col = dataset_v2.V2_FEATURE_NAMES.index("market_mid")
+        mid = X[oof["idx"], mid_col]
+        d = oof["p_cal"] - mid
+        resid = y[oof["idx"]] - mid
+        art = shrink.fit_deviation_map(d, resid, n_oof=len(d), pin_ts=args.pin_end)
+        shrink.save_map(art, args.out)
+        m = model.load(args.out)
+        base_meta_path = "models/holdout/baseline/meta.json"
+        if os.path.exists(base_meta_path):
+            with open(base_meta_path) as f:
+                base_meta = json.load(f)
+            if (base_meta["train_end_ts"] != m.train_end_ts
+                    or base_meta["feature_names"] != m.feature_names):
+                sys.exit(f"controlled-pair mismatch: baseline train_end_ts="
+                         f"{base_meta['train_end_ts']} features="
+                         f"{len(base_meta['feature_names'])} vs shrunk "
+                         f"{m.train_end_ts}/{len(m.feature_names)}")
+            print(f"controlled pair OK: train_end_ts={m.train_end_ts} == baseline")
+        print(f"shrunk model {version} -> {args.out} (n_oof={len(d)})")
     elif args.cmd == "backtest":
         from . import model as model_mod, replay, store
         cfg = load_config()
@@ -301,18 +338,56 @@ def main(argv=None):
                                                fill_mode="prints",
                                                min_close_ts=min_close_ts)
 
-        # Load and evaluate flow model
-        fl_model = model_mod.load("models/holdout/flow")
-        fl_result = replay_v2.run_maker_replay(conn, fl_model, stats, cfg,
-                                               price_source="binance",
-                                               fill_mode="prints",
-                                               min_close_ts=min_close_ts)
-
         # Print baseline metrics
         bl_fill_rate = (bl_result.orders_filled / bl_result.orders_placed) if bl_result.orders_placed else 0.0
         print(f"baseline: n_traded={bl_result.n_traded} pnl={bl_result.pnl_cents} "
               f"fill-rate={bl_fill_rate:.4f} brier_traded_model={bl_result.brier_traded_model} "
               f"brier_traded_price={bl_result.brier_traded_price}")
+
+        shrunk_dir = "models/holdout/shrunk"
+        if os.path.exists(shrunk_dir):
+            # ROUND 2 (deviation-shrinkage): flow was refuted by the round-1
+            # verdict (spec 2026-07-14 flow-features), so it is intentionally
+            # skipped here -- only baseline (already evaluated above) and the
+            # shrunk model are compared, per the round-2 verdict block.
+            print("shrunk artifact detected: evaluating baseline + shrunk only "
+                  "(flow is refuted by the round-1 verdict; skipping flow "
+                  "evaluation here)")
+            sh_model = model_mod.load(shrunk_dir)
+            sh_result = replay_v2.run_maker_replay(conn, sh_model, stats, cfg,
+                                                   price_source="binance",
+                                                   fill_mode="prints",
+                                                   min_close_ts=min_close_ts)
+            sh_fill_rate = (sh_result.orders_filled / sh_result.orders_placed) if sh_result.orders_placed else 0.0
+            print(f"shrunk: n_traded={sh_result.n_traded} pnl={sh_result.pnl_cents} "
+                  f"fill-rate={sh_fill_rate:.4f} brier_traded_model={sh_result.brier_traded_model} "
+                  f"brier_traded_price={sh_result.brier_traded_price}")
+
+            sh, bl = sh_result, bl_result
+            crit_a = (sh.brier_traded_model is not None
+                      and sh.brier_traded_model < sh.brier_traded_price)
+            crit_b = (sh.brier_traded_model is not None
+                      and bl.brier_traded_model is not None
+                      and sh.brier_traded_model < bl.brier_traded_model)
+            crit_c = sh.n_traded >= 200
+            print("PRE-REGISTERED CRITERIA (spec 2026-07-14 deviation-shrinkage §4):")
+            print(f"  (a) shrunk traded-brier beats entry prices: {crit_a}")
+            print(f"  (b) shrunk traded-brier beats same-run baseline: {crit_b}")
+            print(f"  (c) n_traded >= 200: {crit_c} (n={sh.n_traded})")
+            if crit_a and crit_b and crit_c:
+                print("VERDICT: PASS"); sys.exit(0)
+            if crit_a and crit_b:
+                print("VERDICT: INCONCLUSIVE (trade-count floor)"); sys.exit(2)
+            print("VERDICT: FAIL"); sys.exit(1)
+
+        # Load and evaluate flow model (round-1 path; only reached when
+        # models/holdout/shrunk is absent -- behavior below is unchanged
+        # from round 1)
+        fl_model = model_mod.load("models/holdout/flow")
+        fl_result = replay_v2.run_maker_replay(conn, fl_model, stats, cfg,
+                                               price_source="binance",
+                                               fill_mode="prints",
+                                               min_close_ts=min_close_ts)
 
         # Print flow metrics
         fl_fill_rate = (fl_result.orders_filled / fl_result.orders_placed) if fl_result.orders_placed else 0.0

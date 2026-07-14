@@ -210,19 +210,24 @@ def backfill_prints_history(kc, conn, series: str,
                 cursor = page.get("cursor") or None
                 if not cursor:
                     break
-        except httpx.HTTPStatusError as e:
+        except httpx.HTTPError as e:
             # Per-market failure containment: earlier pages for this market are
             # already committed (insert_trade_prints commits per page). Leaving
             # them in place would make the next run's >=1-row idempotency check
             # permanently treat this market as done with pages missing, so
             # delete the partial rows and count the market as not-covered --
             # it re-enters the query next run, same retry-next-run semantics
-            # as the retention-gap (zero-print) markets.
+            # as the retention-gap (zero-print) markets. HTTPError (not just
+            # HTTPStatusError) so TransportError subclasses -- ReadTimeout,
+            # ConnectError, RemoteProtocolError -- are contained too; those
+            # carry no .response, hence the None-safe status extraction.
+            resp = getattr(e, "response", None)
+            reason = f"HTTP {resp.status_code}" if resp is not None else type(e).__name__
             conn.execute("DELETE FROM trade_prints WHERE ticker=?", (ticker,))
             conn.commit()
-            log.warning("prints backfill: HTTP %s on %s mid-pagination; "
+            log.warning("prints backfill: %s on %s mid-pagination; "
                         "partial prints rolled back, market retried next run",
-                        e.response.status_code, ticker)
+                        reason, ticker)
             markets_empty += 1
             continue
         if inserted_here:

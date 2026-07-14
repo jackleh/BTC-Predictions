@@ -96,3 +96,24 @@ def test_backfill_midmarket_failure_contained(tmp_path):
     # second run: M1 has no rows, so it is re-attempted (not falsely "done")
     backfill.backfill_prints_history(kc, conn, "S")
     assert ("M1", None) in kc.calls[3:]
+
+class TimeoutMidM1KC(FailMidM1KC):
+    """Same shape as FailMidM1KC, but M1 page 2 dies with a transport error
+    (ReadTimeout carries a request but NO response attribute)."""
+    def get_trades(self, ticker, min_ts=None, cursor=None, limit=100):
+        if (ticker, cursor) == ("M1", "c1"):
+            self.calls.append((ticker, cursor))
+            raise httpx.ReadTimeout("boom", request=httpx.Request("GET", "http://x"))
+        return super().get_trades(ticker, min_ts=min_ts, cursor=cursor, limit=limit)
+
+def test_backfill_midmarket_transport_error_contained(tmp_path):
+    conn = _seed(tmp_path)
+    kc = TimeoutMidM1KC()
+    done, inserted, empty = backfill.backfill_prints_history(kc, conn, "S")
+    # M1's partial page rolled back; M1 counted as not-covered-this-run
+    assert conn.execute("SELECT COUNT(*) c FROM trade_prints WHERE ticker='M1'") \
+        .fetchone()["c"] == 0
+    # M2 unaffected: fully inserted despite M1's mid-pagination timeout
+    rows = conn.execute("SELECT trade_id FROM trade_prints WHERE ticker='M2'").fetchall()
+    assert [r["trade_id"] for r in rows] == ["t3"]
+    assert (done, inserted, empty) == (1, 1, 1)

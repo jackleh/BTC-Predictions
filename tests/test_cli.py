@@ -155,3 +155,96 @@ def test_run_without_config_flag_uses_default(monkeypatch):
     cli.main(["run"])
 
     assert seen["path"] is None
+
+
+def test_train_guards_models_holdout_early_before_config(tmp_path, monkeypatch, capsys):
+    """train --out models/holdout/x must exit early with the guard message,
+    before touching config/DB. Uses a fail-loudly load_config to prove guard
+    runs first."""
+    def fail_loudly(*args, **kwargs):
+        raise RuntimeError("load_config called -- guard failed to exit early!")
+    monkeypatch.setattr(cli, "load_config", fail_loudly)
+
+    with pytest.raises(SystemExit) as ei:
+        cli.main(["train", "--out", "models/holdout/x"])
+    assert "refusing to write into models/holdout" in str(ei.value.code)
+
+
+def test_train_v2_guards_models_holdout_early_before_config(tmp_path, monkeypatch, capsys):
+    """train-v2 --out models/holdout/x must exit early with the guard message,
+    before touching config/DB. Uses a fail-loudly load_config to prove guard
+    runs first."""
+    def fail_loudly(*args, **kwargs):
+        raise RuntimeError("load_config called -- guard failed to exit early!")
+    monkeypatch.setattr(cli, "load_config", fail_loudly)
+
+    with pytest.raises(SystemExit) as ei:
+        cli.main(["train-v2", "--out", "models/holdout/x"])
+    assert "refusing to write into models/holdout" in str(ei.value.code)
+
+
+def test_train_holdout_trains_both_baseline_and_flow(tmp_path, monkeypatch, capsys):
+    """train-holdout with pin-end and out-root trains baseline and flow models
+    from a single flow=True dataset, slicing baseline to V2_FEATURE_NAMES columns,
+    and prints both versions and row count."""
+    from btc_edge import dataset_v2, model
+
+    db = str(tmp_path / "t.db")
+    store.connect(db).close()
+    cfg = dataclasses.replace(Config(), db_path=db)
+    monkeypatch.setattr(cli, "load_config", lambda: cfg)
+
+    # Monkeypatch dataset_v2.build_v2 to return a minimal synthetic dataset
+    import numpy as np
+    X_flow = np.random.randn(100, len(dataset_v2.V2_FLOW_FEATURE_NAMES))
+    y = np.random.randint(0, 2, 100)
+    ts = np.arange(100, dtype=float)
+    meta = {}
+
+    def fake_build_v2(conn, stats, flow=False, max_close_ts=None):
+        return (X_flow, y, ts, meta)
+
+    monkeypatch.setattr(dataset_v2, "build_v2", fake_build_v2)
+
+    # Monkeypatch model.train to capture calls and return version strings
+    train_calls = []
+    def fake_train(X, y_arg, ts_arg, out_dir, feature_names=None, train_days=None, val_days=None):
+        train_calls.append({
+            "X_shape": X.shape,
+            "out_dir": out_dir,
+            "feature_names": feature_names,
+            "train_days": train_days,
+            "val_days": val_days,
+        })
+        return "v1-fake"
+
+    monkeypatch.setattr(model, "train", fake_train)
+
+    pin_end = 1782431100
+    out_root = str(tmp_path / "models" / "holdout")
+    cli.main(["train-holdout", "--pin-end", str(pin_end), "--out-root", out_root])
+
+    out = capsys.readouterr().out
+    assert f"pinned dataset: n=100 features={len(dataset_v2.V2_FLOW_FEATURE_NAMES)}" in out
+    assert f"baseline=v1-fake flow=v1-fake -> {out_root}" in out
+
+    # Verify train was called twice with correct args
+    assert len(train_calls) == 2
+
+    # First call: baseline (sliced to V2_FEATURE_NAMES)
+    baseline_call = train_calls[0]
+    assert baseline_call["X_shape"][0] == 100
+    assert baseline_call["X_shape"][1] == len(dataset_v2.V2_FEATURE_NAMES)
+    assert baseline_call["out_dir"] == f"{out_root}/baseline"
+    assert baseline_call["feature_names"] == dataset_v2.V2_FEATURE_NAMES
+    assert baseline_call["train_days"] == 30
+    assert baseline_call["val_days"] == 7
+
+    # Second call: flow (full feature set)
+    flow_call = train_calls[1]
+    assert flow_call["X_shape"][0] == 100
+    assert flow_call["X_shape"][1] == len(dataset_v2.V2_FLOW_FEATURE_NAMES)
+    assert flow_call["out_dir"] == f"{out_root}/flow"
+    assert flow_call["feature_names"] == dataset_v2.V2_FLOW_FEATURE_NAMES
+    assert flow_call["train_days"] == 30
+    assert flow_call["val_days"] == 7

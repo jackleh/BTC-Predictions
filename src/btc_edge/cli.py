@@ -33,6 +33,9 @@ def main(argv=None):
     tp.add_argument("--out", help="output dir for model artifacts (default: cfg.models_dir)")
     tv = sub.add_parser("train-v2")
     tv.add_argument("--out", help="output dir for v2 model artifacts (default: cfg.models_v2_dir)")
+    th = sub.add_parser("train-holdout")
+    th.add_argument("--pin-end", type=int, default=1782431100)
+    th.add_argument("--out-root", default="models/holdout")
     bt = sub.add_parser("backtest")
     bt.add_argument("--models-dir", help="model artifacts dir (default: cfg.models_dir)")
     bt.add_argument("--price-source", default="binance", help="candles source (default: binance)")
@@ -125,8 +128,17 @@ def main(argv=None):
               f"std_bps={allb['std_bps']:.2f}, mean_abs_bps={allb['mean_abs_bps']:.2f}, "
               f"p_up={allb['p_up']:.4f}")
     elif args.cmd == "train":
+        import os
+        import sys
         from . import dataset, model, store
+        # Guard: check for holdout writes early, before config/DB
+        if args.out and os.path.abspath(args.out).startswith(os.path.abspath("models/holdout")):
+            sys.exit("refusing to write into models/holdout (pinned evaluation artifacts)")
         cfg = load_config()
+        out_dir = args.out or cfg.models_dir
+        # Also check the resolved out_dir in case default cfg.models_dir points into holdout
+        if os.path.abspath(out_dir).startswith(os.path.abspath("models/holdout")):
+            sys.exit("refusing to write into models/holdout (pinned evaluation artifacts)")
         conn = store.connect(cfg.db_path)
         end_ts = None
         if args.end:
@@ -134,13 +146,21 @@ def main(argv=None):
                          .replace(tzinfo=dt.UTC).timestamp())
         X, y, ts = dataset.build(conn, end_ts=end_ts)
         print(f"dataset: n={len(X)} features={X.shape[1]}")
-        out_dir = args.out or cfg.models_dir
         version = model.train(X, y, ts, out_dir)
         print(f"trained model {version} -> {out_dir}")
     elif args.cmd == "train-v2":
         import numpy as np
+        import os
+        import sys
         from . import dataset, dataset_v2, model, movestats, store
+        # Guard: check for holdout writes early, before config/DB
+        if args.out and os.path.abspath(args.out).startswith(os.path.abspath("models/holdout")):
+            sys.exit("refusing to write into models/holdout (pinned evaluation artifacts)")
         cfg = load_config()
+        out_dir = args.out or cfg.models_v2_dir
+        # Also check the resolved out_dir in case default cfg.models_v2_dir points into holdout
+        if os.path.abspath(out_dir).startswith(os.path.abspath("models/holdout")):
+            sys.exit("refusing to write into models/holdout (pinned evaluation artifacts)")
         conn = store.connect(cfg.db_path)
         stats = movestats.load_stats("models/move_stats.json")
         X, y, ts, meta = dataset_v2.build_v2(conn, stats)
@@ -152,10 +172,27 @@ def main(argv=None):
             p_mid = X[va, mid_idx]
             print(f"fold val_end={dt.datetime.fromtimestamp(int(ts[va].max()), dt.UTC):%Y-%m}"
                   f" market_mid_brier={model.brier(y[va], p_mid):.5f}")
-        out_dir = args.out or cfg.models_v2_dir
         version = model.train(X, y, ts, out_dir, feature_names=dataset_v2.V2_FEATURE_NAMES,
                               train_days=30, val_days=7)
         print(f"trained v2 model {version} -> {out_dir}")
+    elif args.cmd == "train-holdout":
+        import numpy as np
+        from . import dataset_v2, model, movestats, store
+        cfg = load_config()
+        conn = store.connect(cfg.db_path)
+        stats = movestats.load_stats("models/move_stats.json")
+        X, y, ts, meta = dataset_v2.build_v2(conn, stats, flow=True,
+                                             max_close_ts=args.pin_end)
+        print(f"pinned dataset: n={len(X)} features={X.shape[1]} "
+              f"pin_end={args.pin_end}")
+        n_base = len(dataset_v2.V2_FEATURE_NAMES)
+        v_base = model.train(X[:, :n_base], y, ts, f"{args.out_root}/baseline",
+                             feature_names=dataset_v2.V2_FEATURE_NAMES,
+                             train_days=30, val_days=7)
+        v_flow = model.train(X, y, ts, f"{args.out_root}/flow",
+                             feature_names=dataset_v2.V2_FLOW_FEATURE_NAMES,
+                             train_days=30, val_days=7)
+        print(f"baseline={v_base} flow={v_flow} -> {args.out_root}")
     elif args.cmd == "backtest":
         from . import model as model_mod, replay, store
         cfg = load_config()

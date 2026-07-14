@@ -17,7 +17,7 @@ class PrintsKC:
             ("M2", None): {"trades": [], "cursor": ""},
         }
     def get_trades(self, ticker, min_ts=None, cursor=None, limit=100):
-        self.calls.append((ticker, cursor))
+        self.calls.append((ticker, cursor, limit))
         return self.pages[(ticker, cursor)]
 
 def _seed(tmp_path):
@@ -75,7 +75,7 @@ class FailMidM1KC:
                 "cursor": ""},
         }
     def get_trades(self, ticker, min_ts=None, cursor=None, limit=100):
-        self.calls.append((ticker, cursor))
+        self.calls.append((ticker, cursor, limit))
         if (ticker, cursor) == ("M1", "c1"):
             req = httpx.Request("GET", "https://api.test/markets/trades")
             resp = httpx.Response(500, request=req)
@@ -95,14 +95,14 @@ def test_backfill_midmarket_failure_contained(tmp_path):
     assert (done, inserted, empty) == (1, 1, 1)
     # second run: M1 has no rows, so it is re-attempted (not falsely "done")
     backfill.backfill_prints_history(kc, conn, "S")
-    assert ("M1", None) in kc.calls[3:]
+    assert any(c[0:2] == ("M1", None) for c in kc.calls[3:])
 
 class TimeoutMidM1KC(FailMidM1KC):
     """Same shape as FailMidM1KC, but M1 page 2 dies with a transport error
     (ReadTimeout carries a request but NO response attribute)."""
     def get_trades(self, ticker, min_ts=None, cursor=None, limit=100):
         if (ticker, cursor) == ("M1", "c1"):
-            self.calls.append((ticker, cursor))
+            self.calls.append((ticker, cursor, limit))
             raise httpx.ReadTimeout("boom", request=httpx.Request("GET", "http://x"))
         return super().get_trades(ticker, min_ts=min_ts, cursor=cursor, limit=limit)
 
@@ -117,3 +117,11 @@ def test_backfill_midmarket_transport_error_contained(tmp_path):
     rows = conn.execute("SELECT trade_id FROM trade_prints WHERE ticker='M2'").fetchall()
     assert [r["trade_id"] for r in rows] == ["t3"]
     assert (done, inserted, empty) == (1, 1, 1)
+
+def test_backfill_uses_limit_1000(tmp_path):
+    conn = _seed(tmp_path)
+    kc = PrintsKC()
+    backfill.backfill_prints_history(kc, conn, "S")
+    # Every get_trades call should have limit=1000 (200K headroom with 200 pages)
+    for ticker, cursor, limit in kc.calls:
+        assert limit == 1000, f"Expected limit=1000 but got limit={limit} for ticker={ticker}"

@@ -203,7 +203,7 @@ def backfill_prints_history(kc, conn, series: str,
         cursor = None
         try:
             for _ in range(max_pages_per_market):
-                page = _with_retry(kc.get_trades, ticker, cursor=cursor)
+                page = _with_retry(kc.get_trades, ticker, cursor=cursor, limit=1000)
                 parsed = [kalshi_parse_print(t) for t in page.get("trades", [])]
                 if parsed:
                     inserted_here += store.insert_trade_prints(conn, parsed)

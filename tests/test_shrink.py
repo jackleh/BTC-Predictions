@@ -27,7 +27,7 @@ def test_zero_deviation_anchored_exactly():
     d = rng.uniform(-0.3, 0.3, 1000)
     resid = 0.5 * d + rng.normal(0.02, 0.05, 1000)   # biased noise
     art = shrink.fit_deviation_map(d, resid, n_oof=1000, pin_ts=1)
-    assert shrink.apply_map(art, 0.42, 0.42) == pytest.approx(0.42)  # d=0 -> mid, exact
+    assert shrink.apply_map(art, 0.42, 0.42) == 0.42  # d=0 -> mid, bit-exact
 
 def test_flat_extrapolation_and_clip():
     art = {"x": [-0.1, 0.0, 0.1], "y": [-0.05, 0.0, 0.05],
@@ -36,6 +36,12 @@ def test_flat_extrapolation_and_clip():
     assert shrink.apply_map(art, 0.95, 0.50) == pytest.approx(0.55)
     # clip bounds
     assert shrink.apply_map(art, 1.0, 0.98) == pytest.approx(0.99)
+    # real clip engagement: raw values land OUTSIDE [0.01, 0.99], so np.clip
+    # must actively clamp (deleting the clip makes these fail red).
+    # high side: dev = interp(0.53) = 0.05 (flat), raw = 0.97 + 0.05 = 1.02
+    assert shrink.apply_map(art, 1.5, 0.97) == 0.99
+    # low side: dev = interp(-0.015) = -0.0075, raw = 0.015 - 0.0075 = 0.0075
+    assert shrink.apply_map(art, 0.0, 0.015) == 0.01
 
 def test_save_load_roundtrip(tmp_path):
     art = shrink.fit_deviation_map(np.array([-0.1, 0.0, 0.1]),

@@ -6,7 +6,7 @@ import time as _time
 import zipfile
 import httpx
 from . import store
-from .kalshi import _dollars_to_cents
+from .kalshi import _dollars_to_cents, parse_print as kalshi_parse_print
 from .store import Candle
 
 _URL = "https://data.binance.vision/data/spot/monthly/klines/BTCUSDT/1m/BTCUSDT-1m-{m}.zip"
@@ -177,3 +177,39 @@ def refresh_kalshi_candles(kc, conn, series: str) -> int:
     # function's comment and README's ops note.
     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     return n
+
+def backfill_prints_history(kc, conn, series: str,
+                            max_pages_per_market: int = 200) -> tuple[int, int, int]:
+    """Backfill real trade prints for every settled market (idempotent).
+
+    Markets that already have >=1 print row are skipped without an API call;
+    markets the API returns zero prints for (retention gap) are counted and
+    re-attempted on the next run -- same accepted pattern as the candle
+    refresh's zero-volume tickers.
+    """
+    markets_done = prints_inserted = markets_empty = 0
+    rows = conn.execute(
+        "SELECT ticker FROM kalshi_markets WHERE result IN ('yes','no') "
+        "ORDER BY close_ts").fetchall()
+    for r in rows:
+        ticker = r["ticker"]
+        if conn.execute("SELECT 1 FROM trade_prints WHERE ticker=? LIMIT 1",
+                        (ticker,)).fetchone():
+            continue
+        inserted_here = 0
+        cursor = None
+        for _ in range(max_pages_per_market):
+            page = _with_retry(kc.get_trades, ticker, cursor=cursor)
+            parsed = [kalshi_parse_print(t) for t in page.get("trades", [])]
+            if parsed:
+                inserted_here += store.insert_trade_prints(conn, parsed)
+            cursor = page.get("cursor") or None
+            if not cursor:
+                break
+        if inserted_here:
+            markets_done += 1
+            prints_inserted += inserted_here
+        else:
+            markets_empty += 1
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    return markets_done, prints_inserted, markets_empty

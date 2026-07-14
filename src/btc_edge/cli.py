@@ -17,6 +17,7 @@ def main(argv=None):
                     help="re-pull candlesticks for settled markets whose stored candles are "
                          "missing yes_low/yes_high (pre-V2-Task-3 rows), instead of the normal "
                          "top-up backfill")
+    sub.add_parser("backfill-prints")
     sub.add_parser("movestats")
     tp = sub.add_parser("train")
     tp.add_argument("--end", help="YYYY-MM-DD; restrict training data to timestamps strictly before this UTC date (midnight cutoff)")
@@ -87,6 +88,16 @@ def main(argv=None):
             n_markets, n_candles = backfill.backfill_kalshi(kc, conn, cfg.series_ticker)
             print(f"kalshi markets upserted: {n_markets}")
             print(f"kalshi candle rows inserted: {n_candles}")
+    elif args.cmd == "backfill-prints":
+        from . import backfill, kalshi, store
+        cfg = load_config()
+        conn = store.connect(cfg.db_path)
+        kc = kalshi.from_config(cfg)
+        markets_done, prints_inserted, markets_empty = backfill.backfill_prints_history(
+            kc, conn, cfg.series_ticker)
+        print(f"markets with prints: {markets_done}")
+        print(f"trade prints inserted: {prints_inserted}")
+        print(f"markets with no prints (retention gap): {markets_empty}")
     elif args.cmd == "movestats":
         import os
         from . import movestats, store

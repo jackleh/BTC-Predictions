@@ -460,6 +460,10 @@ Kalshi's actual trade prints.
 **Realistic-fills follow-up (2026-07-14):** historical trade prints were
 backfilled (`backfill-prints`; ~29M prints; Kalshi's retention floor
 observed at 2026-05-09 00:00 UTC) and the replay re-run in prints mode.
+The replay window — all 1,662 settled markets past the train boundary —
+had **100% print coverage for these runs (zero `no_prints` skips)**, so
+the identical trade set across modes below is genuine fill-model behavior,
+not a coverage artifact.
 Result: the fill *rate* did **not** collapse (99.8% → 94–95%) — on a series
 printing tens of thousands of trades per 15-minute market, some opposite-
 side print at-or-through a resting order's price lands within the next
@@ -469,8 +473,9 @@ claimed size into a trade. What prints mode *does* change is fill **size**
 therefore P&L: the checkpoint's +$4,412.95 candle-mode P&L becomes
 **+$3,222.25 / +$3,148.57 / +$2,865.27** at participation 1.0 / 0.5 / 0.25
 over the *same* 1,049 trades, and the traded-subset model Brier is **worse
-than the entry price's** in every configuration (e.g. 0.23575 vs 0.22933
-n-weighted at the 0.5 default) — so `gate --v2` under the restructured
+than the entry price's** in every configuration — candles included
+(n-weighted: 0.23607 vs 0.23112 candles; 0.23616 vs 0.22957 @1.0;
+0.23575 vs 0.22933 @0.5; 0.23606 vs 0.22990 @0.25) — so `gate --v2` under the restructured
 Track A criteria prints `overall: false`, failing on both span (<90 days of
 print-era history) and the traded-subset Brier anti-luck filter. The
 positive-but-shrinking P&L with a failing traded-subset Brier is exactly
@@ -562,8 +567,11 @@ CHANGED since the panel was written:
 > candle width on `KXBTC15M` (median 12¢, mean 14.5¢) made that nearly
 > always true, without ever checking that a real counterparty traded the
 > full size at that price against *this* order. That rule is kept only as
-> `--fill-mode candles` for comparison; the web panel's caveat text
-> (`templates/simulator.html`) still describes the historical rule.
+> `--fill-mode candles` for comparison. **A ledger exported before
+> 2026-07-14 (including the one shipped with the V2 release) is
+> candle-era data** — if the simulator's totals look like the checkpoint's
+> +$4,412.95, regenerate with `uv run btc-edge export-ledger`; the
+> on-page caveats panel says the same.
 
 (The simulator replays the exported ledger's real recorded outcomes under
 counterfactual bankroll/Kelly parameters — it is a backtest of history you
@@ -817,7 +825,11 @@ control that's a true full stop with no continuation at all is
   below.)
 - **Realistic-fills replay (2026-07-14, prints mode, real backfilled
   trade prints, same window/model as the checkpoint — in-sample caveat
-  unchanged):** same 1,049 trades on both legs; fill rate 99.81% (candles)
+  unchanged):** the replay window (all 1,662 settled markets past the
+  train boundary) had **100% print coverage for this run — zero
+  `no_prints` skips in every leg** — so the identical 1,049-trade set
+  across modes is genuine fill-model behavior, not a coverage artifact.
+  Same 1,049 trades on both legs; fill rate 99.81% (candles)
   vs 94.68% / 94.42% / 94.08% (prints @ participation 1.0 / 0.5 / 0.25);
   P&L +$4,412.95 (candles) vs **+$3,222.25 / +$3,148.57 / +$2,865.27** —
   participation caps fill *size*, not fill *events*, on a series printing
@@ -825,10 +837,10 @@ control that's a true full stop with no continuation at all is
   prints methodology was expected to show did not materialize; the P&L
   haircut (-27% to -35%) is the real effect. Traded-subset Brier
   (`brier_traded_model` vs `brier_traded_price`, n=1,049, n-weighted
-  across legs): 0.23616 vs 0.22957 (@1.0), 0.23575 vs 0.22933 (@0.5),
-  0.23606 vs 0.22990 (@0.25) — **model worse than its own entry prices in
-  every configuration**, so the restructured Track A fails its anti-luck
-  filter honestly. `uv run btc-edge gate --v2` verdict: **`overall:
+  across legs): 0.23607 vs 0.23112 (candles), 0.23616 vs 0.22957 (@1.0),
+  0.23575 vs 0.22933 (@0.5), 0.23606 vs 0.22990 (@0.25) — **model worse
+  than its own entry prices in every configuration, candles included**,
+  so the restructured Track A fails its anti-luck filter honestly. `uv run btc-edge gate --v2` verdict: **`overall:
   false`** (track A: span <90d + traded-subset Brier; track B: sample
   size + Brier). Full numbers: `.superpowers/sdd/task-4-rf-report.md`.
 - **Deployed anyway (controller/user decision, 2026-07-13):** paper only,

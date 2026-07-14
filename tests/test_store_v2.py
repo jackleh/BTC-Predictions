@@ -84,3 +84,31 @@ def test_mark_open_orders_off_book(tmp_path):
     store.mark_open_orders_off_book(conn, "M")
     assert conn.execute("SELECT on_book FROM paper_orders WHERE id=?", (a,)).fetchone()[0] == 0
     assert conn.execute("SELECT on_book FROM paper_orders WHERE id=?", (b,)).fetchone()[0] == 1  # closed rows untouched
+
+def test_live_order_lifecycle(tmp_path):
+    conn = _conn(tmp_path)
+    lid = store.insert_live_order(conn, kalshi_order_id="k1", client_order_id="be-7",
+        prediction_id=7, ticker="M1", env="demo", side="yes", price_cents=47,
+        contracts=10, placed_ts=1000)
+    assert len(store.open_live_orders(conn, "M1")) == 1
+    assert store.live_order_by_client_id(conn, "be-7")["id"] == lid
+    store.record_live_fill(conn, lid, 12, 1030)      # clamp to 10
+    row = conn.execute("SELECT * FROM live_orders WHERE id=?", (lid,)).fetchone()
+    assert (row["filled_contracts"], row["status"], row["closed_ts"]) == (10, "filled", 1030)
+    lid2 = store.insert_live_order(conn, kalshi_order_id="k2", client_order_id="be-8",
+        prediction_id=8, ticker="M1", env="demo", side="no", price_cents=40,
+        contracts=5, placed_ts=1100)
+    store.close_live_order(conn, lid2, "cancelled", 1130)
+    assert store.open_live_orders(conn) == []
+    store.close_live_order(conn, lid2, "filled", 1200)   # no-op: not working
+    assert conn.execute("SELECT status FROM live_orders WHERE id=?", (lid2,)).fetchone()[0] == "cancelled"
+
+def test_open_live_orders_env_filter(tmp_path):
+    conn = _conn(tmp_path)
+    store.insert_live_order(conn, kalshi_order_id="a", client_order_id="be-1",
+        prediction_id=1, ticker="M1", env="demo", side="yes", price_cents=47,
+        contracts=1, placed_ts=1)
+    store.insert_live_order(conn, kalshi_order_id="b", client_order_id="be-2",
+        prediction_id=2, ticker="M1", env="prod", side="yes", price_cents=47,
+        contracts=1, placed_ts=2)
+    assert len(store.open_live_orders(conn, "M1", env="demo")) == 1

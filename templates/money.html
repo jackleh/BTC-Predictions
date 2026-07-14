@@ -72,6 +72,8 @@
     .gate-footer.live {
         color: #6fbf73;
     }
+
+    .book-live { background: rgba(184,92,92,0.2); color: #ff6b6b; border: 1px solid rgba(184,92,92,0.6); }
 </style>
 
 <div class="book-head">
@@ -120,6 +122,20 @@
             <tr><td colspan="2">—</td></tr>
         </tbody>
     </table>
+</div>
+
+<div class="panel" id="liveOrdersPanel" style="display:none;">
+    <p class="label"><span class="book-badge book-live">LIVE ORDERS</span>
+    <span class="book-desc">open real-money orders currently resting at Kalshi (per env)</span></p>
+    <div style="overflow-x:auto;">
+    <table>
+        <thead>
+            <tr><th>Placed (UTC)</th><th>Env</th><th>Ticker</th><th>Side</th>
+                <th>Px</th><th>Qty</th><th>Filled</th></tr>
+        </thead>
+        <tbody id="liveOrdersBody"></tbody>
+    </table>
+    </div>
 </div>
 
 <div class="panel">
@@ -186,10 +202,27 @@ async function loadRecords() {
 
         renderRisk(data.risk);
         renderGate(data.gate);
+        renderLiveOrders(data.live_orders);
     } catch (error) {
         console.error('Error loading records:', error);
         document.getElementById('settledValue').textContent = 'Error';
     }
+}
+
+function renderLiveOrders(orders) {
+    const panel = document.getElementById('liveOrdersPanel');
+    if (!orders || orders.length === 0) { panel.style.display = 'none'; return; }
+    panel.style.display = 'block';
+    const esc = (s) => String(s).replace(/[&<>"]/g, (c) =>
+        ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+    const rows = orders.map((o) => {
+        const when = new Date(o.placed_ts * 1000).toISOString().slice(5, 16).replace('T', ' ');
+        return '<tr><td>' + when + '</td><td>' + esc(o.env).toUpperCase() + '</td><td>'
+            + esc(o.ticker) + '</td><td>' + esc(o.side).toUpperCase() + '</td><td>'
+            + o.price_cents + '¢</td><td>' + o.contracts + '</td><td>'
+            + o.filled_contracts + '</td></tr>';
+    });
+    document.getElementById('liveOrdersBody').innerHTML = rows.join('');
 }
 
 function renderGate(gate) {

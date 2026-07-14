@@ -164,10 +164,17 @@ filling, and settling. What a cap freezes is the flow of money:
   on-book only (live-faithful); model diagnostics (minute-Brier, fill
   quality, calibration) include everything. The on-book ledger resumes at
   00:00 UTC.
-- **Live mode:** the same caps hard-stop real orders (money flow literally
-  stops).
+- **Live mode:** the same caps cancel every real resting order via the
+  Kalshi API — that part is a genuine hard stop of REAL money flow — and
+  then fall through to the *exact same* off-book continuation paper mode
+  uses (a paper order/trade with `on_book=0`): the daemon keeps testing the
+  model non-stop, live or paper. Live-verified during the Task 8 demo smoke
+  (real cap trip → real API cancel → off-book paper continuation, all
+  observed against the demo account).
 - **KILLSWITCH** (touch the file) hard-stops new positions in every mode —
-  it's the operator's manual brake, not a money-book rule.
+  it's the operator's manual brake, not a money-book rule. Unlike a
+  daily-loss/consecutive-loss trip, KILLSWITCH returns immediately with no
+  continuation at all (not even off-book).
 
 All money values are integer **cents**. Typo'd or unknown keys make startup
 fail loudly (by design — a silently-ignored risk key is worse than a crash).
@@ -458,6 +465,182 @@ already have, not a forecast. Sizing uses the same `kelly_contracts` formula
 and the daemon's `max_contracts` cap, but assumes every historical fill was
 available at the simulated size — real book depth (and the replay's
 10%-of-volume fill cap) would constrain large stakes further.)
+
+## Live stack (demo-proven)
+
+Everything below trades **real Kalshi orders** — fake money on Kalshi's demo
+environment when `env = "demo"`, real money on prod when `env = "prod"`.
+Paper mode (the default, `mode = "paper"`) never touches this code path at
+all: `PaperBroker`/`paper_orders` are entirely separate from everything
+described here. The live stack was built test-first (Live-Stack Tasks 1–7)
+and then proven end-to-end against Kalshi's funded demo account
+(Live-Stack Task 8, 2026-07-13) — real orders placed, repriced, filled, and
+settled; real cap-trip, SIGTERM, restart, and KILLSWITCH behavior all
+observed against the live demo API. See
+`.superpowers/sdd/task-8-ls-report.md` for the full evidence (real order
+ids, a real fill dict, log lines).
+
+### Architecture
+
+- **`kalshi.py`** — `KalshiClient`: `create_order`/`cancel_order` (the real
+  V2 surface, `POST`/`DELETE /portfolio/events/orders`; buying NO is
+  expressed as selling YES at the complementary price, since Kalshi's order
+  book only has a YES side), `get_orders`, `get_fills`, `get_positions`,
+  `get_balance`. `parse_fill()` turns one raw fill object into
+  `{kalshi_order_id, trade_id, ticker, side, count, price_cents, ts,
+  is_taker}` — side/price are always **our** side and the price **we**
+  paid, regardless of which side of the book Kalshi's own fields describe.
+- **`live_orders` table + DAO (`store.py`)** — the local source of truth for
+  every order this process has placed or adopted: `kalshi_order_id`,
+  `client_order_id` (`be-{prediction_id}`, used to re-identify an order
+  across a crash), `env`, `status` (`working`/`filled`/`cancelled`/`lost`),
+  `filled_contracts`. `apply_live_fill_txn` commits the fill-dedupe claim,
+  the fill-quantity update, and the `trades` row **in one SQLite
+  transaction** — a crash mid-fill can never double-credit or silently drop
+  money.
+- **`LiveOrderEngine` (`live_engine.py`)** — `apply()` (place/cancel),
+  `poll_fills()` (dedupe + credit real fills into `trades` with
+  `mode="live"`), `reconcile()` (adopt orders whose ack was lost but
+  landed; flag genuinely lost orders loudly), `age_out_phantom_orders()`
+  (backstop for orders that filled/cancelled before ever being seen
+  resting), `cancel_all()` (used by startup, SIGTERM/SIGINT, KILLSWITCH,
+  and money-book halts).
+- **Scheduler wiring (`scheduler.py`)** — `quote_iteration`'s live branch:
+  real fills only (no paper trade-print matching), killswitch hard-stops
+  with a real `cancel_all`, a money-book halt (daily-loss/consecutive-loss)
+  cancels real orders and **continues off-book** exactly like paper mode
+  (see the corrected risk-limits note below), and real placement is capped
+  to 25% of displayed bid depth. `run_daemon` runs `live_startup_sweep`
+  before the event loop starts (reconcile → age-out → cancel-all, so a
+  restart never leaves an order unaccounted for) and installs `SIGTERM`/
+  `SIGINT` handlers that cancel every real order before exiting.
+- **Rails** — `config.py` rejects `mode="live"` + `execution="taker"`
+  outright (the live wiring only supports the maker/quote-loop path);
+  `risk_state_from_db` is mode-filtered (paper P&L can never trip or mask a
+  live halt, or vice versa); real placement is depth-capped; `run_daemon`
+  refuses to start if the real account balance has drifted more than 20%
+  below the configured `bankroll_cents` (config-drift protection); prod
+  live additionally requires `[gate] passed = true` (demo live does not —
+  it's fake money, meant for exactly this kind of rehearsal).
+
+### Demo runbook
+
+1. **Fund a demo account** (one-time, ~2 minutes, browser only — this step
+   is not automatable and this codebase will never attempt it: entering
+   payment details, even a published test card, is out of scope for any
+   agent/script). Go to `demo.kalshi.co`, sign up/log in, and fund the
+   account using Kalshi's published test debit card flow (a few dollars of
+   fake money is plenty for maker-scale test orders).
+2. **Create a demo API key** (Account → API Keys, on the demo site — a
+   separate keypair from your prod key) and store it like the prod key
+   (`~/.kalshi/btc-edge-demo.env`, `chmod 600`, never commit/print/echo):
+
+   ```bash
+   KALSHI_DEMO_API_KEY_ID=<demo-key-id>
+   KALSHI_DEMO_PRIVATE_KEY_PATH=/Users/<you>/.kalshi/btc-edge-demo.pem
+   ```
+3. **Write a demo config** — a *separate* `config.toml`-shaped file, and
+   point `db_path` at a *separate* database file so demo activity never
+   mixes with prod's paper-trading history:
+
+   ```toml
+   env = "demo"
+   mode = "live"
+   execution = "maker"          # the only live-supported path
+   bankroll_cents = 10000       # $100 demo bankroll -- see sizing table below
+   db_path = "/path/to/a/scratch/demo.db"
+   killswitch_path = "/path/to/a/scratch/KILLSWITCH_DEMO"   # keep distinct from prod's
+   ```
+4. **Run it** with the `--config` flag (added in Task 8 for exactly this):
+
+   ```bash
+   source ~/.kalshi/btc-edge-demo.env
+   uv run btc-edge run --config /path/to/demo-config.toml
+   ```
+
+   `run_daemon` asserts the balance guard before doing anything else — if
+   the demo account's real balance has drifted below 80% of
+   `bankroll_cents`, it refuses to start rather than size trades against
+   money that isn't there.
+5. **Watch it**: `uv run btc-edge health` (open live orders, today's
+   live-book P&L), `tail -f` its log, or query the scratch DB directly
+   (`SELECT * FROM live_orders`, `SELECT * FROM trades WHERE mode='live'`).
+6. **Stop it** with `Ctrl-C`/`SIGTERM` (cancels every real resting order
+   before exiting) or by touching the configured `killswitch_path` (halts
+   new placement immediately; remove the file to resume).
+
+### $100 sizing table
+
+With `bankroll_cents = 10000` and every other sizing knob at its default:
+
+| Knob | Value | Effect |
+|---|---|---|
+| `bankroll_cents` | `10000` | $100 total bankroll, used for Kelly/flat sizing |
+| `max_bankroll_pct` | `0.05` (default) | ≤ **$5** total stake per trade (`contracts × price_cents ≤ 500¢`) |
+| `max_daily_loss_cents` | `1000` (**recommended**, not the repo default) | **$10/day** on-book loss cap — freezes the live ledger and continues off-book (see below) past this |
+| `max_consecutive_losses` | `6` (default) | halts after 6 straight losing settlements |
+| `max_contracts` | `100` (default) | hard per-trade ceiling; only binds below the $5 stake cap when price < 5¢ |
+
+`max_daily_loss_cents` is **not** overridden by `bankroll_cents` — set it
+explicitly in your demo/live config (the repo default, `5000`, is sized for
+the $1,000 paper bankroll and is 50% of a $100 account, far too loose).
+
+### Going live for real — user-owned checklist
+
+**The gate is the whole point of this list — read it first, not last.**
+`uv run btc-edge gate` (or `gate --v2`) must print `overall: true` before
+step 4 below is anything but a live-fire test with real money and no
+statistical backing. As of this writing **the gate has never passed**: v1's
+Track A fails outright (see [Current status](#current-status)) and v2's
+checkpoint was a formal NO-GO. `config.py` enforces this in code for
+`env="prod"` (`load_config` raises if `mode="live"` and `[gate] passed` is
+not `true`), but that check only stops a *half-finished* flip — it cannot
+stop you from setting `passed = true` by hand before the gate has actually
+earned it. Don't.
+
+When the gate does genuinely pass:
+
+1. **Fund the real account** — same test-card-style browser flow as demo,
+   but on `kalshi.com` with a real payment method and real money. Size the
+   initial funding to what you're willing to lose; the sizing table above
+   applies identically to prod (same knobs, same formulas).
+2. **Generate a prod API key** if you haven't already (see
+   [Kalshi API key](#kalshi-api-key) above) — a separate keypair from demo.
+3. **Verification order** (each step gates the next; do not skip ahead):
+   1. Full test suite green (`uv run pytest -q`).
+   2. A demo smoke run like the one this section documents, on a *current*
+      build — re-run it after any change touching `kalshi.py`,
+      `live_engine.py`, or `scheduler.py`'s live branch, not just once ever.
+   3. `uv run btc-edge gate` (or `gate --v2`, matching whichever
+      `execution` you intend to run) prints `overall: true`.
+4. **Flip the config** — both of these together, never one without the
+   other:
+   ```toml
+   mode = "live"
+   [gate]
+   passed = true
+   ```
+   (`env` is unset/`"prod"` by default — do not set `env = "demo"` here, or
+   you'll be live-trading fake money against a real-money-shaped config.)
+5. **Restart the daemon** (`launchctl unload` then `launchctl load`, or
+   `launchctl kickstart -k gui/$(id -u)/com.jackleh.btc-edge`) and watch the
+   first several intervals closely (`uv run btc-edge health`, `tail -f
+   logs/daemon.err`, `get_orders` against the real API) before trusting it
+   unattended.
+
+### Risk-limit halt behavior (corrected)
+
+`config.toml`'s risk-limit comment previously said a live-mode cap
+"hard-stops real orders," which read as if the whole daemon stopped. It
+doesn't. Live-verified during the Task 8 demo smoke (a real cap trip,
+watched end to end): a daily-loss/consecutive-loss breach cancels every
+**real** resting order via the Kalshi API — that part genuinely is a hard
+stop of real money flow — and then the tick falls through to the exact
+same off-book continuation paper mode already uses (a paper order/trade
+recorded with `on_book=0`): the daemon keeps testing the model non-stop,
+live or paper, exactly like a daily-loss halt in paper mode. The only
+control that's a true full stop with no continuation at all is
+**KILLSWITCH** — see [Killswitch](#killswitch) above.
 
 ## Current status
 

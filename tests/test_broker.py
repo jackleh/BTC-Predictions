@@ -88,6 +88,15 @@ def test_risk_state_ignores_off_book_trades(tmp_path):
     assert rs.daily_loss_cents == -4000        # off-book -9000 excluded
     assert rs.consecutive_losses == 2          # on-book run only
 
+def test_risk_state_mode_filter(tmp_path):
+    conn, pid = _setup(tmp_path)
+    for mode, pnl in (("paper", -9000), ("live", -1000)):
+        tid = store.insert_trade(conn, prediction_id=pid, ticker="M1", mode=mode,
+            side="yes", contracts=1, price_cents=50, fee_cents=0, ts=1000)
+        store.settle_trade(conn, tid, "no", pnl)
+    rs = broker.risk_state_from_db(conn, 0, str(tmp_path / "K"), mode="live")
+    assert rs.daily_loss_cents == -1000            # paper -9000 invisible
+
 def test_apply_paper_fill_inherits_order_book_flag(tmp_path):
     conn, pid = _setup(tmp_path)
     oid = store.insert_paper_order(conn, prediction_id=pid, ticker="M1", side="yes",

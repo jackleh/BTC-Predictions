@@ -1,4 +1,5 @@
 import dataclasses
+from typing import Callable
 from .config import Config
 from .decision import size_for
 from .store import Quote
@@ -57,7 +58,8 @@ def desired_orders(
     quote: Quote,
     open_orders: list[RestingOrder],
     has_position: bool,
-    cfg: Config
+    cfg: Config,
+    size_cap_fn: Callable[[str], int] | None = None,
 ) -> list[QuoteAction]:
     """Determine what orders to place/cancel based on prediction and market state.
 
@@ -67,6 +69,13 @@ def desired_orders(
         open_orders: List of currently open orders
         has_position: Whether we have an open position
         cfg: Configuration
+        size_cap_fn: Optional side ("yes"/"no") -> max contracts for that
+            side. When provided, the per-side size computed below is capped
+            BEFORE the existing-order diff, so a resting order already at
+            the capped size/price is a no-op instead of churning every tick
+            (cancel+place, losing queue priority) against an uncapped
+            recomputation. Omit for byte-identical behavior to before this
+            parameter existed (paper/replay callers).
 
     Returns:
         List of QuoteActions to execute
@@ -87,6 +96,8 @@ def desired_orders(
     # Process YES side
     yes_price = desired_price(p_hat * 100, quote.yes_bid, cfg.maker_margin_cents)
     yes_size = size_for(p_hat, yes_price, cfg) if yes_price is not None else 0
+    if size_cap_fn is not None and yes_size > 0:
+        yes_size = min(yes_size, size_cap_fn("yes"))
 
     existing_yes = existing_by_side.get("yes")
     if yes_price is not None and yes_size > 0:
@@ -112,6 +123,8 @@ def desired_orders(
     # Process NO side
     no_price = desired_price((1 - p_hat) * 100, quote.no_bid, cfg.maker_margin_cents)
     no_size = size_for(1 - p_hat, no_price, cfg) if no_price is not None else 0
+    if size_cap_fn is not None and no_size > 0:
+        no_size = min(no_size, size_cap_fn("no"))
 
     existing_no = existing_by_side.get("no")
     if no_price is not None and no_size > 0:

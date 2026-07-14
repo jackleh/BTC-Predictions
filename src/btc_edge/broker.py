@@ -69,16 +69,25 @@ def apply_paper_fill(conn, order_row, add_contracts: int, ts: int) -> int:
         price_cents=order_row["price_cents"], fee_cents=0, ts=ts,
         on_book=order_row["on_book"])
 
-def risk_state_from_db(conn, day_start_ts: int, killswitch_path: str) -> RiskState:
+def risk_state_from_db(conn, day_start_ts: int, killswitch_path: str,
+                       mode: str = "paper") -> RiskState:
+    """Money-book risk state, scoped to one ledger (`mode`).
+
+    Live and paper P&L must never mix: a live account's risk halt has to be
+    driven by real settled losses only (paper history can't trip -- or mask
+    -- a live halt), and vice versa. Defaults to "paper" so every existing
+    caller (the v1/paper daemon, and every pre-mode-filter test) keeps its
+    prior unfiltered-within-paper behavior unchanged.
+    """
     row = conn.execute(
         "SELECT COALESCE(SUM(pnl_cents),0) s FROM trades "
-        "WHERE status='settled' AND on_book=1 AND ts>=?",
-        (day_start_ts,)).fetchone()
+        "WHERE status='settled' AND on_book=1 AND ts>=? AND mode=?",
+        (day_start_ts, mode)).fetchone()
     daily = min(0, row["s"])
     consec = 0
     for t in conn.execute(
-            "SELECT pnl_cents FROM trades WHERE status='settled' AND on_book=1 "
-            "ORDER BY id DESC LIMIT 20"):
+            "SELECT pnl_cents FROM trades WHERE status='settled' AND on_book=1 AND mode=? "
+            "ORDER BY id DESC LIMIT 20", (mode,)):
         if t["pnl_cents"] < 0:
             consec += 1
         else:

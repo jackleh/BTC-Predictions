@@ -41,6 +41,26 @@
             color: var(--ink);
         }
 
+        .env-badge {
+            font-weight: bold;
+            letter-spacing: 0.08em;
+            padding: 0.2rem 0.6rem;
+            border-radius: 4px;
+            font-size: 0.75rem;
+        }
+
+        .env-badge-demo {
+            background: rgba(224, 169, 78, 0.15);
+            color: #e0a94e;
+            border: 1px solid rgba(224, 169, 78, 0.5);
+        }
+
+        .env-badge-live {
+            background: rgba(184, 92, 92, 0.2);
+            color: #ff6b6b;
+            border: 1px solid rgba(184, 92, 92, 0.6);
+        }
+
         nav a {
             color: var(--ink);
             text-decoration: none;
@@ -133,6 +153,13 @@
 <body>
     <nav>
         <div class="branding">BTC-Edge</div>
+        {% if cfg is defined and cfg is not none %}
+            {% if cfg.env == "demo" %}
+                <span class="env-badge env-badge-demo">DEMO</span>
+            {% elif cfg.env == "prod" and cfg.mode == "live" %}
+                <span class="env-badge env-badge-live">LIVE</span>
+            {% endif %}
+        {% endif %}
         <a href="/" {% if request.endpoint == 'index' %}class="active"{% endif %}>Signals</a>
         <a href="/model" {% if request.endpoint == 'model_page' %}class="active"{% endif %}>Model</a>
         <a href="/money" {% if request.endpoint == 'money_page' %}class="active"{% endif %}>Money Book</a>

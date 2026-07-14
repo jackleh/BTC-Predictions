@@ -45,7 +45,9 @@ def main(argv=None):
     el = sub.add_parser("export-ledger")
     el.add_argument("--out", help="output path for the ledger JSON "
                     "(default: <cfg.models_dir>/ledger.json)")
-    sub.add_parser("run")
+    run_p = sub.add_parser("run")
+    run_p.add_argument("--config", help="path to a config.toml (default: config.toml in cwd)")
+    sub.add_parser("health")
     wp = sub.add_parser("web")
     wp.add_argument("--port", type=int, default=8080, help="port to listen on (default: 8080)")
     args = ap.parse_args(argv)
@@ -242,4 +244,60 @@ def main(argv=None):
         app.run(host="127.0.0.1", port=args.port)
     elif args.cmd == "run":
         from . import scheduler
-        scheduler.run_daemon(load_config())
+        scheduler.run_daemon(load_config(args.config))
+    elif args.cmd == "health":
+        import os
+        from . import store
+        try:
+            cfg = load_config()
+        except Exception as e:
+            print(f"config: FAILED to load ({e})")
+            return
+        print(f"env={cfg.env}  mode={cfg.mode}  gate_passed={cfg.gate_passed}")
+
+        log_path = "logs/daemon.err"
+        try:
+            age_s = time.time() - os.path.getmtime(log_path)
+            print(f"daemon log ({log_path}): last write {age_s:.0f}s ago")
+        except OSError:
+            print(f"daemon log ({log_path}): not found")
+
+        try:
+            conn = store.connect_ro(cfg.db_path)
+        except Exception as e:
+            print(f"db ({cfg.db_path}): unavailable ({e})")
+            return
+        try:
+            try:
+                open_orders = store.open_live_orders(conn, env=cfg.env)
+                print(f"open live orders (DB, env={cfg.env}): {len(open_orders)}")
+            except Exception as e:
+                print(f"open live orders (DB): error ({e})")
+
+            # API resting count: only attempted when creds are actually
+            # configured for this env (never require network / never crash
+            # when running e.g. on a box with no Kalshi credentials at all).
+            if cfg.kalshi_key_id and cfg.kalshi_private_key_path:
+                try:
+                    from . import kalshi
+                    kc = kalshi.from_config(cfg)
+                    resting = kc.get_orders(status="resting").get("orders", [])
+                    print(f"open live orders (API resting): {len(resting)}")
+                except Exception as e:
+                    print(f"open live orders (API resting): unavailable ({e})")
+            else:
+                print("open live orders (API resting): skipped (no credentials configured)")
+
+            now = int(time.time())
+            day_start = now - now % 86400
+            for mode in ("paper", "live"):
+                try:
+                    row = conn.execute(
+                        "SELECT COALESCE(SUM(pnl_cents),0) s FROM trades "
+                        "WHERE status='settled' AND on_book=1 AND ts>=? AND mode=?",
+                        (day_start, mode)).fetchone()
+                    print(f"today's {mode}-book P&L: {row['s'] / 100:+.2f}")
+                except Exception as e:
+                    print(f"today's {mode}-book P&L: error ({e})")
+        finally:
+            conn.close()

@@ -5,6 +5,7 @@ import tomllib
 @dataclasses.dataclass(frozen=True)
 class Config:
     mode: str = "paper"
+    env: str = "prod"
     series_ticker: str = "KXBTC15M"
     horizon_minutes: int = 15
     entry_delay_s: int = 5
@@ -23,6 +24,12 @@ class Config:
     models_dir: str = "models"
     killswitch_path: str = "KILLSWITCH"
     kalshi_base: str = "https://api.elections.kalshi.com/trade-api/v2"
+    # Live-verified 2026-07-13 (see config.toml discovery notes): BOTH this host and the
+    # previously-recorded alternative (demo-api.kalshi.co) are live and return identical,
+    # authenticated responses for the same demo account. external-api.demo.kalshi.co is used as
+    # the default because Kalshi's own docs (docs.kalshi.com/getting_started/demo_env) state it
+    # is "the recommended Trade API root" for the demo environment.
+    kalshi_demo_base: str = "https://external-api.demo.kalshi.co/trade-api/v2"
     gate_passed: bool = False
     kalshi_key_id: str = ""
     kalshi_private_key_path: str = ""
@@ -41,6 +48,8 @@ def load_config(path: str | None = None) -> Config:
     if os.path.exists(path):
         with open(path, "rb") as f:
             raw = tomllib.load(f)
+    # Capture whether kalshi_base was explicitly set in TOML before env-var injection
+    toml_had_base = "kalshi_base" in raw
     gate = raw.pop("gate", {})
     if unknown_gate := set(gate) - {"passed"}:
         raise ValueError(
@@ -55,10 +64,32 @@ def load_config(path: str | None = None) -> Config:
         raise ValueError(
             f"unknown config key(s) in {path}: {', '.join(sorted(unknown))}")
     cfg = Config(**raw)
-    if cfg.mode == "live" and not cfg.gate_passed:
+    if cfg.env not in ("prod", "demo"):
+        raise ValueError(f"unknown env {cfg.env!r}")
+    if cfg.env == "demo":
+        cfg = dataclasses.replace(
+            cfg,
+            kalshi_base=(raw["kalshi_base"] if toml_had_base else cfg.kalshi_demo_base),
+            kalshi_key_id=os.environ.get("KALSHI_DEMO_API_KEY_ID", ""),
+            kalshi_private_key_path=os.environ.get("KALSHI_DEMO_PRIVATE_KEY_PATH", ""))
+    if cfg.mode == "live" and cfg.env == "prod" and not cfg.gate_passed:
         raise ValueError("mode=live requires [gate] passed=true (both validation tracks)")
     if cfg.mode not in ("paper", "live"):
         raise ValueError(f"unknown mode {cfg.mode!r}")
     if cfg.execution not in ("maker", "taker"):
         raise ValueError(f"unknown execution {cfg.execution!r}")
+    if cfg.mode == "live" and cfg.execution == "taker":
+        # The live rails wire only the maker/quote-loop path: run_cycle's v1
+        # taker entry is suppressed in maker mode (maker_mode_no_exec), and
+        # its risk read is paper-scoped -- so a live+taker daemon would place
+        # real taker orders blind to real live losses. Reject the combo
+        # outright rather than ship an unsupported real-money path.
+        raise ValueError("live mode requires execution=maker (taker live path unsupported)")
+    if cfg.env == "demo" and cfg.db_path == Config().db_path:
+        # Cheap guard (full fix deferred: trades has no env column). Without
+        # a separate db_path, a demo live fill is indistinguishable from a
+        # prod one in risk_state_from_db(mode="live") on a shared DB -- a
+        # demo win could mask a real prod daily-loss halt. Force a separate
+        # db_path for demo rather than ship that footgun.
+        raise ValueError("env=demo must not use the production db_path; set a separate db_path")
     return cfg

@@ -612,7 +612,10 @@ def test_live_startup_sweep_notifies_lost_order(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(scheduler.notify, "notify",
                         lambda t, b: calls.append((t, b)) or True)
-    scheduler.live_startup_sweep(eng, conn, now_ts=200)
+    # now_ts well past the reconcile lost-closure age grace (max_age_s=120):
+    # this order is genuinely gone (age 200s), not within the resting-list
+    # propagation window, so it must be closed 'lost' and notified.
+    scheduler.live_startup_sweep(eng, conn, now_ts=300)
     row = conn.execute("SELECT status FROM live_orders WHERE client_order_id='be-1'").fetchone()
     assert row["status"] == "lost"
     assert len(calls) == 1 and "order lost" in calls[0][0]

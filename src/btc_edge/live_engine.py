@@ -170,7 +170,7 @@ class LiveOrderEngine:
             log.exception("poll_fills: fatal error for %s", ticker)
         return trade_ids
 
-    def reconcile(self, ticker: str, now_ts: int) -> None:
+    def reconcile(self, ticker: str, now_ts: int, max_age_s: int = 120) -> None:
         try:
             resp = self.kc.get_orders(ticker=ticker, status="resting")
         except Exception:
@@ -184,6 +184,17 @@ class LiveOrderEngine:
             # in the API's resting set: poll for a fill we might have missed;
             # if it's still not fully filled after that, the API no longer
             # has it resting and it's not ours anymore -- flag it lost, loudly.
+            #
+            # AGE GRACE (matches age_out_phantom_orders' max_age_s): now that
+            # reconcile runs concurrently with the quote loop (C2), an order
+            # placed within Kalshi's ~1s resting-list propagation window can
+            # momentarily be absent from a status=resting read. Closing such
+            # a fresh order 'lost' on a single not-in-resting read would
+            # false-alarm AND leave the quoter free to place a duplicate
+            # same-side real order (transiently breaking one-per-side). Only
+            # close 'lost' once the order is also older than the grace; a
+            # younger one is left 'working' for the next pass (by then either
+            # resting-list-propagated, filled, or genuinely gone -> lost).
             for row in store.open_live_orders(self.conn, ticker, self.cfg.env):
                 if row["kalshi_order_id"] is None or row["kalshi_order_id"] in api_ids:
                     continue
@@ -193,11 +204,14 @@ class LiveOrderEngine:
                     log.exception("reconcile: poll_fills failed for %s", ticker)
                 refreshed = self.conn.execute(
                     "SELECT * FROM live_orders WHERE id=?", (row["id"],)).fetchone()
-                if refreshed is not None and refreshed["status"] == "working":
-                    store.close_live_order(self.conn, row["id"], "lost", now_ts)
-                    log.error("LIVE ORDER LOST: live_id=%s kalshi_order_id=%s ticker=%s "
-                              "-- API no longer resting it and it never filled",
-                              row["id"], row["kalshi_order_id"], ticker)
+                if refreshed is None or refreshed["status"] != "working":
+                    continue
+                if now_ts - refreshed["placed_ts"] < max_age_s:
+                    continue  # too fresh: within the resting-list propagation window
+                store.close_live_order(self.conn, row["id"], "lost", now_ts)
+                log.error("LIVE ORDER LOST: live_id=%s kalshi_order_id=%s ticker=%s "
+                          "-- API no longer resting it and it never filled",
+                          row["id"], row["kalshi_order_id"], ticker)
 
             # (b) an API resting order with a be-% client_order_id that we
             # don't already track by kalshi_order_id: either adopt it (we

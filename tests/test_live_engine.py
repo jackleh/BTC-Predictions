@@ -198,11 +198,33 @@ def test_reconcile_scopes_to_engine_env(tmp_path):
         prediction_id=12, ticker="M1", env="prod", side="yes", price_cents=47,
         contracts=5, placed_ts=1000)
     kc.resting = []  # demo API has nothing resting
-    eng.reconcile("M1", 1100)
+    eng.reconcile("M1", 1000 + 121)  # past the lost-closure age grace (see below)
     statuses = {r["env"]: r["status"]
                 for r in conn.execute("SELECT env, status FROM live_orders")}
     # demo row: lost (API state wins); prod row: NOT this engine's to touch
     assert statuses == {"demo": "lost", "prod": "working"}
+
+def test_reconcile_lost_closure_respects_age_grace(tmp_path):
+    # Follow-up (final-review Minor->Important): now that reconcile runs
+    # concurrently with the quote loop (C2), an order placed within Kalshi's
+    # ~1s resting-list propagation window can momentarily be absent from a
+    # status=resting read. reconcile's step-(a) lost-closure must NOT close
+    # such a fresh order 'lost' on a single not-in-resting read (false alarm
+    # + duplicate same-side real order); it must honor the SAME age grace
+    # (max_age_s=120) age_out_phantom_orders already uses. A young order
+    # absent from resting + no fill is left 'working' for the next pass; the
+    # same order once aged past the grace is closed 'lost'.
+    eng, conn, kc = _eng(tmp_path)  # CFG env="demo"
+    store.insert_live_order(conn, kalshi_order_id="kd1", client_order_id="be-11",
+        prediction_id=11, ticker="M1", env="demo", side="yes", price_cents=47,
+        contracts=5, placed_ts=1000)
+    kc.resting = []  # API resting list doesn't (yet) show it, no fill either
+    eng.reconcile("M1", 1010)  # only 10s old -> propagation window, leave working
+    assert store.open_live_orders(conn, "M1")[0]["status"] == "working"
+    eng.reconcile("M1", 1130)  # now 130s old, still absent -> genuinely lost
+    assert store.open_live_orders(conn, "M1") == []
+    assert conn.execute("SELECT status FROM live_orders WHERE kalshi_order_id='kd1'"
+                        ).fetchone()["status"] == "lost"
 
 def test_reconcile_adoption_never_writes_a_different_envs_row(tmp_path):
     # Two 'working' NULL-id rows share a client_order_id across envs (a

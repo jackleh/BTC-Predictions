@@ -70,6 +70,9 @@ def main(argv=None):
                     help="evaluate the v2 maker strategy: Track A via run_maker_replay "
                          "against the v2 (market-anchored) model instead of v1's taker replay; "
                          "Track B (paper_summary) is unchanged")
+    he = sub.add_parser("holdout-eval")
+    he.add_argument("--pin-end", type=int, default=1782431100,
+                    help="pinned evaluation timestamp (default: 1782431100)")
     el = sub.add_parser("export-ledger")
     el.add_argument("--out", help="output path for the ledger JSON "
                     "(default: <cfg.models_dir>/ledger.json)")
@@ -281,6 +284,53 @@ def main(argv=None):
             for r in gate_eval["reasons"]:
                 print(f"  - {r}")
         exit(0 if gate_eval["overall"] else 1)
+    elif args.cmd == "holdout-eval":
+        import os
+        from . import model as model_mod, movestats, replay_v2, store
+        cfg = load_config()
+        conn = store.connect_ro(cfg.db_path)
+        stats = movestats.load_stats("models/move_stats.json")
+
+        # Compute min_close_ts for the holdout period
+        min_close_ts = args.pin_end + cfg.horizon_minutes * 60
+
+        # Load and evaluate baseline model
+        bl_model = model_mod.load("models/holdout/baseline")
+        bl_result = replay_v2.run_maker_replay(conn, bl_model, stats, cfg,
+                                               price_source="binance",
+                                               fill_mode="prints",
+                                               min_close_ts=min_close_ts)
+
+        # Load and evaluate flow model
+        fl_model = model_mod.load("models/holdout/flow")
+        fl_result = replay_v2.run_maker_replay(conn, fl_model, stats, cfg,
+                                               price_source="binance",
+                                               fill_mode="prints",
+                                               min_close_ts=min_close_ts)
+
+        # Print baseline metrics
+        bl_fill_rate = (bl_result.orders_filled / bl_result.orders_placed) if bl_result.orders_placed else 0.0
+        print(f"baseline: n_traded={bl_result.n_traded} pnl={bl_result.pnl_cents} "
+              f"fill-rate={bl_fill_rate:.4f} brier_traded_model={bl_result.brier_traded_model} "
+              f"brier_traded_price={bl_result.brier_traded_price}")
+
+        # Print flow metrics
+        fl_fill_rate = (fl_result.orders_filled / fl_result.orders_placed) if fl_result.orders_placed else 0.0
+        print(f"flow: n_traded={fl_result.n_traded} pnl={fl_result.pnl_cents} "
+              f"fill-rate={fl_fill_rate:.4f} brier_traded_model={fl_result.brier_traded_model} "
+              f"brier_traded_price={fl_result.brier_traded_price}")
+
+        # Verdict block (verbatim from brief)
+        crit_a = fl_result.brier_traded_model is not None and \
+                 fl_result.brier_traded_model < fl_result.brier_traded_price
+        crit_b = fl_result.brier_traded_model is not None and \
+                 bl_result.brier_traded_model is not None and \
+                 fl_result.brier_traded_model < bl_result.brier_traded_model
+        print("PRE-REGISTERED CRITERIA (spec 2026-07-14 flow-features §4):")
+        print(f"  (a) flow traded-brier beats entry prices: {crit_a}")
+        print(f"  (b) flow traded-brier beats matched baseline: {crit_b}")
+        print(f"VERDICT: {'PASS' if (crit_a and crit_b) else 'FAIL'}")
+        sys.exit(0 if (crit_a and crit_b) else 1)
     elif args.cmd == "export-ledger":
         import os
         from . import model as model_mod, movestats, replay_v2, store

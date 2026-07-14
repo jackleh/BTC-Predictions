@@ -15,6 +15,7 @@ MARK = 1783868400
 
 class M2:
     version = "vstub"; train_end_ts = 0
+    feature_names: list = []  # no flow names -> needs_flow gate stays False
     def __init__(self, p): self.p = p
     def predict_p_up(self, f): return self.p
 

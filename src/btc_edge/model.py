@@ -58,6 +58,10 @@ class Model:
         self.train_end_ts = meta["train_end_ts"]
         self._names = meta["feature_names"]
 
+    @property
+    def feature_names(self) -> list:
+        return list(self._names)
+
     def predict_p_up(self, feats: dict) -> float:
         x = np.array([[feats[k] for k in self._names]])
         raw = float(self._clf.predict_proba(x)[0, 1])

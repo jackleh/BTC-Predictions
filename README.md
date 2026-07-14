@@ -955,13 +955,24 @@ Pinned dataset: `n=62267` rows, `27` columns (flow) / `18` columns
 |---|---|---|---|---|---|
 | baseline (18 feat) | 480 | 94.67% | +$1,517.11 | 0.23391 | 0.22632 |
 | flow (27 feat) | 480 | 94.12% | +$1,480.28 | 0.23615 | 0.22460 |
-| *incumbent reference (already-published deployed v2 gate replay, n=1,049, different window)* | — | — | +$3,148.57 | 0.23575 | 0.22933 |
+| *incumbent reference (already-published deployed v2 gate replay, n=1,049, same settled-market universe)* | — | — | +$3,148.57 | 0.23575 | 0.22933 |
 
-(The incumbent-reference row is kept for context only — different trade
-count and window than this holdout, not a like-for-like column. Both this
-holdout's baseline and flow briers land close to that reference, so the
-holdout window looks representative of the model family's usual
-behavior, not an outlier slice.)
+(The incumbent-reference row is kept for context only — it is not a
+like-for-like column, but the reason is *not* the evaluation window: the
+window is identical. `PIN_TS` deliberately equals the incumbent's
+`train_end_ts`, so both replays' boundaries compute to the same
+`close_ts > 1782432000`, and the settled-market universe behind both is
+the same 1,662 `KXBTC15M` markets — DB-verified: `SELECT count(*) FROM
+kalshi_markets WHERE ticker LIKE 'KXBTC15M%' AND result IN ('yes','no')
+AND close_ts > 1782432000` → 1,662. The 480 vs 1,049 trade-count gap is
+model-instance behavior: walk-forward `val_days=7` sets the holdout
+pair's `train_end_ts` to 1781826300, ~7 days earlier than the
+incumbent's 1782431100, and the pair trained only on prints-covered-era
+rows — so these models produce a different p̂ distribution and take
+fewer perceived edges on the same markets. Both this holdout's baseline
+and flow briers land close to the incumbent reference, so the holdout
+evaluation looks representative of the model family's usual behavior,
+not an outlier slice.)
 
 **Criteria:**
 - (a) flow beats entry prices: **False** (0.23615 > 0.22460)

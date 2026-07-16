@@ -77,7 +77,12 @@ def decide(p_up: float, quote: Quote, cfg: Config, risk: RiskState) -> Decision:
         action, ev, price, p_win = "buy_no", ev_no, quote.no_ask, 1 - p_up
     if ev == float("-inf"):
         return Decision("skip", reason="wide_or_empty_book")
-    if ev < cfg.min_ev_cents:
+    # High-price band (theory D): entries above high_price_cents must clear
+    # extra edge, mirroring the maker-side rule in quoter._priced_with_band.
+    threshold = cfg.min_ev_cents
+    if price > cfg.high_price_cents:
+        threshold += cfg.high_price_extra_margin_cents
+    if ev < threshold:
         return Decision("skip", ev_cents=ev, reason="no_edge")
     n = _size(p_win, price, cfg)
     if n == 0:

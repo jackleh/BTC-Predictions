@@ -24,6 +24,8 @@ MARGINS = (2.0, 3.0, 4.0, 6.0, 8.0)
 MIN_EVS = (2.0, 4.0, 6.0, 8.0, None)  # None = taker fallback off (maker-only)
 STARTS = (1,)          # quote_start_minute grid (1 = quote from the first minute)
 IMPROVES = (True,)     # maker_improve grid (True = improve-by-1c behavior)
+EXTRAS = (0.0,)        # high-price extra-margin grid (0 = band disabled; band edge 60c)
+HIGH_PRICE_CENTS = 60  # fixed band edge for the extras dimension
 
 @dataclasses.dataclass
 class SweepRow:
@@ -32,6 +34,7 @@ class SweepRow:
     min_ev: float | None
     start: int = 1
     improve: bool = True
+    extra: float = 0.0
     trades: int = 0
     wins: int = 0
     taker_trades: int = 0
@@ -49,7 +52,7 @@ class SweepRow:
                 if self.first_close_ts else 0.0)
         return {
             "scale": self.scale, "margin": self.margin, "min_ev": self.min_ev,
-            "start": self.start, "improve": self.improve,
+            "start": self.start, "improve": self.improve, "extra": self.extra,
             "trades": self.trades, "wins": self.wins,
             "taker_trades": self.taker_trades,
             "maker_fills": self.trades - self.taker_trades,
@@ -106,7 +109,8 @@ def _make_p_lookup(cache: dict, art: dict | None, scale: float):
 def run_sweep(conn, cfg: Config, base_model, shrink_art: dict | None, stats,
               min_close_ts: int, max_close_ts: int | None,
               scales=SCALES, margins=MARGINS, min_evs=MIN_EVS,
-              starts=STARTS, improves=IMPROVES, fill_mode="prints",
+              starts=STARTS, improves=IMPROVES, extras=EXTRAS,
+              fill_mode="prints",
               price_source="binance", progress=None) -> list[dict]:
     train_boundary = max(base_model.train_end_ts + cfg.horizon_minutes * 60,
                          min_close_ts or 0)
@@ -122,15 +126,18 @@ def run_sweep(conn, cfg: Config, base_model, shrink_art: dict | None, stats,
     cache = build_p_cache(conn, base_model, stats, cfg, markets,
                           price_source, progress)
 
-    configs = [(s, mg, ev, st, im) for s in scales for mg in margins
-               for ev in min_evs for st in starts for im in improves]
+    configs = [(s, mg, ev, st, im, ex) for s in scales for mg in margins
+               for ev in min_evs for st in starts for im in improves
+               for ex in extras]
     rows = {c: SweepRow(*c) for c in configs}
-    cfg_variants = {(mg, ev, st, im): dataclasses.replace(
+    cfg_variants = {(mg, ev, st, im, ex): dataclasses.replace(
                         cfg, maker_margin_cents=mg,
                         min_ev_cents=ev if ev is not None else cfg.min_ev_cents,
-                        quote_start_minute=st, maker_improve=im)
+                        quote_start_minute=st, maker_improve=im,
+                        high_price_cents=HIGH_PRICE_CENTS,
+                        high_price_extra_margin_cents=ex)
                     for mg in margins for ev in min_evs
-                    for st in starts for im in improves}
+                    for st in starts for im in improves for ex in extras}
     lookups = {s: _make_p_lookup(cache, shrink_art, s) for s in scales}
 
     skipped_no_prints = 0
@@ -153,9 +160,10 @@ def run_sweep(conn, cfg: Config, base_model, shrink_art: dict | None, stats,
         month = dt.datetime.fromtimestamp(
             mkt["close_ts"], dt.UTC).strftime("%Y-%m")
         for c in configs:
-            s, mg, ev, st, im = c
+            s, mg, ev, st, im, ex = c
             sim = simulate_market(
-                conn, mkt, cfg_variants[(mg, ev, st, im)], fill_mode=fill_mode,
+                conn, mkt, cfg_variants[(mg, ev, st, im, ex)],
+                fill_mode=fill_mode,
                 market_prints=market_prints, prints_by_minute=buckets,
                 candles=candles, taker_fallback=ev is not None,
                 p_lookup=lookups[s])

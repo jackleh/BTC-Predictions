@@ -45,6 +45,14 @@ class Config:
     # first to be picked off). False: join the bid instead, keeping existing
     # queue depth ahead of us as an adverse-selection buffer.
     maker_improve: bool = True
+    # Price-band selectivity (edge-lab theory D): entries whose own-side
+    # price would exceed high_price_cents must clear an EXTRA
+    # high_price_extra_margin_cents of edge (maker margin and taker min-EV
+    # alike). Defaults disable the band entirely (101c is unreachable).
+    # Motivation: 60-80c entries were the weakest fills band per-trade in
+    # the 2026-07-16 breakdown.
+    high_price_cents: int = 101
+    high_price_extra_margin_cents: float = 0.0
     quote_loop_seconds: int = 30
     quote_window_start_s: int = 60
     quote_window_end_s: int = 780

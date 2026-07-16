@@ -28,6 +28,25 @@ def test_desired_orders_maker_improve_false_joins_bid():
     acts = desired_orders(0.55, Q, [], False, cfg)
     assert [(a.op, a.side, a.price_cents) for a in acts] == [("place", "yes", 47)]
 
+def test_high_price_band_requires_extra_margin():
+    # p̂=0.92 vs empty book: willing = 92-2 = 90 > band edge 60 -> re-derive
+    # with margin+extra: willing = 92-2-8 = 82.
+    cfg = dataclasses.replace(CFG, high_price_cents=60,
+                              high_price_extra_margin_cents=8.0)
+    q_hi = Quote("M", 0, yes_bid=0, yes_ask=95, no_bid=0, no_ask=100)
+    acts = desired_orders(0.92, q_hi, [], False, cfg)
+    places = [(a.side, a.price_cents) for a in acts if a.op == "place"]
+    assert ("yes", 82) in places
+    # below the band edge nothing changes: p̂=0.55 rests at 48 as ever
+    acts2 = desired_orders(0.55, Q, [], False, cfg)
+    assert [(a.op, a.side, a.price_cents) for a in acts2] == [("place", "yes", 48)]
+
+def test_high_price_band_disabled_by_default():
+    q_hi = Quote("M", 0, yes_bid=0, yes_ask=95, no_bid=0, no_ask=100)
+    acts = desired_orders(0.92, q_hi, [], False, CFG)
+    places = [(a.side, a.price_cents) for a in acts if a.op == "place"]
+    assert ("yes", 90) in places   # plain willing = 92-2, no extra applied
+
 def test_place_both_sides_when_flat_and_wide_value():
     # p̂=0.55: YES willing 53 → improve to 48; NO willing (45−2)=43 < no_bid 52 → None
     acts = desired_orders(0.55, Q, [], False, CFG)

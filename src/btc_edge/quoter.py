@@ -59,6 +59,18 @@ def desired_price(p_win_cents: float, best_bid: int, margin: float,
     # Book is above willingness
     return None
 
+def _priced_with_band(p_win_cents: float, best_bid: int, cfg: Config) -> int | None:
+    """desired_price plus the high-price band rule (theory D): a quote that
+    would rest above high_price_cents must clear the extra margin too."""
+    price = desired_price(p_win_cents, best_bid, cfg.maker_margin_cents,
+                          improve=cfg.maker_improve)
+    if price is not None and price > cfg.high_price_cents:
+        price = desired_price(
+            p_win_cents, best_bid,
+            cfg.maker_margin_cents + cfg.high_price_extra_margin_cents,
+            improve=cfg.maker_improve)
+    return price
+
 def desired_orders(
     p_hat: float,
     quote: Quote,
@@ -100,8 +112,7 @@ def desired_orders(
         existing_by_side[order.side] = order
 
     # Process YES side
-    yes_price = desired_price(p_hat * 100, quote.yes_bid, cfg.maker_margin_cents,
-                              improve=cfg.maker_improve)
+    yes_price = _priced_with_band(p_hat * 100, quote.yes_bid, cfg)
     yes_size = size_for(p_hat, yes_price, cfg) if yes_price is not None else 0
     if size_cap_fn is not None and yes_size > 0:
         yes_size = min(yes_size, size_cap_fn("yes"))
@@ -128,8 +139,7 @@ def desired_orders(
             actions.append(QuoteAction(op="cancel", order_id=existing_yes.id))
 
     # Process NO side
-    no_price = desired_price((1 - p_hat) * 100, quote.no_bid, cfg.maker_margin_cents,
-                             improve=cfg.maker_improve)
+    no_price = _priced_with_band((1 - p_hat) * 100, quote.no_bid, cfg)
     no_size = size_for(1 - p_hat, no_price, cfg) if no_price is not None else 0
     if size_cap_fn is not None and no_size > 0:
         no_size = min(no_size, size_cap_fn("no"))

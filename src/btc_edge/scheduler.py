@@ -8,7 +8,7 @@ import time
 from typing import Callable
 from . import broker as broker_mod
 from . import decision as decision_mod
-from . import features, fills, kalshi, movestats, notify, quoter, store
+from . import features, fills, kalshi, movestats, notify, ops, quoter, store
 from . import flow as flow_mod
 from .backfill import to_epoch
 from .live_engine import LiveOrderEngine
@@ -220,6 +220,14 @@ def _cleanup_window_end(deps: Deps, market: dict, now_ts: int) -> None:
     if cfg.mode == "live":
         deps.engine.poll_fills(ticker, now_ts)
         deps.engine.cancel_all(ticker=ticker, now_ts=now_ts)
+        # Any order STILL working after the final cancel sweep is stuck: the
+        # market is past its quote window and nothing else will touch it
+        # until the next startup sweep (ops canary critical, spec 2026-07-16).
+        for row in store.open_live_orders(conn, ticker, cfg.env):
+            ops.record(conn, cfg.env, "stuck_order", ticker,
+                       f"live_id={row['id']} kalshi_order_id="
+                       f"{row['kalshi_order_id']} still working after "
+                       f"window-end cancel sweep", now=now_ts)
         return
     if not store.open_paper_orders(conn, ticker):
         return
@@ -694,6 +702,11 @@ def run_daemon(cfg) -> None:
             raise RuntimeError("live balance below configured bankroll")
         br = broker_mod.LiveBroker(conn, kc)
         engine = LiveOrderEngine(conn, kc, cfg)
+        # Ops canary (spec 2026-07-16): classify client-level 429/5xx/
+        # transport errors as ops_events. Live mode only -- the paper
+        # daemon's client stays hook-free and byte-identical.
+        kc.ops_hook = (lambda kind, ticker, detail:
+                       ops.record(conn, cfg.env, kind, ticker, detail))
         live_startup_sweep(engine, conn, now_ts=int(time.time()))
 
         def _handle_shutdown(signum, frame):

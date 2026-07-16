@@ -626,8 +626,13 @@ def test_live_startup_sweep_notifies_lost_order(tmp_path, monkeypatch):
     scheduler.live_startup_sweep(eng, conn, now_ts=300)
     row = conn.execute("SELECT status FROM live_orders WHERE client_order_id='be-1'").fetchone()
     assert row["status"] == "lost"
-    assert len(calls) == 1 and "order lost" in calls[0][0]
-    assert "live_id=" in calls[0][1] and "kalshi_order_id=k1" in calls[0][1]
+    # Two pushes for one lost order: the startup sweep's own notify plus the
+    # ops-canary critical (ops.record "order_lost", spec 2026-07-16).
+    titles = [t for t, _ in calls]
+    assert any("order lost" in t for t in titles)
+    assert any("OPS CRITICAL: order_lost" in t for t in titles)
+    sweep_body = next(b for t, b in calls if "order lost" in t)
+    assert "live_id=" in sweep_body and "kalshi_order_id=k1" in sweep_body
 
 # --- C1: live taker fallback must never fabricate a fill via LiveBroker --
 # it must suppress and fall through to the maker resting-order path. ---

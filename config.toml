@@ -25,9 +25,16 @@ series_ticker = "KXBTC15M"
 #   max_consecutive_losses = 6    # halt after N losing settlements in a row
 #   max_contracts = 100           # per-trade size cap
 #   bankroll_cents = 100000       # paper bankroll ($1,000) used for Kelly sizing
-# For $100 live bankroll, use: bankroll_cents = 10000, max_daily_loss_cents = 1000
 # NOTE: unknown/typo'd keys now FAIL LOUDLY at startup instead of being ignored.
-max_daily_loss_cents = 5000
+# $100 bankroll profile (2026-07-16): user's realistic daily stake. All
+# dollar knobs scaled 10x down from the original $1,000 paper profile; the
+# ratio knobs (kelly_fraction 0.25, max_bankroll_pct 0.05) are unchanged so
+# sizing stays proportional: max ~$5 per trade, $5/day on-book loss cap
+# (same one-max-loss-trade-per-day relationship as before). flat_contracts
+# scaled 10 -> 1 for parity should kelly_sizing ever be turned off.
+bankroll_cents = 10000
+max_daily_loss_cents = 500
+flat_contracts = 1
 # Kalshi lists each interval's market ~40s AFTER the nominal mark (observed live,
 # 2026-07-13: three consecutive marks all skipped no_market at +5s). 75s waits out
 # that listing latency with margin. NOTE: this knob is SHARED with the replay/gate

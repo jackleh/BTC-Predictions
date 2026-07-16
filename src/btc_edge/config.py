@@ -45,6 +45,13 @@ class Config:
     # first to be picked off). False: join the bid instead, keeping existing
     # queue depth ahead of us as an adverse-selection buffer.
     maker_improve: bool = True
+    # Live-mode maker depth cap: cap each side's resting size to this
+    # fraction of the side's displayed bid depth (never be the majority --
+    # or, at 0 displayed depth, the ONLY -- liquidity). 0 disables the cap
+    # entirely: needed on the demo exchange, whose book is frequently empty
+    # per side (ops-canary finding #0, 2026-07-16: the cap silently zeroed
+    # placement in every empty-book tick). Prod default 0.25 unchanged.
+    maker_depth_cap_fraction: float = 0.25
     # Price-band selectivity (edge-lab theory D): entries whose own-side
     # price would exceed high_price_cents must clear an EXTRA
     # high_price_extra_margin_cents of edge (maker margin and taker min-EV

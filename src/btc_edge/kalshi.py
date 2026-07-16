@@ -46,6 +46,11 @@ class KalshiClient:
         self._key = (serialization.load_pem_private_key(private_key_pem, password=None)
                      if private_key_pem else None)
         self._http = client or httpx.Client(base_url=self.base_url, timeout=10.0)
+        # Optional (kind, ticker, detail) callable for the ops canary: set by
+        # the live scheduler to classify 429s/5xx/transport errors as
+        # ops_events. None (the default, every other caller) is byte-identical
+        # to pre-hook behavior. Must never raise; guarded at the call site.
+        self.ops_hook = None
 
     def _headers(self, method: str, path: str) -> dict:
         if self._key is None:
@@ -55,20 +60,46 @@ class KalshiClient:
                 "KALSHI-ACCESS-TIMESTAMP": ts_ms,
                 "KALSHI-ACCESS-SIGNATURE": sign_pss(self._key, ts_ms, method, self._prefix + path)}
 
-    def _get(self, path: str, params: dict | None = None) -> dict:
-        r = self._http.get(path, params=params or {}, headers=self._headers("GET", path))
+    def _emit(self, kind: str, detail: str) -> None:
+        if self.ops_hook is None:
+            return
+        try:
+            self.ops_hook(kind, None, detail)
+        except Exception:
+            pass  # instrumentation must never break the request path
+
+    def _finish(self, r: httpx.Response, desc: str) -> dict:
+        if r.status_code == 429:
+            self._emit("rate_limited", desc)
+        elif r.status_code >= 500:
+            self._emit("api_error", f"{desc}: {r.status_code}")
         r.raise_for_status()
         return r.json()
+
+    def _get(self, path: str, params: dict | None = None) -> dict:
+        try:
+            r = self._http.get(path, params=params or {},
+                               headers=self._headers("GET", path))
+        except httpx.HTTPError as e:
+            self._emit("api_error", f"GET {path}: {type(e).__name__}: {e}")
+            raise
+        return self._finish(r, f"GET {path}")
 
     def _post(self, path: str, body: dict) -> dict:
-        r = self._http.post(path, json=body, headers=self._headers("POST", path))
-        r.raise_for_status()
-        return r.json()
+        try:
+            r = self._http.post(path, json=body, headers=self._headers("POST", path))
+        except httpx.HTTPError as e:
+            self._emit("api_error", f"POST {path}: {type(e).__name__}: {e}")
+            raise
+        return self._finish(r, f"POST {path}")
 
     def _delete(self, path: str) -> dict:
-        r = self._http.delete(path, headers=self._headers("DELETE", path))
-        r.raise_for_status()
-        return r.json()
+        try:
+            r = self._http.delete(path, headers=self._headers("DELETE", path))
+        except httpx.HTTPError as e:
+            self._emit("api_error", f"DELETE {path}: {type(e).__name__}: {e}")
+            raise
+        return self._finish(r, f"DELETE {path}")
 
     def get_markets(self, series_ticker=None, status=None, cursor=None, limit=200) -> dict:
         params = {"limit": limit}

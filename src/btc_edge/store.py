@@ -63,6 +63,16 @@ CREATE TABLE IF NOT EXISTS live_orders(
   filled_contracts INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'working',
   placed_ts INTEGER NOT NULL, closed_ts INTEGER);
+-- Operational anomaly log (demo ops canary, spec 2026-07-16). One row per
+-- anomaly on the real order path; no P&L semantics whatsoever.
+CREATE TABLE IF NOT EXISTS ops_events(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts INTEGER NOT NULL,
+  env TEXT NOT NULL,
+  ticker TEXT,
+  kind TEXT NOT NULL,
+  detail TEXT);
+CREATE INDEX IF NOT EXISTS idx_ops_events_ts ON ops_events(ts);
 """
 
 def _migrate(conn) -> None:

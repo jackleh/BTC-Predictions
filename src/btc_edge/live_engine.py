@@ -1,6 +1,6 @@
 import logging
 from typing import Callable
-from . import store
+from . import ops, store
 from .fees import taker_fee_cents
 from .kalshi import parse_fill
 from .quoter import QuoteAction, RestingOrder
@@ -43,11 +43,18 @@ class LiveOrderEngine:
             return
         try:
             self.kc.cancel_order(row["kalshi_order_id"])
-        except Exception:
+        except Exception as e:
             log.exception("cancel_order failed for live_id=%s kalshi_order_id=%s",
                           live_id, row["kalshi_order_id"])
+            ops.record(self.conn, self.cfg.env, "cancel_failed", row["ticker"],
+                       f"live_id={live_id} kalshi_order_id={row['kalshi_order_id']}: "
+                       f"{type(e).__name__}: {e}", now=now_ts)
             return  # API error: leave 'working' for reconcile
         store.close_live_order(self.conn, live_id, "cancelled", now_ts)
+        if 0 < row["filled_contracts"] < row["contracts"]:
+            ops.record(self.conn, self.cfg.env, "partial_fill", row["ticker"],
+                       f"live_id={live_id} filled {row['filled_contracts']}/"
+                       f"{row['contracts']} then cancelled", now=now_ts)
 
     def _do_place(self, act: QuoteAction, ticker: str,
                   prediction_id_for_place: Callable[[QuoteAction], int],
@@ -68,10 +75,14 @@ class LiveOrderEngine:
             # even though it landed for real on the exchange. See
             # config.toml's discovery notes for the verbatim response.
             kalshi_order_id = resp["order_id"]
-        except Exception:
+        except Exception as e:
             log.exception("create_order failed for ticker=%s side=%s price_cents=%s "
                           "contracts=%s client_order_id=%s",
                           ticker, act.side, act.price_cents, act.contracts, client_order_id)
+            ops.record(self.conn, self.cfg.env, "order_rejected", ticker,
+                       f"{act.side} {act.contracts}@{act.price_cents}c "
+                       f"client_order_id={client_order_id}: {type(e).__name__}: {e}",
+                       now=now_ts)
             # ack lost: insert with kalshi_order_id=None, status stays
             # 'working' -- reconcile adopts-or-cancels it by client id.
         store.insert_live_order(
@@ -108,6 +119,9 @@ class LiveOrderEngine:
             log.error("unmatched live fill trade_id=%s order_id=%s ticker=%s "
                       "count=%s -- no local order (yet); awaiting reconcile adoption",
                       pf["trade_id"], pf["kalshi_order_id"], pf["ticker"], pf["count"])
+            ops.record(self.conn, self.cfg.env, "unreconciled_fill", pf["ticker"],
+                       f"trade_id={pf['trade_id']} order_id={pf['kalshi_order_id']} "
+                       f"count={pf['count']} -- no local order (yet)", now=now_ts)
             return None
         fee = taker_fee_cents(pf["count"], pf["price_cents"]) if pf["is_taker"] else 0
         # One transaction: dedupe claim + fill increment + trades row commit
@@ -212,6 +226,10 @@ class LiveOrderEngine:
                 log.error("LIVE ORDER LOST: live_id=%s kalshi_order_id=%s ticker=%s "
                           "-- API no longer resting it and it never filled",
                           row["id"], row["kalshi_order_id"], ticker)
+                ops.record(self.conn, self.cfg.env, "order_lost", ticker,
+                           f"live_id={row['id']} kalshi_order_id="
+                           f"{row['kalshi_order_id']} -- not resting, never filled",
+                           now=now_ts)
 
             # (b) an API resting order with a be-% client_order_id that we
             # don't already track by kalshi_order_id: either adopt it (we
@@ -298,6 +316,11 @@ class LiveOrderEngine:
                               "anywhere after %ss, ack was never received and it never "
                               "landed", row["id"], row["client_order_id"], ticker,
                               now_ts - row["placed_ts"])
+                    ops.record(self.conn, self.cfg.env, "order_lost", ticker,
+                               f"phantom age-out: live_id={row['id']} "
+                               f"client_order_id={row['client_order_id']} -- API has "
+                               f"no record anywhere after {now_ts - row['placed_ts']}s",
+                               now=now_ts)
         except Exception:
             log.exception("age_out_phantom_orders: fatal error for %s", ticker)
 

@@ -1,0 +1,29 @@
+# Demo ops-canary daemon (spec 2026-07-16-demo-ops-canary-design.md).
+# Real orders against the Kalshi DEMO exchange; the ONLY judged output is
+# the ops_events anomaly log (btc-edge ops-report --config config-demo.toml).
+# Demo P&L is meaningless by design (thin bot-traffic book) and is never
+# surfaced. Prod paper daemon and the go-live gate are untouched: separate
+# DB, separate launchd service, demo credentials from
+# ~/.kalshi/btc-edge-demo.env (sourced by the plist).
+env = "demo"
+mode = "live"
+db_path = "data/btc_edge_demo.db"
+
+# Strategy knobs mirror prod (config.toml) so the canary rehearses the same
+# order flow the prod daemon would produce -- same model artifacts (models/,
+# models/v2 incl. shrink scale), same thresholds, same $100-profile sizing.
+execution = "maker"
+entry_delay_s = 75
+maker_margin_cents = 10.0
+min_ev_cents = 10.0
+bankroll_cents = 10000
+max_daily_loss_cents = 500
+flat_contracts = 1
+
+# Ops-canary finding #0 (2026-07-16, ~30 min after first launch): the live
+# depth cap (never exceed 25% of displayed bid depth) suppresses placement
+# whenever a side's displayed book is EMPTY -- frequent on the thin demo
+# book, so canary order flow was intermittent-at-best and silent gaps looked
+# healthy. Disabled here so the canary exercises the order path every tick;
+# prod keeps the default 0.25.
+maker_depth_cap_fraction = 0

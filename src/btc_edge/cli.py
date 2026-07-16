@@ -113,6 +113,11 @@ def main(argv=None):
                      help="results JSON path (default: <cfg.models_v2_dir>/sweep-results.json)")
     run_p = sub.add_parser("run")
     run_p.add_argument("--config", help="path to a config.toml (default: config.toml in cwd)")
+    op = sub.add_parser("ops-report")
+    op.add_argument("--config", help="path to a config.toml (default: config.toml in cwd); "
+                    "point at config-demo.toml for the demo canary's DB")
+    op.add_argument("--hours", type=int, default=168,
+                    help="trailing window in hours (default: 168 = 7 days)")
     sub.add_parser("health")
     wp = sub.add_parser("web")
     wp.add_argument("--port", type=int, default=8080, help="port to listen on (default: 8080)")
@@ -541,6 +546,27 @@ def main(argv=None):
     elif args.cmd == "run":
         from . import scheduler
         scheduler.run_daemon(load_config(args.config))
+    elif args.cmd == "ops-report":
+        import datetime as _dt
+        from . import ops, store
+        cfg = load_config(args.config)
+        conn = store.connect_ro(cfg.db_path)
+        since = int(time.time()) - args.hours * 3600
+        s = ops.summary(conn, since)
+        print(f"ops report: env db={cfg.db_path} trailing {args.hours}h")
+        if not s["counts"]:
+            print("  no ops events -- healthy (verify the daemon actually "
+                  "placed orders; silence without activity proves nothing)")
+        for kind in sorted(s["counts"]):
+            tag = "CRITICAL" if kind in ops.CRITICAL else "counted"
+            print(f"  {kind:20} {s['counts'][kind]:6}  [{tag}]")
+        if s["critical"]:
+            print(f"\n{s['critical_total']} CRITICAL event(s), newest first:")
+            for e in s["critical"]:
+                when = _dt.datetime.fromtimestamp(e["ts"], _dt.UTC).strftime("%m-%d %H:%M")
+                print(f"  {when} [{e['env']}] {e['kind']} {e['ticker'] or '-'}: "
+                      f"{(e['detail'] or '')[:140]}")
+        sys.exit(1 if s["critical_total"] else 0)
     elif args.cmd == "health":
         import os
         from . import store

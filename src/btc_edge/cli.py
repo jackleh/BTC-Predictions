@@ -106,6 +106,9 @@ def main(argv=None):
                           "windows without prints coverage)")
     swp.add_argument("--price-source", default="binance",
                      help="candles source for features (default: binance)")
+    swp.add_argument("--models-dir", default=None,
+                     help="model artifacts dir (default: cfg.models_v2_dir); "
+                          "lets a lab-trained model be swept without deploying it")
     swp.add_argument("--out", default=None,
                      help="results JSON path (default: <cfg.models_v2_dir>/sweep-results.json)")
     run_p = sub.add_parser("run")
@@ -475,8 +478,9 @@ def main(argv=None):
         from . import model as model_mod, movestats, shrink as shrink_mod, store, sweep
         cfg = load_config()
         conn = store.connect_ro(cfg.db_path)
-        base = model_mod.load(cfg.models_v2_dir, apply_shrink=False)
-        art = shrink_mod.load_map(cfg.models_v2_dir)
+        mdir = args.models_dir or cfg.models_v2_dir
+        base = model_mod.load(mdir, apply_shrink=False)
+        art = shrink_mod.load_map(mdir)
         stats = movestats.load_stats(f"{cfg.models_dir}/move_stats.json")
         # Default window end = shrink pin_ts: the pinned holdout is never
         # part of selection. --max-close-ts 0 removes the bound (holdout

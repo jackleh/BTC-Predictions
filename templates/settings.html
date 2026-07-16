@@ -1,0 +1,120 @@
+{% extends "base.html" %}
+{% block title %}Settings - BTC-Edge{% endblock %}
+{% block content %}
+<h1>Settings</h1>
+<p class="label" style="margin-bottom:1rem;">
+    sizing &amp; risk knobs &middot; writes config.toml &middot; the daemon applies changes on restart
+</p>
+<div id="stale-banner" style="display:none;" class="panel s-warnpanel">
+    daemon is running with a DIFFERENT config than the file &mdash; restart to apply
+</div>
+<div id="form" class="panel">loading&hellip;</div>
+<div style="margin:1rem 0; display:flex; gap:1rem; align-items:center;">
+    <button id="save" class="s-btn">Save to config.toml</button>
+    <button id="restart" class="s-btn s-btn-warn">Restart daemon (applies config)</button>
+    <span id="status" class="label"></span>
+</div>
+<div class="panel">
+    <p class="label">NOTES</p>
+    <p style="font-size:0.85rem;">&middot; Kelly sizes off a FIXED bankroll (no compounding); dollar knobs scale together &mdash; see config.toml comments.</p>
+    <p style="font-size:0.85rem;">&middot; Changing <b>maker_margin_cents</b> / <b>min_ev_cents</b> changes the strategy: the Track B gate evidence clock restarts.</p>
+    <p style="font-size:0.85rem;">&middot; Restart kills only the prod daemon; launchd brings it back within seconds. The demo canary is untouched.</p>
+</div>
+
+<style>
+.s-warnpanel { border-color:#e0a94e; color:#e0a94e; margin-bottom:1rem; }
+.s-row { display:flex; align-items:center; gap:1rem; padding:0.35rem 0; }
+.s-row label { width:240px; }
+.s-row input[type=number] { width:130px; background:var(--surface); color:var(--ink);
+    border:1px solid var(--muted); padding:0.25rem 0.5rem; font-family:inherit; }
+.s-row .hint { color:var(--muted); font-size:0.78rem; }
+.s-row.dirty label { color:#e0a94e; }
+.s-group { margin:0.8rem 0 0.2rem; font-weight:bold; letter-spacing:0.05em; }
+.s-btn { background:var(--panel-bg); color:var(--ink); border:1px solid var(--muted);
+    padding:0.5rem 1rem; font-family:inherit; cursor:pointer; }
+.s-btn:hover { border-color:var(--ink); }
+.s-btn-warn { border-color:#e0a94e; color:#e0a94e; }
+</style>
+
+<script>
+const GROUPS = [
+    ["SIZING", ["bankroll_cents", "kelly_sizing", "kelly_fraction",
+                "flat_contracts", "max_contracts", "max_bankroll_pct"]],
+    ["RISK", ["max_daily_loss_cents", "max_consecutive_losses"]],
+    ["STRATEGY (gate clock restarts!)", ["maker_margin_cents", "min_ev_cents"]],
+];
+const HINTS = {
+    bankroll_cents: "cents; Kelly base + cap denominator ($100 = 10000)",
+    kelly_sizing: "off = flat_contracts every trade",
+    kelly_fraction: "fraction of full Kelly (0.25 = quarter-Kelly)",
+    flat_contracts: "only used when kelly_sizing is off",
+    max_contracts: "absolute per-trade contract ceiling",
+    max_bankroll_pct: "per-trade cost cap as fraction of bankroll",
+    max_daily_loss_cents: "on-book daily stop; resets 00:00 UTC",
+    max_consecutive_losses: "streak halt; resets 00:00 UTC",
+    maker_margin_cents: "edge required to rest a maker quote",
+    min_ev_cents: "net-of-fee edge required for the taker fallback",
+};
+let current = {};
+
+function row(k, v, type) {
+    const input = type === "bool"
+        ? `<input type="checkbox" data-k="${k}" ${v ? "checked" : ""}>`
+        : `<input type="number" data-k="${k}" value="${v}" step="any">`;
+    return `<div class="s-row" id="row-${k}"><label>${k}</label>${input}
+            <span class="hint">${HINTS[k] || ""}</span></div>`;
+}
+
+async function load() {
+    const r = await fetch('/api/config');
+    const d = await r.json();
+    current = d;
+    document.getElementById('stale-banner').style.display =
+        d.daemon_stale ? 'block' : 'none';
+    let html = '';
+    for (const [title, keys] of GROUPS) {
+        html += `<div class="s-group">${title}</div>`;
+        for (const k of keys) html += row(k, d.file[k], d.types[k]);
+    }
+    document.getElementById('form').innerHTML = html;
+    document.querySelectorAll('#form input').forEach(el =>
+        el.addEventListener('input', () =>
+            document.getElementById('row-' + el.dataset.k).classList.add('dirty')));
+}
+
+function collect() {
+    const changes = {};
+    document.querySelectorAll('#form input').forEach(el => {
+        const k = el.dataset.k;
+        const v = el.type === 'checkbox' ? el.checked : Number(el.value);
+        if (v !== current.file[k]) changes[k] = v;
+    });
+    return changes;
+}
+
+document.addEventListener('click', async (ev) => {
+    const status = document.getElementById('status');
+    if (ev.target.id === 'save') {
+        const changes = collect();
+        if (!Object.keys(changes).length) { status.textContent = 'nothing changed'; return; }
+        status.textContent = 'saving…';
+        const r = await fetch('/api/config', {method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(changes)});
+        const d = await r.json();
+        status.textContent = r.ok ? 'saved — restart daemon to apply'
+                                  : ('error: ' + d.error);
+        if (r.ok) load();
+    } else if (ev.target.id === 'restart') {
+        if (!confirm('Restart the prod daemon now? Open paper orders are ' +
+                     'cancelled by the window-end sweep; launchd restarts it ' +
+                     'in seconds.')) return;
+        status.textContent = 'restarting…';
+        await fetch('/api/daemon/restart', {method: 'POST'});
+        setTimeout(async () => { await load(); status.textContent =
+            'daemon restarted' + (current.daemon_stale ? ' — still stale?' : ''); }, 8000);
+    }
+});
+load();
+</script>
+{% endblock %}

@@ -105,19 +105,22 @@ def simulate(records, bankroll_cents, kelly, fraction, flat_cents, fees, max_con
     }
 
 
-def create_app(cfg, now_fn=time.time):
+def create_app(cfg, now_fn=time.time, config_path: str = "config.toml"):
     """Create and configure the Flask application.
 
     Args:
         cfg: Config object with db_path and other settings
         now_fn: zero-arg callable returning the current epoch seconds; overridable
             in tests so staleness/interval checks can be pinned to a fixed instant.
+        config_path: the TOML file the Settings page reads/writes (the file,
+            not this cfg snapshot, is the source of truth for /api/config).
 
     Returns:
         Flask app instance
     """
     app = flask.Flask(__name__, template_folder="../../templates")
     app.config["BTC_CFG"] = cfg
+    app.config["BTC_CONFIG_PATH"] = config_path
 
     @app.context_processor
     def _inject_cfg():
@@ -158,6 +161,57 @@ def create_app(cfg, now_fn=time.time):
     @app.route("/health")
     def health_page():
         return flask.render_template("health.html")
+
+    @app.route("/settings")
+    def settings_page():
+        return flask.render_template("settings.html")
+
+    @app.route("/api/config", methods=["GET"])
+    def api_config_get():
+        """Current UI-editable knob values from the config FILE (re-read
+        every call -- the file is the source of truth, this app's own cfg
+        snapshot may be stale), plus the running daemon's loaded snapshot so
+        the page can flag drift (file edited, daemon not restarted yet)."""
+        from .config import UI_EDITABLE, load_config
+        file_cfg = load_config(app.config.get("BTC_CONFIG_PATH") or "config.toml")
+        file_vals = {k: getattr(file_cfg, k) for k in UI_EDITABLE}
+        raw = store.get_state(_db(), "daemon_config")
+        daemon_vals = json.loads(raw) if raw else None
+        stale = (daemon_vals is not None
+                 and any(daemon_vals.get(k) != v for k, v in file_vals.items()))
+        return flask.jsonify({
+            "file": file_vals,
+            "daemon": daemon_vals,
+            "daemon_stale": stale,
+            "types": {k: t.__name__ for k, t in UI_EDITABLE.items()},
+        })
+
+    @app.route("/api/config", methods=["POST"])
+    def api_config_post():
+        """Validate + write whitelisted knobs into config.toml. The daemon
+        only picks changes up on restart (see /api/daemon/restart); the
+        response echoes the fresh file state."""
+        from .config import update_config_file
+        changes = flask.request.get_json(force=True, silent=True) or {}
+        if not changes:
+            return flask.jsonify({"error": "no changes supplied"}), 400
+        try:
+            update_config_file(
+                app.config.get("BTC_CONFIG_PATH") or "config.toml", changes)
+        except (ValueError, OSError) as e:
+            return flask.jsonify({"error": str(e)}), 400
+        return api_config_get()
+
+    @app.route("/api/daemon/restart", methods=["POST"])
+    def api_daemon_restart():
+        """Kill the PROD daemon process; launchd's KeepAlive restarts it with
+        the current config.toml within seconds. The pattern's trailing anchor
+        deliberately excludes the demo canary ('... run --config
+        config-demo.toml')."""
+        import subprocess
+        r = subprocess.run(["pkill", "-f", "btc-edge run$"],
+                           capture_output=True, timeout=10)
+        return flask.jsonify({"signalled": r.returncode == 0})
 
     @app.route("/api/health")
     def api_health():

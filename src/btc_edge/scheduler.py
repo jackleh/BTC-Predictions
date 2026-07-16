@@ -7,6 +7,7 @@ import math
 import time
 from typing import Callable
 from . import broker as broker_mod
+from . import config as config_mod
 from . import decision as decision_mod
 from . import features, fills, kalshi, movestats, notify, ops, quoter, store
 from . import flow as flow_mod
@@ -739,6 +740,11 @@ def run_daemon(cfg) -> None:
                 kraken_close=lambda: prices.fetch_kraken_last_close(kraken_client),
                 now=lambda: int(time.time()), model_v2=model_v2, engine=engine)
     log.info("btc-edge daemon starting: mode=%s model=%s", cfg.mode, m.version)
+    # Snapshot the UI-editable knobs as loaded, so the Settings page can show
+    # when the file has drifted from what the running daemon actually uses.
+    store.set_state(conn, "daemon_config", json.dumps(
+        {k: getattr(cfg, k) for k in config_mod.UI_EDITABLE}
+        | {"_started_ts": int(time.time())}))
     if cfg.mode == "live":
         notify.notify(f"[{cfg.env}/{cfg.mode}] daemon started", f"model={m.version}")
 

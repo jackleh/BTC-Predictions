@@ -1,4 +1,5 @@
 import dataclasses
+import logging
 import os
 import sqlite3
 import time
@@ -73,6 +74,22 @@ CREATE TABLE IF NOT EXISTS ops_events(
   kind TEXT NOT NULL,
   detail TEXT);
 CREATE INDEX IF NOT EXISTS idx_ops_events_ts ON ops_events(ts);
+-- Outbound Kalshi API health, aggregated into hourly per-endpoint buckets
+-- (health page 2026-07-16). Bounded growth: one row per (hour, env,
+-- endpoint) regardless of call volume.
+CREATE TABLE IF NOT EXISTS api_health(
+  hour_ts INTEGER NOT NULL,
+  env TEXT NOT NULL,
+  endpoint TEXT NOT NULL,
+  calls INTEGER NOT NULL DEFAULT 0,
+  errors INTEGER NOT NULL DEFAULT 0,
+  err_429 INTEGER NOT NULL DEFAULT 0,
+  err_5xx INTEGER NOT NULL DEFAULT 0,
+  total_latency_ms INTEGER NOT NULL DEFAULT 0,
+  max_latency_ms INTEGER NOT NULL DEFAULT 0,
+  last_ok_ts INTEGER,
+  last_err_ts INTEGER,
+  PRIMARY KEY(hour_ts, env, endpoint));
 """
 
 def _migrate(conn) -> None:
@@ -135,6 +152,60 @@ def recent_closes(conn, source: str, end_ts: int, n: int) -> list[tuple[int, flo
         "SELECT ts, close FROM candles WHERE source=? AND ts<=? ORDER BY ts DESC LIMIT ?",
         (source, end_ts, n)).fetchall()
     return [(r["ts"], r["close"]) for r in reversed(rows)]
+
+def record_api_call(conn, env: str, endpoint: str, status: int | None,
+                    latency_ms: int, now: int | None = None) -> None:
+    """Fold one outbound Kalshi call into its hourly health bucket.
+
+    status None = transport-level failure (timeout, connection error) --
+    counted as an error alongside HTTP >= 400. Never raises: health
+    recording must not be able to break the request path it observes.
+    """
+    try:
+        ts = int(now if now is not None else time.time())
+        hour = ts - ts % 3600
+        ok = status is not None and status < 400
+        conn.execute(
+            """INSERT INTO api_health(hour_ts, env, endpoint, calls, errors,
+                 err_429, err_5xx, total_latency_ms, max_latency_ms,
+                 last_ok_ts, last_err_ts)
+               VALUES(?,?,?,1,?,?,?,?,?,?,?)
+               ON CONFLICT(hour_ts, env, endpoint) DO UPDATE SET
+                 calls = calls + 1,
+                 errors = errors + excluded.errors,
+                 err_429 = err_429 + excluded.err_429,
+                 err_5xx = err_5xx + excluded.err_5xx,
+                 total_latency_ms = total_latency_ms + excluded.total_latency_ms,
+                 max_latency_ms = MAX(max_latency_ms, excluded.max_latency_ms),
+                 last_ok_ts = COALESCE(excluded.last_ok_ts, last_ok_ts),
+                 last_err_ts = COALESCE(excluded.last_err_ts, last_err_ts)""",
+            (hour, env, endpoint, 0 if ok else 1,
+             1 if status == 429 else 0,
+             1 if (status is not None and status >= 500) else 0,
+             latency_ms, latency_ms,
+             ts if ok else None, None if ok else ts))
+        conn.commit()
+    except Exception:
+        logging.getLogger("btc_edge").exception("record_api_call failed")
+
+def api_health_summary(conn, env: str, since_ts: int) -> list[dict]:
+    """Per-endpoint rollup of the hourly buckets at/after since_ts."""
+    return [dict(r) for r in conn.execute(
+        """SELECT endpoint,
+                  SUM(calls) calls, SUM(errors) errors,
+                  SUM(err_429) err_429, SUM(err_5xx) err_5xx,
+                  SUM(total_latency_ms) total_latency_ms,
+                  MAX(max_latency_ms) max_latency_ms,
+                  MAX(last_ok_ts) last_ok_ts, MAX(last_err_ts) last_err_ts
+           FROM api_health WHERE env=? AND hour_ts>=?
+           GROUP BY endpoint ORDER BY calls DESC""", (env, since_ts))]
+
+def api_health_hourly(conn, env: str, since_ts: int) -> list[dict]:
+    """Hour-by-hour totals across endpoints (for the health page timeline)."""
+    return [dict(r) for r in conn.execute(
+        """SELECT hour_ts, SUM(calls) calls, SUM(errors) errors
+           FROM api_health WHERE env=? AND hour_ts>=?
+           GROUP BY hour_ts ORDER BY hour_ts""", (env, since_ts))]
 
 def insert_quote(conn, q: Quote) -> None:
     conn.execute(

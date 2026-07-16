@@ -693,6 +693,11 @@ def run_daemon(cfg) -> None:
                         format="%(asctime)s %(levelname)s %(message)s")
     conn = store.connect(cfg.db_path)
     kc = kalshi.from_config(cfg)
+    # Fold every outbound Kalshi call into the api_health hourly buckets
+    # (health page). Both modes: the paper daemon's calls matter just as
+    # much for spotting API degradation as the demo/live daemon's.
+    kc.health_hook = (lambda endpoint, status, ms:
+                      store.record_api_call(conn, cfg.env, endpoint, status, ms))
     m = model_mod.load(cfg.models_dir)
     stats = movestats.load_stats(f"{cfg.models_dir}/move_stats.json")
     model_v2 = model_mod.load(cfg.models_v2_dir) if cfg.execution == "maker" else None

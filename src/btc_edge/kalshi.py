@@ -27,6 +27,19 @@ def _best_level(levels) -> tuple[int, int]:
     price_dollars, count = max(levels, key=lambda lvl: _dollars_to_cents(lvl[0]))
     return min(_dollars_to_cents(price_dollars), 99), _fp_to_int(count)
 
+def norm_endpoint(method: str, path: str) -> str:
+    """Collapse ticker-bearing path segments so per-endpoint health buckets
+    don't fragment per market: /markets/KXBTC15M-26JUL161630-30/orderbook
+    -> 'GET /markets/{ticker}/orderbook'. Heuristic: a long, dash-bearing,
+    digit-bearing segment is a market ticker."""
+    segs = []
+    for seg in path.strip("/").split("/"):
+        if len(seg) >= 10 and "-" in seg and any(c.isdigit() for c in seg):
+            segs.append("{ticker}")
+        else:
+            segs.append(seg)
+    return f"{method} /" + "/".join(segs)
+
 def sign_pss(private_key, ts_ms: str, method: str, path: str) -> str:
     msg = f"{ts_ms}{method}{path}".encode()
     sig = private_key.sign(
@@ -51,6 +64,11 @@ class KalshiClient:
         # ops_events. None (the default, every other caller) is byte-identical
         # to pre-hook behavior. Must never raise; guarded at the call site.
         self.ops_hook = None
+        # Optional (endpoint, status_code|None, latency_ms) callable: the
+        # daemon (both modes) sets this to fold every outbound call into the
+        # api_health hourly buckets for the /health page. status None means
+        # a transport-level failure. Same None-default/never-raise contract.
+        self.health_hook = None
 
     def _headers(self, method: str, path: str) -> dict:
         if self._key is None:
@@ -68,38 +86,43 @@ class KalshiClient:
         except Exception:
             pass  # instrumentation must never break the request path
 
-    def _finish(self, r: httpx.Response, desc: str) -> dict:
+    def _record_health(self, method: str, path: str, status: int | None,
+                       t0: float) -> None:
+        if self.health_hook is None:
+            return
+        try:
+            self.health_hook(norm_endpoint(method, path), status,
+                             int((time.monotonic() - t0) * 1000))
+        except Exception:
+            pass  # instrumentation must never break the request path
+
+    def _request(self, method: str, path: str, do) -> dict:
+        t0 = time.monotonic()
+        try:
+            r = do()
+        except httpx.HTTPError as e:
+            self._record_health(method, path, None, t0)
+            self._emit("api_error", f"{method} {path}: {type(e).__name__}: {e}")
+            raise
+        self._record_health(method, path, r.status_code, t0)
         if r.status_code == 429:
-            self._emit("rate_limited", desc)
+            self._emit("rate_limited", f"{method} {path}")
         elif r.status_code >= 500:
-            self._emit("api_error", f"{desc}: {r.status_code}")
+            self._emit("api_error", f"{method} {path}: {r.status_code}")
         r.raise_for_status()
         return r.json()
 
     def _get(self, path: str, params: dict | None = None) -> dict:
-        try:
-            r = self._http.get(path, params=params or {},
-                               headers=self._headers("GET", path))
-        except httpx.HTTPError as e:
-            self._emit("api_error", f"GET {path}: {type(e).__name__}: {e}")
-            raise
-        return self._finish(r, f"GET {path}")
+        return self._request("GET", path, lambda: self._http.get(
+            path, params=params or {}, headers=self._headers("GET", path)))
 
     def _post(self, path: str, body: dict) -> dict:
-        try:
-            r = self._http.post(path, json=body, headers=self._headers("POST", path))
-        except httpx.HTTPError as e:
-            self._emit("api_error", f"POST {path}: {type(e).__name__}: {e}")
-            raise
-        return self._finish(r, f"POST {path}")
+        return self._request("POST", path, lambda: self._http.post(
+            path, json=body, headers=self._headers("POST", path)))
 
     def _delete(self, path: str) -> dict:
-        try:
-            r = self._http.delete(path, headers=self._headers("DELETE", path))
-        except httpx.HTTPError as e:
-            self._emit("api_error", f"DELETE {path}: {type(e).__name__}: {e}")
-            raise
-        return self._finish(r, f"DELETE {path}")
+        return self._request("DELETE", path, lambda: self._http.delete(
+            path, headers=self._headers("DELETE", path)))
 
     def get_markets(self, series_ticker=None, status=None, cursor=None, limit=200) -> dict:
         params = {"limit": limit}

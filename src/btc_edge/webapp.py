@@ -4,7 +4,7 @@ import time
 
 import flask
 
-from . import broker, decision, fees, report, store
+from . import broker, decision, fees, ops, report, store
 from .fees import taker_fee_cents
 
 # Picks the newest quote-loop-produced predictions row per the Task 2 brief's data
@@ -154,6 +154,27 @@ def create_app(cfg, now_fn=time.time):
         """Render the Money Book page (static template; no DB access needed --
         all data is loaded client-side from /api/records + /api/trades)."""
         return flask.render_template("money.html", title="BTC-Edge Money Book")
+
+    @app.route("/health")
+    def health_page():
+        return flask.render_template("health.html")
+
+    @app.route("/api/health")
+    def api_health():
+        """Outbound-Kalshi-call health for every daemon whose DB we can see:
+        this app's own DB (prod paper daemon) plus the demo canary's DB when
+        present. Hourly api_health buckets, ops_events summary, liveness."""
+        now = int(now_fn())
+        daemons = [_daemon_health(_db(), "prod paper daemon", cfg.env, now)]
+        demo_path = cfg.demo_db_path
+        if (demo_path and demo_path != cfg.db_path
+                and os.path.exists(demo_path)):
+            dconn = store.connect_ro(demo_path)
+            try:
+                daemons.append(_daemon_health(dconn, "demo ops canary", "demo", now))
+            finally:
+                dconn.close()
+        return flask.jsonify({"now": now, "daemons": daemons})
 
     @app.route("/simulator")
     def simulator_page():
@@ -368,6 +389,40 @@ def _current_interval(db) -> dict:
            WHERE ticker=? AND mark_ts=? ORDER BY created_ts ASC""",
         (ticker, mark_ts)).fetchall()
     return {"ticker": ticker, "points": [[r["created_ts"], r["p_up"]] for r in rows]}
+
+
+def _daemon_health(db, label: str, env: str, now: int) -> dict:
+    """One daemon's health block: 24h per-endpoint API stats, hour-by-hour
+    call/error timeline, ops anomaly summary, and liveness ages."""
+    day_ago = now - 86400
+    endpoints = []
+    for e in store.api_health_summary(db, env, day_ago):
+        calls = e["calls"] or 0
+        endpoints.append({
+            "endpoint": e["endpoint"], "calls": calls,
+            "errors": e["errors"], "err_429": e["err_429"],
+            "err_5xx": e["err_5xx"],
+            "error_rate": e["errors"] / calls if calls else None,
+            "avg_ms": e["total_latency_ms"] / calls if calls else None,
+            "max_ms": e["max_latency_ms"],
+            "last_ok_age_s": now - e["last_ok_ts"] if e["last_ok_ts"] else None,
+            "last_err_age_s": now - e["last_err_ts"] if e["last_err_ts"] else None,
+        })
+    hourly = store.api_health_hourly(db, env, day_ago)
+    last_pred = db.execute(
+        "SELECT MAX(created_ts) m FROM predictions").fetchone()["m"]
+    last_candle = db.execute(
+        "SELECT MAX(ts) m FROM candles WHERE source='coinbase'").fetchone()["m"]
+    return {
+        "label": label, "env": env,
+        "endpoints": endpoints,
+        "hourly": hourly,
+        "ops": ops.summary(db, day_ago),
+        "last_prediction_age_s": now - last_pred if last_pred else None,
+        "last_candle_age_s": now - last_candle if last_candle else None,
+        "total_calls_24h": sum(e["calls"] for e in endpoints),
+        "total_errors_24h": sum(e["errors"] for e in endpoints),
+    }
 
 
 def _risk_status(db, cfg, now) -> dict:

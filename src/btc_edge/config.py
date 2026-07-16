@@ -67,6 +67,10 @@ class Config:
     replay_print_participation: float = 0.5
     snapshot_seconds: int = 20
     models_v2_dir: str = "models/v2"
+    # Where the demo canary daemon's DB lives (config-demo.toml's db_path).
+    # The health page reads it (read-only) to show both daemons side by
+    # side; missing file = demo section simply omitted.
+    demo_db_path: str = "data/btc_edge_demo.db"
 
 def load_config(path: str | None = None) -> Config:
     raw: dict = {}

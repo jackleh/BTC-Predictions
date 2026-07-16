@@ -91,6 +91,8 @@ def main(argv=None):
                      help="comma list overriding the maker-margin grid")
     swp.add_argument("--min-evs", default=None,
                      help="comma list overriding the taker min-EV grid; 'off' = no taker")
+    swp.add_argument("--price-source", default="binance",
+                     help="candles source for features (default: binance)")
     swp.add_argument("--out", default=None,
                      help="results JSON path (default: <cfg.models_v2_dir>/sweep-results.json)")
     run_p = sub.add_parser("run")
@@ -474,7 +476,8 @@ def main(argv=None):
         results = sweep.run_sweep(
             conn, cfg, base, art, stats,
             min_close_ts=args.min_close_ts or 0, max_close_ts=max_close,
-            scales=scales, margins=margins, min_evs=min_evs, progress=print)
+            scales=scales, margins=margins, min_evs=min_evs,
+            price_source=args.price_source, progress=print)
         print(sweep.render_table(results))
         winner, floor = sweep.select_winner(results)
         if winner is None:

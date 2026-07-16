@@ -189,8 +189,30 @@ def test_api_records_carries_risk_status(tmp_path):
     app, db = _make_app(tmp_path)
     data = app.test_client().get("/api/records").get_json()
     assert data["risk"] == {"max_daily_loss_cents": 5000,
-                            "daily_loss_cents_today": 0, "halted": False,
+                            "daily_loss_cents_today": 0,
+                            "max_consecutive_losses": 6, "consecutive_losses": 0,
+                            "halted": False,
                             "off_book_trades_today": 0, "mode": "paper"}
+
+
+def test_api_records_reports_consecutive_loss_halt(tmp_path):
+    # Regression for the 2026-07-14 incident: 6 straight on-book losses tripped
+    # the daemon's consec-loss halt (scheduler.py) but the dashboard's risk
+    # block only ever checked daily_loss_cents_today, so it kept reporting
+    # halted=False through ~28h of the money book actually being frozen.
+    import time
+    now = int(time.time())
+    app, db = _make_app(tmp_path)
+    conn = store.connect(db)
+    pid = _pred(conn, mark_ts=now - 900, p_up=0.6)
+    for i in range(6):
+        _settled(conn, pid=pid, ts=now - (6 - i), side="yes", price_cents=50,
+                result="no", pnl_cents=-10)
+    conn.close()
+    data = app.test_client().get("/api/records").get_json()
+    assert data["risk"]["consecutive_losses"] == 6
+    assert data["risk"]["max_consecutive_losses"] == 6
+    assert data["risk"]["halted"] is True
 
 
 def test_api_trades_book_param_filters_on_book_only(tmp_path):

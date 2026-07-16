@@ -78,6 +78,15 @@ def risk_state_from_db(conn, day_start_ts: int, killswitch_path: str,
     -- a live halt), and vice versa. Defaults to "paper" so every existing
     caller (the v1/paper daemon, and every pre-mode-filter test) keeps its
     prior unfiltered-within-paper behavior unchanged.
+
+    Both the daily-loss sum and the consecutive-loss streak are scoped to
+    trades at/after `day_start_ts` so a halt rolls over at the same UTC
+    midnight the daily-loss cap resets at. Without that, a halt tripped near
+    end-of-day would freeze on-book placement forever: on_book flips to 0
+    the moment the halt trips, so no further on-book trades ever settle to
+    shift the streak window -- the count would be stuck at the trip value
+    with no trades left to push it out (2026-07-14 incident: 6-loss streak
+    froze the money book for the next ~28h with no self-clear).
     """
     row = conn.execute(
         "SELECT COALESCE(SUM(pnl_cents),0) s FROM trades "
@@ -86,8 +95,8 @@ def risk_state_from_db(conn, day_start_ts: int, killswitch_path: str,
     daily = min(0, row["s"])
     consec = 0
     for t in conn.execute(
-            "SELECT pnl_cents FROM trades WHERE status='settled' AND on_book=1 AND mode=? "
-            "ORDER BY id DESC LIMIT 20", (mode,)):
+            "SELECT pnl_cents FROM trades WHERE status='settled' AND on_book=1 "
+            "AND ts>=? AND mode=? ORDER BY id DESC LIMIT 20", (day_start_ts, mode)):
         if t["pnl_cents"] < 0:
             consec += 1
         else:

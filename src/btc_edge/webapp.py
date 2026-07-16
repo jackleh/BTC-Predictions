@@ -4,7 +4,7 @@ import time
 
 import flask
 
-from . import decision, fees, report, store
+from . import broker, decision, fees, report, store
 from .fees import taker_fee_cents
 
 # Picks the newest quote-loop-produced predictions row per the Task 2 brief's data
@@ -370,25 +370,27 @@ def _current_interval(db) -> dict:
 
 
 def _risk_status(db, cfg, now) -> dict:
-    """Configured daily loss cap vs today's ON-BOOK settled paper P&L (UTC day).
+    """Configured risk caps vs today's ON-BOOK settled paper P&L (UTC day).
 
-    Mirrors the daemon's money-book arithmetic (broker.risk_state_from_db):
-    risk caps freeze the money ledger, not the daemon — in paper mode trading
-    continues off-book for the model record. `halted` here means the money
-    book is frozen; `off_book_trades_today` shows the testing that continued.
+    Delegates to broker.risk_state_from_db -- the same function the daemon's
+    scheduler uses to decide on_book placement -- so this can't drift from
+    the daemon's actual halt condition the way a hand-rolled daily-loss-only
+    check did (that version reported `halted: false` through a ~28h
+    consecutive-loss freeze on 2026-07-14/15 because it never checked
+    consecutive_losses at all). `halted` here means the money book is
+    frozen; `off_book_trades_today` shows the testing that continued.
     """
     day_start = now - (now % 86400)
-    row = db.execute(
-        "SELECT COALESCE(SUM(pnl_cents),0) s FROM trades "
-        "WHERE status='settled' AND on_book=1 AND ts>=? AND mode=?",
-        (day_start, cfg.mode)).fetchone()
-    today = row["s"]
+    risk = broker.risk_state_from_db(db, day_start, cfg.killswitch_path, mode=cfg.mode)
     off_book = db.execute(
         "SELECT COUNT(*) c FROM trades WHERE on_book=0 AND ts>=?",
         (day_start,)).fetchone()["c"]
     return {"max_daily_loss_cents": cfg.max_daily_loss_cents,
-            "daily_loss_cents_today": today,
-            "halted": today <= -cfg.max_daily_loss_cents,
+            "daily_loss_cents_today": risk.daily_loss_cents,
+            "max_consecutive_losses": cfg.max_consecutive_losses,
+            "consecutive_losses": risk.consecutive_losses,
+            "halted": (risk.daily_loss_cents <= -cfg.max_daily_loss_cents
+                      or risk.consecutive_losses >= cfg.max_consecutive_losses),
             "off_book_trades_today": off_book,
             "mode": cfg.mode}
 

@@ -243,14 +243,22 @@ function renderRisk(risk) {
     el.style.display = 'block';
     const usd = (c) => '$' + Math.abs(c / 100).toFixed(2);
     const used = risk.daily_loss_cents_today;
+    const dailyCapHit = used <= -risk.max_daily_loss_cents;
+    const reason = dailyCapHit
+        ? 'daily loss cap hit (' + usd(used) + ' / ' + usd(risk.max_daily_loss_cents) + ')'
+        : 'consecutive-loss cap hit (' + risk.consecutive_losses + '/' +
+          risk.max_consecutive_losses + ' straight losses)';
     const line = 'On-book daily P&L (settled): ' + (used < 0 ? '−' : '') + usd(used) +
                  ' / loss cap ' + usd(risk.max_daily_loss_cents) +
-                 '  ·  set max_daily_loss_cents in config.toml (restart daemon to apply)';
+                 '  ·  streak: ' + risk.consecutive_losses + '/' + risk.max_consecutive_losses +
+                 '  ·  set max_daily_loss_cents / max_consecutive_losses in config.toml ' +
+                 '(restart daemon to apply)';
     if (risk.halted && risk.mode === 'live') {
-        el.textContent = 'HALTED — daily loss cap hit; live trading resumes 00:00 UTC. ' + line;
+        el.textContent = 'HALTED — ' + reason + '; live trading resumes 00:00 UTC. ' + line;
         el.className = 'panel gate-footer live';
     } else if (risk.halted) {
-        el.textContent = 'MONEY BOOK FROZEN — cap hit; a live account would have stopped here. ' +
+        el.textContent = 'MONEY BOOK FROZEN — ' + reason +
+                         '; a live account would have stopped here. ' +
                          'Model testing continues off-book (' +
                          (risk.off_book_trades_today || 0) + ' off-book trade(s) today); ' +
                          'on-book ledger resumes 00:00 UTC. ' + line;

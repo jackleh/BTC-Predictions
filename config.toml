@@ -37,6 +37,16 @@ max_daily_loss_cents = 5000
 # a clear FAIL (the 5s-era numbers, -$6,851.47, are preserved in task-13's report).
 entry_delay_s = 75
 execution = "maker"
+# Fee-aware selectivity (sweep 2026-07-16, models/v2/sweep-results.json):
+# joint winner scale=0.75/margin=8/min_ev=8 confirmed on BOTH disjoint
+# holdout slices (Jun 26-30 binance leg: +$3,986, traded-Brier 0.2287 vs
+# 0.2462; Jul 6-13 coinbase leg: +$6,364, 0.2415 vs 0.2882). The old
+# 2c/2c defaults ranked 78/100 in the same sweep: 2c of edge does not
+# clear taker fees (~1c/contract at mid prices) plus the ~4c average
+# adverse-selection cost measured on live maker fills. shrink.json's
+# "scale" key (0.75) is the third leg of this config -- keep them in sync.
+maker_margin_cents = 8.0
+min_ev_cents = 8.0
 # replay_print_participation: fraction (0, 1] of eligible printed volume a
 # replayed resting order may claim per fill check. Historical queue position is
 # unknowable; 1.0 (claim every eligible print) is optimistic. Replay-only --

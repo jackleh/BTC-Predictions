@@ -29,16 +29,18 @@ def test_results_redirects_to_money_for_bookmarks(tmp_path):
     assert r.headers["Location"] == "/money"
 
 
-def test_nav_lists_four_pages(tmp_path):
+def test_nav_lists_primary_and_advanced_pages(tmp_path):
+    # V1 redesign (2026-07-16): plain-language primary nav, dense operator
+    # pages preserved as Advanced links on the right.
     body = _app(tmp_path).test_client().get("/").data
     assert b'href="/"' in body
-    assert b'href="/model"' in body
-    assert b'href="/money"' in body
-    assert b'href="/simulator"' in body
-    assert b"Signals" in body
-    assert b"Model" in body
-    assert b"Money Book" in body
-    assert b"Simulator" in body
+    assert b'href="/performance"' in body
+    assert b'href="/activity"' in body
+    assert b'href="/system"' in body
+    assert b'href="/settings"' in body
+    for advanced in (b'href="/signal"', b'href="/model"', b'href="/money"',
+                     b'href="/simulator"', b'href="/health"'):
+        assert advanced in body
 
 
 def test_money_page_has_money_book_badge(tmp_path):
@@ -60,7 +62,8 @@ def test_simulator_page_has_ledger_cta_and_equity_chart(tmp_path):
 
 
 def test_signal_page_has_live_indicator(tmp_path):
-    body = _app(tmp_path).test_client().get("/").data
+    # moved from / to /signal in the V1 redesign; content unchanged
+    body = _app(tmp_path).test_client().get("/signal").data
     assert b'id="live-dot"' in body
 
 

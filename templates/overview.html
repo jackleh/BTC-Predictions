@@ -1,0 +1,178 @@
+{% extends "base.html" %}
+{% block title %}BTC-Edge{% endblock %}
+{% block content %}
+
+<div id="hero" class="panel" style="padding:1.6rem 1.7rem;">
+    <p class="label">RIGHT NOW</p>
+    <div id="stance" style="font-family:var(--display);font-size:1.45rem;
+         font-weight:600;margin:0.35rem 0 1rem;">loading&hellip;</div>
+    <!-- the 15-minute heartbeat: where we are in the current market cycle -->
+    <div class="hb">
+        <div class="hb-track">
+            <div class="hb-fill" id="hb-fill"></div>
+            <div class="hb-ticks" id="hb-ticks"></div>
+        </div>
+        <div class="hb-caption">
+            <span id="hb-market" class="num"></span>
+            <span id="hb-left" class="num" style="margin-left:auto;"></span>
+        </div>
+    </div>
+</div>
+
+<div class="cards">
+    <div class="card">
+        <p class="label">Today</p>
+        <div class="big" id="today-pnl">–</div>
+        <div class="sub" id="today-sub"></div>
+    </div>
+    <div class="card">
+        <p class="label">Practice record</p>
+        <div class="big" id="book-pnl">–</div>
+        <div class="sub" id="book-sub"></div>
+    </div>
+    <div class="card">
+        <p class="label">Road to real money</p>
+        <div class="big num" id="gate-pct">–</div>
+        <div class="sub" id="gate-sub"></div>
+    </div>
+    <div class="card">
+        <p class="label">System</p>
+        <div class="big" id="sys-word" style="font-family:var(--display);font-size:1.4rem;">–</div>
+        <div class="sub" id="sys-sub"></div>
+    </div>
+</div>
+
+<h2>Road to real money</h2>
+<div class="panel" id="gate-detail">loading&hellip;</div>
+
+<details class="advanced">
+    <summary>Advanced: raw signal, model, ledgers</summary>
+    <div class="panel">
+        <p>Dense operator views, exactly as before:</p>
+        <p>
+            <a href="/signal">Live signal detail</a> &middot;
+            <a href="/model">Model diagnostics</a> &middot;
+            <a href="/money">Money book</a> &middot;
+            <a href="/simulator">Simulator</a> &middot;
+            <a href="/health">API health</a>
+        </p>
+    </div>
+</details>
+
+<style>
+.hb-track { position:relative; height:14px; background:var(--surface);
+    border:1px solid var(--line); border-radius:7px; overflow:hidden; }
+.hb-fill { position:absolute; inset:0 auto 0 0; width:0%;
+    background:linear-gradient(90deg, rgba(232,163,61,0.25), var(--amber));
+    transition:width 1s linear; }
+.hb-ticks { position:absolute; inset:0; display:flex; }
+.hb-ticks span { flex:1; border-right:1px solid rgba(38,52,71,0.9); }
+.hb-ticks span:last-child { border-right:none; }
+.hb-caption { display:flex; margin-top:0.4rem; color:var(--muted);
+    font-size:0.82rem; }
+</style>
+
+<script>
+const usd = c => (c < 0 ? '−$' : '$') + Math.abs(c / 100).toFixed(2);
+const cls = c => c > 0 ? 'good' : (c < 0 ? 'bad' : '');
+
+document.getElementById('hb-ticks').innerHTML = '<span></span>'.repeat(15);
+
+function stanceWords(sig) {
+    if (!sig) return 'Waiting for the next market…';
+    if (sig.stale) return 'Between markets — waiting for the next 15-minute cycle';
+    const r = (sig.signal && sig.signal.reason) || sig.reason || '';
+    const d = (sig.signal && sig.signal.decided) || sig.decided || '';
+    const p = sig.p_hat != null ? (100 * sig.p_hat).toFixed(0) + '%' : '?';
+    const m = sig.market_mid != null ? (100 * sig.market_mid).toFixed(0) + '%' : '?';
+    if (r === 'position_held') return 'Holding a position — waiting for this market to settle';
+    if (r === 'pre_quote_start') return 'New market — sizing it up before trading';
+    if (d && d.startsWith('rest_'))
+        return `Order resting in the book — model says ${p}, market says ${m}`;
+    if (d === 'buy_yes' || d === 'buy_no')
+        return `Traded this market — model says ${p}, market says ${m}`;
+    if (r === 'resting') return `Orders resting — model says ${p}, market says ${m}`;
+    return `Watching — model says ${p}, market says ${m}; edge too small to trade`;
+}
+
+async function load() {
+    let d;
+    try {
+        const r = await fetch('/api/overview');
+        d = await r.json();
+    } catch (e) {
+        document.getElementById('stance').textContent =
+            'Dashboard can’t reach the engine — is it running?';
+        return;
+    }
+    const sig = d.signal || {};
+    document.getElementById('stance').textContent = stanceWords(sig);
+    // heartbeat: minutes into the current 15-minute interval
+    const left = sig.minutes_left;
+    if (left != null && left >= 0 && left <= 15) {
+        const done = 15 - left;
+        document.getElementById('hb-fill').style.width = (100 * done / 15) + '%';
+        document.getElementById('hb-left').textContent =
+            left.toFixed(1) + ' min left in this market';
+    } else {
+        document.getElementById('hb-fill').style.width = '0%';
+        document.getElementById('hb-left').textContent = '';
+    }
+    document.getElementById('hb-market').textContent = sig.ticker || '';
+
+    // today card
+    const t = d.today;
+    const tp = document.getElementById('today-pnl');
+    tp.textContent = usd(t.pnl_cents); tp.className = 'big ' + cls(t.pnl_cents);
+    let tsub = `${t.trades} settled trade${t.trades === 1 ? '' : 's'}`;
+    if (t.halted) tsub += ' · daily stop hit — resumes midnight UTC';
+    document.getElementById('today-sub').textContent = tsub;
+
+    // practice record card
+    const b = d.book;
+    const bp = document.getElementById('book-pnl');
+    bp.textContent = usd(b.pnl_cents); bp.className = 'big ' + cls(b.pnl_cents);
+    const wr = b.settled ? (100 * b.wins / b.settled).toFixed(0) + '% wins' : '';
+    document.getElementById('book-sub').textContent =
+        `${b.settled} trades on the official record · ${wr}`;
+
+    // gate card + detail
+    const g = d.gate;
+    document.getElementById('gate-pct').textContent =
+        Math.round(100 * g.progress) + '%';
+    document.getElementById('gate-sub').textContent = g.passed
+        ? 'ready — final call is yours'
+        : 'of the minimum evidence collected';
+    const c = g.checks;
+    const row = (ok, text) =>
+        `<p><span class="dot ${ok ? 'good' : 'warn'}"></span>${text}</p>`;
+    document.getElementById('gate-detail').innerHTML =
+        row(c.days.have >= c.days.need,
+            `<b class="num">${c.days.have}</b> of ${c.days.need} days of track record`) +
+        row(c.trades.have >= c.trades.need,
+            `<b class="num">${c.trades.have}</b> of ${c.trades.need} settled trades`) +
+        row(c.profit.ok,
+            `Practice account is ${c.profit.ok ? 'profitable' : 'not yet profitable'}` +
+            ` (<span class="num">${usd(c.profit.pnl_cents)}</span>)`) +
+        row(c.accuracy.ok,
+            `Model forecasts ${c.accuracy.ok ? 'beat' : 'don’t yet beat'} the market’s own prices`) +
+        `<p class="sub" style="color:var(--muted);margin-top:0.6rem;">All four must hold
+         at once, sustained for the full window, before real money is worth discussing.
+         Trades reset when the strategy changes.</p>`;
+
+    // system card
+    const s = d.system;
+    const sw = document.getElementById('sys-word');
+    sw.textContent = s.ok ? 'All good' : 'Needs a look';
+    sw.className = 'big ' + (s.ok ? 'good' : 'warn');
+    const bits = [];
+    bits.push(s.prod_prediction_age_s != null && s.prod_prediction_age_s < 300
+        ? 'engine running' : 'engine quiet');
+    if (s.api_errors_24h) bits.push(`${s.api_errors_24h} API errors today`);
+    if (s.demo_criticals) bits.push(`${s.demo_criticals} rehearsal alerts`);
+    document.getElementById('sys-sub').textContent = bits.join(' · ');
+}
+load();
+setInterval(load, 15000);
+</script>
+{% endblock %}

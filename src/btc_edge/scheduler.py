@@ -391,6 +391,14 @@ def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
             record_view("position_held")
             return
 
+        # quote_start_minute gate: before the configured interval minute,
+        # record the view but place no money (taker OR maker) -- mirrors
+        # replay_v2's action gate. t0 - mark_ts is the completed-minute
+        # index, the same m the replay walk uses.
+        if (t0 - mark_ts) // 60 < cfg.quote_start_minute:
+            record_view("pre_quote_start")
+            return
+
         # Taker fallback: only reachable when flat (position check above
         # already returned otherwise). When the money book is halted,
         # decide() gets a neutral RiskState so the model record continues;

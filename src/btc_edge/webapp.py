@@ -10,7 +10,8 @@ from .fees import taker_fee_cents
 # Picks the newest quote-loop-produced predictions row per the Task 2 brief's data
 # assembly rule (decided already set, or reason marks a recorded-but-not-executed cycle).
 _DECIDED_VALUES = ("rest_yes", "rest_no", "buy_yes", "buy_no")
-_REASON_VALUES = ("maker_mode_no_exec", "no_edge", "position_held", "resting")
+_REASON_VALUES = ("maker_mode_no_exec", "no_edge", "position_held", "resting",
+                  "pre_quote_start")
 
 _PREDICTION_SQL = f"""
     SELECT * FROM predictions

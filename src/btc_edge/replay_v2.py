@@ -102,6 +102,12 @@ def simulate_market(conn, mkt, cfg: Config, *, model=None, stats=None,
                 sim.scored = True
                 sim.p_first = p_hat
                 sim.mid_first = (quote.yes_bid + quote.yes_ask) / 200
+            # quote_start_minute gates MONEY ACTIONS only (taker + quoting);
+            # scoring above still anchors at the first minute with valid
+            # data so Brier stays comparable across configs, mirroring the
+            # live daemon which records predictions every tick regardless.
+            if m < cfg.quote_start_minute:
+                continue
             # Taker fallback runs BEFORE maker quoting, mirroring the
             # scheduler's order of operations: decide() -> execute at the ask
             # -> cancel all resting orders -> return. Cancelled orders do not

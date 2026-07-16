@@ -15,6 +15,19 @@ def test_desired_price_rules():
     assert desired_price(2.5, 0, 2.0) is None   # willing < 1
     assert desired_price(150.0, 99, 2.0) == 99  # cap at 99
 
+def test_desired_price_join_mode():
+    # improve=False: never best_bid+1; join when bid <= willing
+    assert desired_price(55.0, 47, 2.0, improve=False) == 47   # join, not 48
+    assert desired_price(49.0, 47, 2.0, improve=False) == 47   # join unchanged
+    assert desired_price(46.0, 47, 2.0, improve=False) is None # book above willing
+    assert desired_price(55.0, 0, 2.0, improve=False) == 53    # empty side same
+    assert desired_price(150.0, 99, 2.0, improve=False) == 99  # join at 99
+
+def test_desired_orders_maker_improve_false_joins_bid():
+    cfg = dataclasses.replace(CFG, maker_improve=False)
+    acts = desired_orders(0.55, Q, [], False, cfg)
+    assert [(a.op, a.side, a.price_cents) for a in acts] == [("place", "yes", 47)]
+
 def test_place_both_sides_when_flat_and_wide_value():
     # p̂=0.55: YES willing 53 → improve to 48; NO willing (45−2)=43 < no_bid 52 → None
     acts = desired_orders(0.55, Q, [], False, CFG)

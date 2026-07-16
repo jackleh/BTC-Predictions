@@ -22,12 +22,16 @@ from .replay_v2 import bucket_prints, simulate_market
 SCALES = (0.25, 0.5, 0.75, 1.0)
 MARGINS = (2.0, 3.0, 4.0, 6.0, 8.0)
 MIN_EVS = (2.0, 4.0, 6.0, 8.0, None)  # None = taker fallback off (maker-only)
+STARTS = (1,)          # quote_start_minute grid (1 = quote from the first minute)
+IMPROVES = (True,)     # maker_improve grid (True = improve-by-1c behavior)
 
 @dataclasses.dataclass
 class SweepRow:
     scale: float
     margin: float
     min_ev: float | None
+    start: int = 1
+    improve: bool = True
     trades: int = 0
     wins: int = 0
     taker_trades: int = 0
@@ -45,6 +49,7 @@ class SweepRow:
                 if self.first_close_ts else 0.0)
         return {
             "scale": self.scale, "margin": self.margin, "min_ev": self.min_ev,
+            "start": self.start, "improve": self.improve,
             "trades": self.trades, "wins": self.wins,
             "taker_trades": self.taker_trades,
             "maker_fills": self.trades - self.taker_trades,
@@ -101,6 +106,7 @@ def _make_p_lookup(cache: dict, art: dict | None, scale: float):
 def run_sweep(conn, cfg: Config, base_model, shrink_art: dict | None, stats,
               min_close_ts: int, max_close_ts: int | None,
               scales=SCALES, margins=MARGINS, min_evs=MIN_EVS,
+              starts=STARTS, improves=IMPROVES, fill_mode="prints",
               price_source="binance", progress=None) -> list[dict]:
     train_boundary = max(base_model.train_end_ts + cfg.horizon_minutes * 60,
                          min_close_ts or 0)
@@ -116,33 +122,40 @@ def run_sweep(conn, cfg: Config, base_model, shrink_art: dict | None, stats,
     cache = build_p_cache(conn, base_model, stats, cfg, markets,
                           price_source, progress)
 
-    configs = [(s, mg, ev) for s in scales for mg in margins for ev in min_evs]
+    configs = [(s, mg, ev, st, im) for s in scales for mg in margins
+               for ev in min_evs for st in starts for im in improves]
     rows = {c: SweepRow(*c) for c in configs}
-    cfg_variants = {(mg, ev): dataclasses.replace(
+    cfg_variants = {(mg, ev, st, im): dataclasses.replace(
                         cfg, maker_margin_cents=mg,
-                        min_ev_cents=ev if ev is not None else cfg.min_ev_cents)
-                    for mg in margins for ev in min_evs}
+                        min_ev_cents=ev if ev is not None else cfg.min_ev_cents,
+                        quote_start_minute=st, maker_improve=im)
+                    for mg in margins for ev in min_evs
+                    for st in starts for im in improves}
     lookups = {s: _make_p_lookup(cache, shrink_art, s) for s in scales}
 
     skipped_no_prints = 0
     for i, mkt in enumerate(markets):
-        market_prints = conn.execute(
-            "SELECT * FROM trade_prints WHERE ticker=? ORDER BY ts",
-            (mkt["ticker"],)).fetchall()
-        if not market_prints:
-            skipped_no_prints += 1
-            continue
-        open_ts = mkt["close_ts"] - cfg.horizon_minutes * 60
-        buckets = bucket_prints(market_prints, open_ts, mkt["close_ts"])
+        market_prints = None
+        buckets = None
+        if fill_mode == "prints":
+            market_prints = conn.execute(
+                "SELECT * FROM trade_prints WHERE ticker=? ORDER BY ts",
+                (mkt["ticker"],)).fetchall()
+            if not market_prints:
+                skipped_no_prints += 1
+                continue
+            buckets = bucket_prints(market_prints,
+                                    mkt["close_ts"] - cfg.horizon_minutes * 60,
+                                    mkt["close_ts"])
         candles = {c["ts"]: c for c in conn.execute(
             "SELECT * FROM kalshi_candles WHERE ticker=?", (mkt["ticker"],))}
         outcome_yes = mkt["result"] == "yes"
         month = dt.datetime.fromtimestamp(
             mkt["close_ts"], dt.UTC).strftime("%Y-%m")
         for c in configs:
-            s, mg, ev = c
+            s, mg, ev, st, im = c
             sim = simulate_market(
-                conn, mkt, cfg_variants[(mg, ev)], fill_mode="prints",
+                conn, mkt, cfg_variants[(mg, ev, st, im)], fill_mode=fill_mode,
                 market_prints=market_prints, prints_by_minute=buckets,
                 candles=candles, taker_fallback=ev is not None,
                 p_lookup=lookups[s])
@@ -190,8 +203,8 @@ def select_winner(results: list[dict], trades_per_day_floor: float = 21.0,
     return None, None
 
 def render_table(results: list[dict], limit: int = 25) -> str:
-    hdr = (f"{'scale':>5} {'margin':>6} {'min_ev':>6} {'trades':>6} "
-           f"{'tk':>5} {'win%':>5} {'t/day':>5} {'pnl$':>9} "
+    hdr = (f"{'scale':>5} {'margin':>6} {'min_ev':>6} {'st':>3} {'imp':>3} "
+           f"{'trades':>6} {'tk':>5} {'win%':>5} {'t/day':>5} {'pnl$':>9} "
            f"{'brier_m':>8} {'brier_p':>8}")
     lines = [hdr, "-" * len(hdr)]
     for r in sorted(results, key=lambda r: r["pnl_cents"], reverse=True)[:limit]:
@@ -202,7 +215,9 @@ def render_table(results: list[dict], limit: int = 25) -> str:
         bp = (f"{r['brier_traded_price']:.4f}"
               if r["brier_traded_price"] is not None else "-")
         lines.append(
-            f"{r['scale']:>5g} {r['margin']:>6g} {ev:>6} {r['trades']:>6} "
-            f"{r['taker_trades']:>5} {wr:>5} {r['trades_per_day']:>5.1f} "
-            f"{r['pnl_cents'] / 100:>9.2f} {bm:>8} {bp:>8}")
+            f"{r['scale']:>5g} {r['margin']:>6g} {ev:>6} "
+            f"{r.get('start', 1):>3} {'y' if r.get('improve', True) else 'n':>3} "
+            f"{r['trades']:>6} {r['taker_trades']:>5} {wr:>5} "
+            f"{r['trades_per_day']:>5.1f} {r['pnl_cents'] / 100:>9.2f} "
+            f"{bm:>8} {bp:>8}")
     return "\n".join(lines)

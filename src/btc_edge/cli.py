@@ -91,6 +91,13 @@ def main(argv=None):
                      help="comma list overriding the maker-margin grid")
     swp.add_argument("--min-evs", default=None,
                      help="comma list overriding the taker min-EV grid; 'off' = no taker")
+    swp.add_argument("--starts", default=None,
+                     help="comma list overriding the quote-start-minute grid, e.g. 1,3,5")
+    swp.add_argument("--improves", default=None,
+                     help="comma list overriding the maker-improve grid: true,false")
+    swp.add_argument("--fill-mode", default="prints", choices=["prints", "candles"],
+                     help="fill evaluation mode (default: prints; candles for "
+                          "windows without prints coverage)")
     swp.add_argument("--price-source", default="binance",
                      help="candles source for features (default: binance)")
     swp.add_argument("--out", default=None,
@@ -473,10 +480,16 @@ def main(argv=None):
         scales = _floats(args.scales) if args.scales else sweep.SCALES
         margins = _floats(args.margins) if args.margins else sweep.MARGINS
         min_evs = _floats(args.min_evs) if args.min_evs else sweep.MIN_EVS
+        starts = (tuple(int(v) for v in args.starts.split(","))
+                  if args.starts else sweep.STARTS)
+        improves = (tuple(v.strip().lower() in ("true", "1", "y", "yes")
+                          for v in args.improves.split(","))
+                    if args.improves else sweep.IMPROVES)
         results = sweep.run_sweep(
             conn, cfg, base, art, stats,
             min_close_ts=args.min_close_ts or 0, max_close_ts=max_close,
             scales=scales, margins=margins, min_evs=min_evs,
+            starts=starts, improves=improves, fill_mode=args.fill_mode,
             price_source=args.price_source, progress=print)
         print(sweep.render_table(results))
         winner, floor = sweep.select_winner(results)
@@ -486,7 +499,9 @@ def main(argv=None):
         else:
             print(f"\nselection rule winner (volume floor {floor}/day): "
                   f"scale={winner['scale']} margin={winner['margin']} "
-                  f"min_ev={winner['min_ev']} pnl=${winner['pnl_cents']/100:.2f} "
+                  f"min_ev={winner['min_ev']} start={winner.get('start', 1)} "
+                  f"improve={winner.get('improve', True)} "
+                  f"pnl=${winner['pnl_cents']/100:.2f} "
                   f"trades={winner['trades']} ({winner['trades_per_day']:.1f}/day)")
         out_path = args.out or os.path.join(cfg.models_v2_dir, "sweep-results.json")
         os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)

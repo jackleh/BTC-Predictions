@@ -113,6 +113,13 @@ def main(argv=None):
                      help="results JSON path (default: <cfg.models_v2_dir>/sweep-results.json)")
     run_p = sub.add_parser("run")
     run_p.add_argument("--config", help="path to a config.toml (default: config.toml in cwd)")
+    rr = sub.add_parser("risk-replay")
+    rr.add_argument("--caps", default="off,250,500,1000,2000",
+                    help="comma list of daily caps in cents; 'off' = no cap")
+    rr.add_argument("--consec", default="6",
+                    help="comma list of streak halts; 'off' = none")
+    rr.add_argument("--since-ts", type=int, default=0,
+                    help="only fold trades placed at/after this epoch second")
     op = sub.add_parser("ops-report")
     op.add_argument("--config", help="path to a config.toml (default: config.toml in cwd); "
                     "point at config-demo.toml for the demo canary's DB")
@@ -546,6 +553,22 @@ def main(argv=None):
     elif args.cmd == "run":
         from . import scheduler
         scheduler.run_daemon(load_config(args.config))
+    elif args.cmd == "risk-replay":
+        from . import risk_replay as rr_mod, store
+        cfg = load_config()
+        conn = store.connect_ro(cfg.db_path)
+        trades = [dict(r) for r in conn.execute(
+            """SELECT ts, pnl_cents FROM trades
+               WHERE status='settled' AND mode='paper' AND ts>=?
+               ORDER BY ts, id""", (args.since_ts,))]
+        def _vals(s):
+            return [None if v.strip().lower() == "off" else int(v)
+                    for v in s.split(",")]
+        results = [rr_mod.risk_replay(trades, cap, consec)
+                   for cap in _vals(args.caps) for consec in _vals(args.consec)]
+        print(f"{len(trades)} settled paper trades folded "
+              f"(paper stream is halt-invariant; see risk_replay.py)")
+        print(rr_mod.render_table(results))
     elif args.cmd == "ops-report":
         import datetime as _dt
         from . import ops, store

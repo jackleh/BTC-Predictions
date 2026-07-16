@@ -64,6 +64,7 @@ min_ev_cents = 10.0
 # (0, 1] FAIL LOUDLY at startup. Default shown; uncomment to change:
 #   replay_print_participation = 0.5
 
+max_contracts = 100
 [gate]
 passed = false
 

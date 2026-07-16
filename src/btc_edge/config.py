@@ -72,6 +72,76 @@ class Config:
     # side; missing file = demo section simply omitted.
     demo_db_path: str = "data/btc_edge_demo.db"
 
+# Knobs the web UI's Settings page may read/write (config.py stays the single
+# authority on what is safely editable and what type each value must be).
+# Strategy thresholds are included deliberately -- changing them restarts the
+# Track B evidence clock, and the UI warns about exactly that.
+UI_EDITABLE: dict[str, type] = {
+    "bankroll_cents": int,
+    "kelly_sizing": bool,
+    "kelly_fraction": float,
+    "flat_contracts": int,
+    "max_contracts": int,
+    "max_bankroll_pct": float,
+    "max_daily_loss_cents": int,
+    "max_consecutive_losses": int,
+    "maker_margin_cents": float,
+    "min_ev_cents": float,
+}
+
+def _fmt_toml(v) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    return f"{v:g}" if isinstance(v, float) else str(v)
+
+def update_config_file(path: str, changes: dict) -> None:
+    """Rewrite whitelisted top-level keys in a config.toml, preserving every
+    other line (comments included). New keys are inserted before the first
+    section header so they stay top-level. The result is validated by
+    load_config against a temp copy BEFORE the real file is touched; a
+    validation failure leaves the original byte-identical. Raises ValueError
+    on unknown/mistyped keys or a config that fails validation."""
+    import re
+    import tempfile
+    for k, v in changes.items():
+        want = UI_EDITABLE.get(k)
+        if want is None:
+            raise ValueError(f"key not editable: {k}")
+        if want is bool:
+            if not isinstance(v, bool):
+                raise ValueError(f"{k} must be a bool")
+        elif isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise ValueError(f"{k} must be a number")
+    with open(path) as f:
+        lines = f.readlines()
+    remaining = dict(changes)
+    section = None
+    first_section_idx = len(lines)
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("["):
+            section = stripped
+            first_section_idx = min(first_section_idx, i)
+            continue
+        if section is not None:
+            continue
+        m = re.match(r"^([a-z_]+)\s*=", stripped)
+        if m and m.group(1) in remaining:
+            k = m.group(1)
+            lines[i] = f"{k} = {_fmt_toml(UI_EDITABLE[k](remaining.pop(k)))}\n"
+    insert = [f"{k} = {_fmt_toml(UI_EDITABLE[k](v))}\n"
+              for k, v in remaining.items()]
+    lines[first_section_idx:first_section_idx] = insert
+    with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False) as tf:
+        tf.writelines(lines)
+        tmp = tf.name
+    try:
+        load_config(tmp)  # full validation, incl. unknown-key fail-loudly
+    except Exception:
+        os.unlink(tmp)
+        raise
+    os.replace(tmp, path)
+
 def load_config(path: str | None = None) -> Config:
     raw: dict = {}
     path = path or "config.toml"

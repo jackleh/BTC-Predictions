@@ -29,8 +29,11 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("discover")
     bp = sub.add_parser("backfill-prices")
-    bp.add_argument("--start", required=True, help="YYYY-MM, first Binance monthly archive")
-    bp.add_argument("--end", required=True, help="YYYY-MM, last full Binance monthly archive")
+    bp.add_argument("--start", help="YYYY-MM, first Binance monthly archive")
+    bp.add_argument("--end", help="YYYY-MM, last full Binance monthly archive")
+    bp.add_argument("--daily-start", help="YYYY-MM-DD, first Binance DAILY archive "
+                    "(for the gap after the last full month; published T+1)")
+    bp.add_argument("--daily-end", help="YYYY-MM-DD, last Binance DAILY archive")
     bk = sub.add_parser("backfill-kalshi")
     bk.add_argument("--refresh-candles", action="store_true",
                     help="re-pull candlesticks for settled markets whose stored candles are "
@@ -91,8 +94,21 @@ def main(argv=None):
                      help="comma list overriding the maker-margin grid")
     swp.add_argument("--min-evs", default=None,
                      help="comma list overriding the taker min-EV grid; 'off' = no taker")
+    swp.add_argument("--starts", default=None,
+                     help="comma list overriding the quote-start-minute grid, e.g. 1,3,5")
+    swp.add_argument("--improves", default=None,
+                     help="comma list overriding the maker-improve grid: true,false")
+    swp.add_argument("--extras", default=None,
+                     help="comma list overriding the high-price extra-margin grid "
+                          "(band edge fixed at 60c), e.g. 0,4,8")
+    swp.add_argument("--fill-mode", default="prints", choices=["prints", "candles"],
+                     help="fill evaluation mode (default: prints; candles for "
+                          "windows without prints coverage)")
     swp.add_argument("--price-source", default="binance",
                      help="candles source for features (default: binance)")
+    swp.add_argument("--models-dir", default=None,
+                     help="model artifacts dir (default: cfg.models_v2_dir); "
+                          "lets a lab-trained model be swept without deploying it")
     swp.add_argument("--out", default=None,
                      help="results JSON path (default: <cfg.models_v2_dir>/sweep-results.json)")
     run_p = sub.add_parser("run")
@@ -116,9 +132,17 @@ def main(argv=None):
         from . import backfill, prices, store
         cfg = load_config()
         conn = store.connect(cfg.db_path)
-        n_binance = backfill.backfill_binance(httpx.Client(), conn, args.start, args.end)
-        print(f"binance candles inserted: {n_binance}")
-        # Fill the gap between the last full Binance month and now with Coinbase 1m data
+        if not (args.start and args.end) and not (args.daily_start and args.daily_end):
+            sys.exit("backfill-prices: pass --start/--end (monthly) and/or "
+                     "--daily-start/--daily-end (daily)")
+        if args.start and args.end:
+            n_binance = backfill.backfill_binance(httpx.Client(), conn, args.start, args.end)
+            print(f"binance candles inserted (monthly): {n_binance}")
+        if args.daily_start and args.daily_end:
+            n_daily = backfill.backfill_binance_daily(
+                httpx.Client(), conn, args.daily_start, args.daily_end)
+            print(f"binance candles inserted (daily): {n_daily}")
+        # Fill the gap between the last archive and now with Coinbase 1m data
         # (Coinbase's public candles endpoint only serves recent history, hence "last 7 days"
         # rather than reaching back to args.end).
         end_ts = int(time.time()) - 120  # margin so the in-progress candle is never frozen
@@ -454,8 +478,9 @@ def main(argv=None):
         from . import model as model_mod, movestats, shrink as shrink_mod, store, sweep
         cfg = load_config()
         conn = store.connect_ro(cfg.db_path)
-        base = model_mod.load(cfg.models_v2_dir, apply_shrink=False)
-        art = shrink_mod.load_map(cfg.models_v2_dir)
+        mdir = args.models_dir or cfg.models_v2_dir
+        base = model_mod.load(mdir, apply_shrink=False)
+        art = shrink_mod.load_map(mdir)
         stats = movestats.load_stats(f"{cfg.models_dir}/move_stats.json")
         # Default window end = shrink pin_ts: the pinned holdout is never
         # part of selection. --max-close-ts 0 removes the bound (holdout
@@ -473,10 +498,18 @@ def main(argv=None):
         scales = _floats(args.scales) if args.scales else sweep.SCALES
         margins = _floats(args.margins) if args.margins else sweep.MARGINS
         min_evs = _floats(args.min_evs) if args.min_evs else sweep.MIN_EVS
+        starts = (tuple(int(v) for v in args.starts.split(","))
+                  if args.starts else sweep.STARTS)
+        improves = (tuple(v.strip().lower() in ("true", "1", "y", "yes")
+                          for v in args.improves.split(","))
+                    if args.improves else sweep.IMPROVES)
+        extras = _floats(args.extras) if args.extras else sweep.EXTRAS
         results = sweep.run_sweep(
             conn, cfg, base, art, stats,
             min_close_ts=args.min_close_ts or 0, max_close_ts=max_close,
             scales=scales, margins=margins, min_evs=min_evs,
+            starts=starts, improves=improves, extras=extras,
+            fill_mode=args.fill_mode,
             price_source=args.price_source, progress=print)
         print(sweep.render_table(results))
         winner, floor = sweep.select_winner(results)
@@ -486,7 +519,9 @@ def main(argv=None):
         else:
             print(f"\nselection rule winner (volume floor {floor}/day): "
                   f"scale={winner['scale']} margin={winner['margin']} "
-                  f"min_ev={winner['min_ev']} pnl=${winner['pnl_cents']/100:.2f} "
+                  f"min_ev={winner['min_ev']} start={winner.get('start', 1)} "
+                  f"improve={winner.get('improve', True)} "
+                  f"pnl=${winner['pnl_cents']/100:.2f} "
                   f"trades={winner['trades']} ({winner['trades_per_day']:.1f}/day)")
         out_path = args.out or os.path.join(cfg.models_v2_dir, "sweep-results.json")
         os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)

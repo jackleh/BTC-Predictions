@@ -250,6 +250,45 @@ def test_taker_fire_cancels_resting_orders_no_counterfactual(tmp_path):
     assert r.taker_trades == 1 and r.orders_placed == 1
     assert r.unfilled_counterfactual_cents == 0
 
+def test_quote_start_minute_gates_actions_not_scoring(tmp_path):
+    import dataclasses as dc
+    conn = _seed(tmp_path, result="yes", low2=46)
+    # start=3: the minute-1 order (which fills on minute 2's candle in the
+    # baseline) must never exist; scoring still anchors at minute 1.
+    cfg = dc.replace(Config(), quote_start_minute=3)
+    r = replay_v2.run_maker_replay(conn, M2(0.55), STATS, cfg,
+                                   fill_mode="candles")
+    base = replay_v2.run_maker_replay(conn, M2(0.55), STATS, Config(),
+                                      fill_mode="candles")
+    assert base.trades == 1                       # sanity: fills at minute 2
+    assert r.trades == 0                          # gated: no minute-1/2 orders
+    assert r.orders_placed > 0                    # quoting resumes at minute 3
+    assert r.brier_model == base.brier_model      # scoring anchor unchanged
+    assert r.brier_market == base.brier_market
+
+def test_quote_start_minute_gates_taker_too(tmp_path):
+    import dataclasses as dc
+    conn = _seed(tmp_path, result="yes", low2=49, high2=51)
+    p_seen = []
+    def p_lookup(ticker, minute_ts, mid):
+        m = (minute_ts - MARK) // 60
+        p_seen.append(m)
+        return 0.80
+    cfg = dc.replace(Config(), quote_start_minute=4)
+    r = replay_v2.run_maker_replay(conn, None, STATS, cfg,
+                                   fill_mode="candles", taker_fallback=True,
+                                   p_lookup=p_lookup)
+    # taker EV clears from minute 1 but must not fire until minute 4
+    assert r.taker_trades == 1
+    assert min(p_seen) == 1                       # evaluation ran every minute
+    # fill row minute: position taken at minute 4 exactly
+    collected = []
+    r2 = replay_v2.run_maker_replay(conn, None, STATS, cfg,
+                                    fill_mode="candles", taker_fallback=True,
+                                    p_lookup=lambda t, ts, mid: 0.80,
+                                    collect=collected)
+    assert collected[0]["minute"] == 4
+
 def test_p_lookup_matches_model_path(tmp_path):
     conn = _seed(tmp_path, result="yes", low2=46)
     via_model = replay_v2.run_maker_replay(conn, M2(0.55), STATS, Config(),

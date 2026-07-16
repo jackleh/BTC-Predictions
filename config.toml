@@ -37,16 +37,19 @@ max_daily_loss_cents = 5000
 # a clear FAIL (the 5s-era numbers, -$6,851.47, are preserved in task-13's report).
 entry_delay_s = 75
 execution = "maker"
-# Fee-aware selectivity (sweep 2026-07-16, models/v2/sweep-results.json):
-# joint winner scale=0.75/margin=8/min_ev=8 confirmed on BOTH disjoint
-# holdout slices (Jun 26-30 binance leg: +$3,986, traded-Brier 0.2287 vs
-# 0.2462; Jul 6-13 coinbase leg: +$6,364, 0.2415 vs 0.2882). The old
-# 2c/2c defaults ranked 78/100 in the same sweep: 2c of edge does not
-# clear taker fees (~1c/contract at mid prices) plus the ~4c average
-# adverse-selection cost measured on live maker fills. shrink.json's
-# "scale" key (0.75) is the third leg of this config -- keep them in sync.
-maker_margin_cents = 8.0
-min_ev_cents = 8.0
+# Fee-aware selectivity (edge-lab 2026-07-16, models/v2/sweep-abc.json +
+# sweep-abc-semifinal.json + scratch showdown): margin/min_ev refined 8->10
+# after the 8/8 winner proved to sit on its sweep's grid edge. 0.75/10/10
+# beat 0.75/8/8 on all three windows -- selection (Jun 19-26, +5.3%),
+# gap-filled Jul 1-13 (+4.1%), and the never-before-read Jul 14-16 virgin
+# slice (+1.3%, $2,696.50 vs $2,662.58, traded-Brier 0.2197 vs 0.2537).
+# Theories refuted on the same protocol: delayed quoting (start minute),
+# join-vs-improve, high-price extra margin (inconsistent sign), model
+# retrain through Jul 2 (lost to incumbent on its own holdout), live
+# calibration patch (insufficient data). shrink.json's "scale" key (0.75)
+# is the third leg of this config -- keep them in sync.
+maker_margin_cents = 10.0
+min_ev_cents = 10.0
 # replay_print_participation: fraction (0, 1] of eligible printed volume a
 # replayed resting order may claim per fill check. Historical queue position is
 # unknowable; 1.0 (claim every eligible print) is optimistic. Replay-only --

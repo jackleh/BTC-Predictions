@@ -21,6 +21,20 @@ def test_no_side_edge():
     # ev_no = 62 - 54 - 2 = 6¢
     assert d.action == "buy_no" and d.price_cents == 54
 
+def test_high_price_band_raises_taker_threshold():
+    import dataclasses as dc
+    # Tight book around 70c so the spread check passes: yes 69/70.
+    q_hi = Quote("M", 0, yes_bid=69, yes_ask=70, no_bid=30, no_ask=31)
+    # p=0.75: ev_yes = 75 - 70 - fee(1@70)=2 -> 3c. Plain min_ev 2c trades...
+    base = decide(0.75, q_hi, CFG, RiskState())
+    assert base.action == "buy_yes"
+    # ...but with the 60c band requiring +4c extra (threshold 6c), it skips.
+    cfg = dc.replace(CFG, high_price_cents=60, high_price_extra_margin_cents=4.0)
+    d = decide(0.75, q_hi, cfg, RiskState())
+    assert d.action == "skip" and d.reason == "no_edge"
+    # Below the band edge the extra does not apply: yes@52 keeps trading.
+    assert decide(0.60, Q, cfg, RiskState()).action == "buy_yes"
+
 def test_halts_and_killswitch():
     assert decide(0.60, Q, CFG, RiskState(killswitch=True)).reason == "killswitch"
     assert decide(0.60, Q, CFG, RiskState(daily_loss_cents=-5000)).reason == "daily_loss_halt"

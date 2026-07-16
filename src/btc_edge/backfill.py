@@ -13,6 +13,8 @@ from .store import Candle
 log = logging.getLogger("btc_edge")
 
 _URL = "https://data.binance.vision/data/spot/monthly/klines/BTCUSDT/1m/BTCUSDT-1m-{m}.zip"
+_DAILY_URL = ("https://data.binance.vision/data/spot/daily/klines/BTCUSDT/1m/"
+              "BTCUSDT-1m-{d}.zip")
 
 def month_range(start: str, end: str) -> list[str]:
     y, m = map(int, start.split("-"))
@@ -48,6 +50,27 @@ def backfill_binance(client: httpx.Client, conn, start_month: str, end_month: st
             continue
         r.raise_for_status()
         total += store.insert_candles(conn, parse_binance_zip(r.content, m))
+    return total
+
+def day_range(start: str, end: str) -> list[str]:
+    d0, d1 = _dt.date.fromisoformat(start), _dt.date.fromisoformat(end)
+    return [(d0 + _dt.timedelta(days=i)).isoformat()
+            for i in range((d1 - d0).days + 1)]
+
+def backfill_binance_daily(client: httpx.Client, conn, start_day: str,
+                           end_day: str) -> int:
+    """Binance DAILY 1m kline archives (published T+1) -- covers the gap
+    between the last full monthly archive and ~yesterday, which the monthly
+    backfill can't reach until the month closes and Coinbase's public
+    endpoint (recent days only) has already aged out of."""
+    total = 0
+    for d in day_range(start_day, end_day):
+        r = client.get(_DAILY_URL.format(d=d), follow_redirects=True)
+        if r.status_code == 404:
+            log.info("binance daily archive not yet published: %s", d)
+            continue
+        r.raise_for_status()
+        total += store.insert_candles(conn, parse_binance_zip(r.content, d))
     return total
 
 def to_epoch(v) -> int:

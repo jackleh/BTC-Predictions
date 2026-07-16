@@ -33,7 +33,7 @@ series_ticker = "KXBTC15M"
 # (same one-max-loss-trade-per-day relationship as before). flat_contracts
 # scaled 10 -> 1 for parity should kelly_sizing ever be turned off.
 bankroll_cents = 10000
-max_daily_loss_cents = 1000
+max_daily_loss_cents = 2000
 flat_contracts = 1
 # Kalshi lists each interval's market ~40s AFTER the nominal mark (observed live,
 # 2026-07-13: three consecutive marks all skipped no_market at +5s). 75s waits out

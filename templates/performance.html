@@ -1,0 +1,104 @@
+{% extends "base.html" %}
+{% block title %}Performance - BTC-Edge{% endblock %}
+{% block content %}
+<h1>Performance</h1>
+<p class="label" style="margin-bottom:1.2rem;">the practice account &mdash; what a real
+$-account following every signal would have done</p>
+
+<div class="cards">
+    <div class="card"><p class="label">All-time P&amp;L</p>
+        <div class="big" id="pnl">–</div><div class="sub" id="pnl-sub"></div></div>
+    <div class="card"><p class="label">Win rate</p>
+        <div class="big" id="winrate">–</div><div class="sub" id="win-sub"></div></div>
+    <div class="card"><p class="label">Forecast edge</p>
+        <div class="big" id="edge">–</div>
+        <div class="sub">model accuracy vs the market&rsquo;s own prices</div></div>
+</div>
+
+<h2>Day by day</h2>
+<div class="panel">
+    <div id="days" class="daybars">loading&hellip;</div>
+    <p class="sub" style="color:var(--muted);margin-top:0.6rem;">
+        Each bar is one UTC day of settled practice trades. Days before the current
+        strategy (Jul 16) are the old configuration&rsquo;s record.
+    </p>
+</div>
+
+<details class="advanced">
+    <summary>Advanced: accuracy detail, calibration, fill quality</summary>
+    <div class="panel" id="adv">loading&hellip;</div>
+</details>
+
+<style>
+.daybars { display:flex; gap:0.6rem; align-items:flex-end; min-height:130px; }
+.daybar { flex:1; max-width:90px; display:flex; flex-direction:column;
+    align-items:center; gap:0.3rem; }
+.daybar .bar { width:100%; border-radius:4px 4px 0 0; min-height:2px; }
+.daybar .bar.pos { background:var(--up); }
+.daybar .bar.neg { background:var(--down); border-radius:0 0 4px 4px; }
+.daybar .v { font-family:var(--mono); font-size:0.78rem; }
+.daybar .d { color:var(--muted); font-size:0.72rem; }
+</style>
+
+<script>
+const usd = c => (c < 0 ? '−$' : '$') + Math.abs(c / 100).toFixed(2);
+const cls = c => c > 0 ? 'good' : (c < 0 ? 'bad' : '');
+
+async function load() {
+    const d = await (await fetch('/api/records')).json();
+    const pnl = document.getElementById('pnl');
+    pnl.textContent = usd(d.pnl_cents); pnl.className = 'big ' + cls(d.pnl_cents);
+    document.getElementById('pnl-sub').textContent =
+        `${d.settled} settled trades over ${(d.days || 0).toFixed(1)} days`;
+    const wr = d.settled ? 100 * d.wins / d.settled : null;
+    document.getElementById('winrate').textContent =
+        wr === null ? '–' : wr.toFixed(1) + '%';
+    document.getElementById('win-sub').textContent =
+        d.settled ? `${d.wins} of ${d.settled} trades profitable` : 'no trades yet';
+    const ed = document.getElementById('edge');
+    if (d.brier_model != null && d.brier_market != null) {
+        const better = d.brier_model < d.brier_market;
+        ed.textContent = better ? 'Ahead' : 'Behind';
+        ed.className = 'big ' + (better ? 'good' : 'bad');
+        ed.style.fontFamily = 'var(--display)';
+    }
+
+    // day bars (last 14)
+    const days = (d.daily || []).slice(-14);
+    const mx = Math.max(1, ...days.map(x => Math.abs(x.pnl_cents)));
+    document.getElementById('days').innerHTML = days.map(x => {
+        const h = Math.max(3, Math.round(90 * Math.abs(x.pnl_cents) / mx));
+        const pos = x.pnl_cents >= 0;
+        return `<div class="daybar">
+            <span class="v ${pos ? 'good' : 'bad'}">${usd(x.pnl_cents)}</span>
+            <div class="bar ${pos ? 'pos' : 'neg'}" style="height:${h}px"></div>
+            <span class="d">${x.day.slice(5)}</span></div>`;
+    }).join('') || 'no settled days yet';
+
+    // advanced
+    const cal = (d.calibration || []).filter(b => b.n > 0).map(b =>
+        `<tr><td class="num">${b.lo.toFixed(1)}–${b.hi.toFixed(1)}</td>
+         <td class="num">${b.n}</td>
+         <td class="num">${(100 * b.p_mean).toFixed(1)}%</td>
+         <td class="num">${(100 * b.y_rate).toFixed(1)}%</td></tr>`).join('');
+    const fq = d.fill_quality || {};
+    document.getElementById('adv').innerHTML = `
+      <p><span class="label">Forecast accuracy (Brier, lower is better)</span><br>
+         model <b class="num">${d.brier_model?.toFixed(4) ?? '–'}</b> vs market
+         <b class="num">${d.brier_market?.toFixed(4) ?? '–'}</b></p>
+      <p style="margin-top:0.8rem;"><span class="label">Calibration — when the model says X%, how often does it happen?</span></p>
+      <table><thead><tr><th>predicted band</th><th>n</th><th>avg predicted</th>
+        <th>actually happened</th></tr></thead><tbody>${cal}</tbody></table>
+      <p style="margin-top:0.8rem;"><span class="label">Resting-order fill quality</span><br>
+         ${fq.filled ?? 0} of ${fq.placed ?? 0} resting orders filled
+         (${fq.fill_rate != null ? (100 * fq.fill_rate).toFixed(0) : '–'}%),
+         average fill <b class="num">${fq.avg_fill_vs_mid_cents != null ?
+            fq.avg_fill_vs_mid_cents.toFixed(1) : '–'}&cent;</b> vs mid</p>
+      <p style="margin-top:0.8rem;">Full detail: <a href="/money">money book</a>
+         &middot; <a href="/model">model diagnostics</a>
+         &middot; <a href="/simulator">simulator</a></p>`;
+}
+load();
+setInterval(load, 30000);
+</script>
+{% endblock %}

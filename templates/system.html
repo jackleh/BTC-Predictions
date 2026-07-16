@@ -1,0 +1,69 @@
+{% extends "base.html" %}
+{% block title %}System - BTC-Edge{% endblock %}
+{% block content %}
+<h1>System</h1>
+<p class="label" style="margin-bottom:1.2rem;">is everything running and talking to Kalshi cleanly?</p>
+
+<div id="daemons">loading&hellip;</div>
+
+<details class="advanced">
+    <summary>Advanced: per-endpoint API health</summary>
+    <div class="panel">
+        <p>Full call-level tables live on the <a href="/health">API health page</a>.</p>
+    </div>
+</details>
+
+<script>
+const fmtAge = (s) => {
+    if (s === null || s === undefined) return 'never';
+    if (s < 90) return Math.round(s) + 's ago';
+    if (s < 5400) return Math.round(s / 60) + 'm ago';
+    return (s / 3600).toFixed(1) + 'h ago';
+};
+
+function block(d) {
+    const alive = d.last_prediction_age_s != null && d.last_prediction_age_s < 300;
+    const crit = d.ops.critical_total;
+    const overall = alive && crit === 0 ? 'good' : (alive ? 'warn' : 'bad');
+    const word = overall === 'good' ? 'Healthy'
+               : overall === 'warn' ? 'Running, with alerts' : 'Not responding';
+    const kinds = Object.entries(d.ops.counts || {})
+        .map(([k, v]) => `${k.replaceAll('_', ' ')}: ${v}`).join(' · ') || 'no incidents';
+    const name = d.label === 'prod paper daemon'
+        ? 'Trading engine (practice account)'
+        : 'Rehearsal engine (demo exchange)';
+    const explain = d.label === 'prod paper daemon'
+        ? 'Makes every trading decision and keeps the track record.'
+        : 'Places real orders on Kalshi&rsquo;s test exchange to rehearse for real
+           money. Judged only on incidents, never on profit.';
+    return `<div class="panel">
+        <p style="font-family:var(--display);font-size:1.1rem;font-weight:600;">
+            <span class="dot ${overall}"></span>${name}
+            <span class="${overall}" style="font-size:0.9rem;margin-left:0.6rem;">${word}</span></p>
+        <p class="sub" style="color:var(--muted);">${explain}</p>
+        <table><tbody>
+          <tr><td>Last decision</td>
+              <td class="num">${fmtAge(d.last_prediction_age_s)}</td></tr>
+          <tr><td>Last Bitcoin price update</td>
+              <td class="num">${fmtAge(d.last_candle_age_s)}</td></tr>
+          <tr><td>Kalshi calls, last 24h</td>
+              <td class="num">${d.total_calls_24h}
+                  (${d.total_errors_24h} error${d.total_errors_24h === 1 ? '' : 's'})</td></tr>
+          <tr><td>Incidents, last 24h</td>
+              <td class="${crit ? 'bad' : ''}">${kinds}</td></tr>
+        </tbody></table>
+        ${(d.ops.critical || []).slice(0, 5).map(e =>
+            `<p class="bad" style="font-size:0.85rem;">
+             ${new Date(e.ts * 1000).toISOString().slice(5, 16)}Z —
+             ${e.kind.replaceAll('_', ' ')}: ${(e.detail || '').slice(0, 120)}</p>`).join('')}
+    </div>`;
+}
+
+async function load() {
+    const d = await (await fetch('/api/health')).json();
+    document.getElementById('daemons').innerHTML = d.daemons.map(block).join('');
+}
+load();
+setInterval(load, 30000);
+</script>
+{% endblock %}

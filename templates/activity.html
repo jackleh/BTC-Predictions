@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block title %}Activity - BTC-Edge{% endblock %}
+{% block content %}
+<h1>Activity</h1>
+<p class="label" style="margin-bottom:1.2rem;">every trade the engine has made, newest first</p>
+
+<div class="panel">
+    <table>
+        <thead><tr><th>when (UTC)</th><th>what happened</th><th>result</th></tr></thead>
+        <tbody id="rows"><tr><td colspan="3">loading&hellip;</td></tr></tbody>
+    </table>
+    <p class="sub" style="color:var(--muted);">
+        &ldquo;practice only&rdquo; trades happened while the daily stop was active —
+        they test the model but don&rsquo;t count toward the track record.
+    </p>
+</div>
+
+<script>
+const usd = c => (c < 0 ? '−$' : '$') + Math.abs(c / 100).toFixed(2);
+
+function words(t) {
+    const side = t.side === 'yes' ? 'BTC up' : 'BTC down';
+    const kind = t.fee_cents > 0 ? 'Bought instantly' : 'Resting order filled';
+    let s = `${kind}: ${t.contracts} contract${t.contracts === 1 ? '' : 's'} on
+             &ldquo;${side}&rdquo; at ${t.price_cents}&cent;`;
+    if (t.on_book === 0) s += ' <span class="warn">(practice only)</span>';
+    return s;
+}
+
+function result(t) {
+    if (t.status !== 'settled') return '<span class="label">open</span>';
+    const won = t.pnl_cents > 0;
+    return `<span class="${won ? 'good' : 'bad'} num">${won ? 'won ' : 'lost '}${usd(t.pnl_cents)}</span>`;
+}
+
+async function load() {
+    const d = await (await fetch('/api/trades?limit=100')).json();
+    const rows = (d.trades || d || []).map(t => {
+        const when = new Date(t.ts * 1000).toISOString().slice(5, 16).replace('T', ' ');
+        return `<tr><td class="num">${when}</td><td>${words(t)}</td><td>${result(t)}</td></tr>`;
+    }).join('');
+    document.getElementById('rows').innerHTML =
+        rows || '<tr><td colspan="3">no trades yet — the engine trades only when it sees enough edge</td></tr>';
+}
+load();
+setInterval(load, 30000);
+</script>
+{% endblock %}

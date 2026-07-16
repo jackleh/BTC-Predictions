@@ -172,7 +172,12 @@ def create_app(cfg, now_fn=time.time, config_path: str | None = None):
 
     @app.route("/")
     def index():
-        """Render the index page (static template; no DB access needed)."""
+        """Overview: the plain-language home page (V1 redesign 2026-07-16)."""
+        return flask.render_template("overview.html")
+
+    @app.route("/signal")
+    def signal_page():
+        """The original dense live-signal page, kept under Advanced."""
         return flask.render_template("signal.html", title="BTC-Edge Signals")
 
     @app.route("/model")
@@ -194,6 +199,81 @@ def create_app(cfg, now_fn=time.time, config_path: str | None = None):
     @app.route("/settings")
     def settings_page():
         return flask.render_template("settings.html")
+
+    @app.route("/performance")
+    def performance_page():
+        return flask.render_template("performance.html")
+
+    @app.route("/activity")
+    def activity_page():
+        return flask.render_template("activity.html")
+
+    @app.route("/system")
+    def system_page():
+        return flask.render_template("system.html")
+
+    @app.route("/api/overview")
+    def api_overview():
+        """Everything the Overview page needs in one call, in decision-ready
+        form: current stance, today's book, go-live progress, system rollup."""
+        db = _db()
+        now = int(now_fn())
+        lc = live_cfg()
+        sig = _build_signal(db, lc, now)
+        paper = report.paper_summary(db)
+        risk = sig.get("risk") or {}
+        # Go-live (Track B fast path): >=7 days, >=150 settled, P&L positive,
+        # model forecast accuracy better than the market's price.
+        checks = {
+            "days": {"have": round(paper.get("days") or 0, 1), "need": 7},
+            "trades": {"have": paper.get("settled") or 0, "need": 150},
+            "profit": {"ok": (paper.get("pnl_cents") or 0) > 0,
+                       "pnl_cents": paper.get("pnl_cents") or 0},
+            "accuracy": {"ok": (paper.get("brier_model") is not None
+                                and paper.get("brier_market") is not None
+                                and paper["brier_model"] < paper["brier_market"])},
+        }
+        gate_pct = min(1.0, min(
+            (checks["days"]["have"] / 7) if checks["days"]["have"] else 0,
+            (checks["trades"]["have"] / 150) if checks["trades"]["have"] else 0,
+        ))
+        # System rollup: prod liveness + demo canary criticals.
+        prod = _daemon_health(db, "trading engine", lc.env, now)
+        sys_ok = ((prod["last_prediction_age_s"] or 9e9) < 300
+                  and prod["ops"]["critical_total"] == 0)
+        demo_crit = 0
+        if lc.demo_db_path and os.path.exists(lc.demo_db_path):
+            dconn = store.connect_ro(lc.demo_db_path)
+            try:
+                demo_crit = ops.summary(dconn, now - 86400)["critical_total"]
+            finally:
+                dconn.close()
+        # Today's book (on-book settled trades placed since UTC midnight).
+        day_start = now - now % 86400
+        today = db.execute(
+            """SELECT COUNT(*) n, COALESCE(SUM(pnl_cents),0) pnl,
+                      SUM(CASE WHEN pnl_cents>0 THEN 1 ELSE 0 END) wins
+               FROM trades WHERE status='settled' AND mode='paper'
+               AND on_book=1 AND ts>=?""", (day_start,)).fetchone()
+        return flask.jsonify({
+            "now": now,
+            "signal": sig,
+            "today": {"trades": today["n"], "pnl_cents": today["pnl"],
+                      "wins": today["wins"] or 0,
+                      "halted": risk.get("halted", False),
+                      "cap_cents": risk.get("max_daily_loss_cents"),
+                      "used_cents": risk.get("daily_loss_cents_today")},
+            "gate": {"checks": checks, "progress": gate_pct,
+                     "passed": lc.gate_passed},
+            "book": {"pnl_cents": paper.get("pnl_cents") or 0,
+                     "settled": paper.get("settled") or 0,
+                     "wins": paper.get("wins") or 0},
+            "system": {"ok": sys_ok and demo_crit == 0,
+                       "prod_prediction_age_s": prod["last_prediction_age_s"],
+                       "prod_criticals": prod["ops"]["critical_total"],
+                       "demo_criticals": demo_crit,
+                       "api_errors_24h": prod["total_errors_24h"]},
+        })
 
     @app.route("/api/config", methods=["GET"])
     def api_config_get():

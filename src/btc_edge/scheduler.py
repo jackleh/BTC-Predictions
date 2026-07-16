@@ -462,10 +462,12 @@ def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
         # on a thin book.
         def _depth_cap(side: str) -> int:
             bid_qty = quote.yes_bid_qty if side == "yes" else quote.no_bid_qty
-            return max(1, int(0.25 * bid_qty)) if bid_qty > 0 else 0
+            return (max(1, int(cfg.maker_depth_cap_fraction * bid_qty))
+                    if bid_qty > 0 else 0)
 
+        use_cap = use_engine and cfg.maker_depth_cap_fraction > 0
         acts = quoter.desired_orders(p_hat, quote, open_orders, False, cfg,
-                                     size_cap_fn=_depth_cap if use_engine else None)
+                                     size_cap_fn=_depth_cap if use_cap else None)
 
         if use_engine:
             placed = any(a.op == "place" for a in acts)

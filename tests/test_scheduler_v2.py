@@ -377,6 +377,23 @@ def test_live_quote_iteration_places_via_engine_with_depth_cap(tmp_path):
     scheduler.quote_iteration(deps, market, MARK + 120)
     assert ekc.created and ekc.created[0][2] == 2
 
+def test_live_depth_cap_zero_fraction_disables_cap(tmp_path):
+    # Ops-canary finding #0: on the demo exchange's frequently-empty book the
+    # cap zeroes every place. maker_depth_cap_fraction=0 must disable the cap
+    # so the canary can quote into an empty side at full desired size.
+    deps, market, conn = _deps(tmp_path, 0.51)
+    import dataclasses
+    deps.cfg = dataclasses.replace(Config(), env="demo", mode="live",
+                                   maker_depth_cap_fraction=0)
+    from helpers import FakeKC as EngineKC
+    from btc_edge.live_engine import LiveOrderEngine
+    ekc = EngineKC()
+    deps.engine = LiveOrderEngine(conn, ekc, deps.cfg)
+    # empty yes side (qty 0): capped run would drop the place entirely
+    deps.kc.quote = store.Quote("M1", MARK + 90, 47, 48, 52, 53, 0, 150)
+    scheduler.quote_iteration(deps, market, MARK + 90)
+    assert ekc.created and ekc.created[0][2] == 30   # full uncapped size
+
 def test_live_depth_cap_no_churn_when_existing_already_at_capped_size(tmp_path):
     # I1: the depth cap must be applied BEFORE the existing-order diff, so an
     # order already resting at the capped size/price is a no-op -- not a

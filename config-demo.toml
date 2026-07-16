@@ -19,3 +19,11 @@ min_ev_cents = 10.0
 bankroll_cents = 10000
 max_daily_loss_cents = 500
 flat_contracts = 1
+
+# Ops-canary finding #0 (2026-07-16, ~30 min after first launch): the live
+# depth cap (never exceed 25% of displayed bid depth) suppresses placement
+# whenever a side's displayed book is EMPTY -- frequent on the thin demo
+# book, so canary order flow was intermittent-at-best and silent gaps looked
+# healthy. Disabled here so the canary exercises the order path every tick;
+# prod keeps the default 0.25.
+maker_depth_cap_fraction = 0

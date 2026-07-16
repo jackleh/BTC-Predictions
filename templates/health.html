@@ -1,0 +1,119 @@
+{% extends "base.html" %}
+{% block title %}Health - BTC-Edge{% endblock %}
+{% block content %}
+<h1>API Health</h1>
+<p class="label" style="margin-bottom:1.5rem;">
+    outbound Kalshi calls, trailing 24h &middot; per daemon &middot; refreshes every 30s
+</p>
+<div id="daemons">loading&hellip;</div>
+
+<style>
+.h-liveness { display:flex; gap:2rem; flex-wrap:wrap; margin:0.6rem 0 1rem; }
+.h-liveness .item .label { display:block; font-size:0.75rem; }
+.h-ok { color:#7fc97f; }
+.h-warn { color:#e0a94e; }
+.h-bad { color:#ff6b6b; }
+.h-strip { display:flex; gap:2px; margin:0.6rem 0 1.2rem; }
+.h-cell { flex:1; height:18px; background:#2a2a2e; border-radius:2px; min-width:6px; }
+.h-cell.ok { background:rgba(127,201,127,0.55); }
+.h-cell.warn { background:rgba(224,169,78,0.7); }
+.h-cell.bad { background:rgba(255,107,107,0.75); }
+.h-crit { margin-top:0.8rem; }
+.h-crit li { list-style:none; color:#ff6b6b; font-size:0.85rem; }
+h2.h-daemon { margin:2rem 0 0.2rem; font-size:1.05rem; }
+</style>
+
+<script>
+const fmtAge = (s) => {
+    if (s === null || s === undefined) return 'never';
+    if (s < 90) return s.toFixed(0) + 's ago';
+    if (s < 5400) return (s / 60).toFixed(0) + 'm ago';
+    return (s / 3600).toFixed(1) + 'h ago';
+};
+const ageClass = (s, warn, bad) =>
+    (s === null || s === undefined || s > bad) ? 'h-bad' : (s > warn ? 'h-warn' : 'h-ok');
+const pct = (x) => x === null || x === undefined ? '-' : (100 * x).toFixed(1) + '%';
+
+function stripCells(hourly, now) {
+    // 24 hour cells, oldest first; colored by that hour's error rate.
+    const byHour = {};
+    hourly.forEach(h => byHour[h.hour_ts] = h);
+    const cells = [];
+    const h0 = Math.floor(now / 3600) * 3600 - 23 * 3600;
+    for (let t = h0; t <= now; t += 3600) {
+        const h = byHour[t];
+        let cls = '', title = 'no calls';
+        if (h && h.calls > 0) {
+            const r = h.errors / h.calls;
+            cls = r === 0 ? 'ok' : (r < 0.05 ? 'warn' : 'bad');
+            title = new Date(t * 1000).toISOString().slice(11, 16) + 'Z: ' +
+                    h.calls + ' calls, ' + h.errors + ' errors';
+        }
+        cells.push('<div class="h-cell ' + cls + '" title="' + title + '"></div>');
+    }
+    return cells.join('');
+}
+
+function daemonBlock(d, now) {
+    const liveness = `
+      <div class="h-liveness">
+        <div class="item"><span class="label">LAST PREDICTION</span>
+          <span class="${ageClass(d.last_prediction_age_s, 120, 900)}">${fmtAge(d.last_prediction_age_s)}</span></div>
+        <div class="item"><span class="label">LAST PRICE CANDLE</span>
+          <span class="${ageClass(d.last_candle_age_s, 180, 900)}">${fmtAge(d.last_candle_age_s)}</span></div>
+        <div class="item"><span class="label">CALLS 24H</span>
+          <span>${d.total_calls_24h}</span></div>
+        <div class="item"><span class="label">ERRORS 24H</span>
+          <span class="${d.total_errors_24h ? 'h-warn' : 'h-ok'}">${d.total_errors_24h}</span></div>
+        <div class="item"><span class="label">OPS CRITICALS 24H</span>
+          <span class="${d.ops.critical_total ? 'h-bad' : 'h-ok'}">${d.ops.critical_total}</span></div>
+      </div>`;
+    let rows = d.endpoints.map(e => `
+      <tr>
+        <td>${e.endpoint}</td>
+        <td>${e.calls}</td>
+        <td class="${e.errors ? 'h-warn' : ''}">${e.errors}</td>
+        <td>${e.err_429}</td>
+        <td>${e.err_5xx}</td>
+        <td class="${e.error_rate > 0.05 ? 'h-bad' : ''}">${pct(e.error_rate)}</td>
+        <td>${e.avg_ms === null ? '-' : e.avg_ms.toFixed(0)}</td>
+        <td>${e.max_ms}</td>
+        <td class="${ageClass(e.last_ok_age_s, 300, 3600)}">${fmtAge(e.last_ok_age_s)}</td>
+      </tr>`).join('');
+    if (!rows) rows = '<tr><td colspan="9">no API calls recorded yet ' +
+        '(buckets begin with the first daemon tick after this feature deployed)</td></tr>';
+    const opsKinds = Object.keys(d.ops.counts || {}).sort()
+        .map(k => k + ': ' + d.ops.counts[k]).join(' &middot; ') || 'none';
+    const crits = (d.ops.critical || []).slice(0, 10).map(e =>
+        `<li>${new Date(e.ts * 1000).toISOString().slice(5, 16)}Z [${e.kind}] ` +
+        `${e.ticker || '-'}: ${(e.detail || '').slice(0, 110)}</li>`).join('');
+    return `
+      <h2 class="h-daemon">${d.label} <span class="label">(env: ${d.env})</span></h2>
+      ${liveness}
+      <div class="h-strip">${stripCells(d.hourly, now)}</div>
+      <div class="panel">
+        <table>
+          <thead><tr><th>endpoint</th><th>calls</th><th>err</th><th>429</th>
+            <th>5xx</th><th>err%</th><th>avg ms</th><th>max ms</th><th>last ok</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+        <p class="label" style="margin-top:0.8rem;">ops events (24h): ${opsKinds}</p>
+        ${crits ? '<ul class="h-crit">' + crits + '</ul>' : ''}
+      </div>`;
+}
+
+async function load() {
+    try {
+        const r = await fetch('/api/health');
+        if (!r.ok) throw new Error('health fetch failed');
+        const data = await r.json();
+        document.getElementById('daemons').innerHTML =
+            data.daemons.map(d => daemonBlock(d, data.now)).join('');
+    } catch (e) {
+        document.getElementById('daemons').textContent = 'error loading health: ' + e;
+    }
+}
+load();
+setInterval(load, 30000);
+</script>
+{% endblock %}

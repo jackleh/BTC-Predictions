@@ -185,3 +185,79 @@ def test_maker_replay_min_close_ts_raises_boundary(tmp_path):
     r = replay_v2.run_maker_replay(conn, M2(0.55), STATS, Config(),
                                    fill_mode="candles", min_close_ts=MARK + 901)
     assert r.trades == 0 and r.orders_placed == 0    # close_ts == MARK+900, now below boundary
+
+def test_maker_replay_max_close_ts_excludes_market(tmp_path):
+    conn = _seed(tmp_path, result="yes", low2=46)
+    r = replay_v2.run_maker_replay(conn, M2(0.55), STATS, Config(),
+                                   fill_mode="candles", max_close_ts=MARK + 899)
+    assert r.trades == 0 and r.orders_placed == 0    # close_ts MARK+900 > max -> excluded
+
+def test_taker_fallback_fires_and_pays_fee(tmp_path):
+    # p̂=0.80 vs ask 48: EV = 80 - 48 - fee(1@48)=2 -> 30c >= min_ev 2c -> taker
+    # fires at minute 1, BEFORE any maker order is placed (mirrors scheduler
+    # order of operations: decide() -> execute -> cancel resting -> return).
+    # kelly @ p=.8 cost 50 -> f*=0.6, stake .6*.25*100000=15000 //50=300,
+    # capped: max_contracts 100, bankroll 5000//50=100 -> 100 contracts.
+    # fee = ceil(0.07*100*.48*.52*100) = ceil(174.72) = 175
+    # pnl (yes won) = 100*100 - 100*48 - 175 = 5025
+    conn = _seed(tmp_path, result="yes", low2=49, high2=51)  # maker would never fill
+    r = replay_v2.run_maker_replay(conn, M2(0.80), STATS, Config(),
+                                   fill_mode="candles", taker_fallback=True)
+    assert r.trades == 1 and r.wins == 1
+    assert r.taker_trades == 1
+    assert r.orders_placed == 0 and r.orders_filled == 0
+    assert r.pnl_cents == 5025
+    # traded-subset brier: p_side=0.8 won -> 0.04; entry ask 0.48 -> 0.2704
+    assert abs(r.brier_traded_model - 0.04) < 1e-9
+    assert abs(r.brier_traded_price - 0.2704) < 1e-9
+
+def test_taker_fallback_loss_includes_fee(tmp_path):
+    conn = _seed(tmp_path, result="no", low2=49, high2=51)
+    r = replay_v2.run_maker_replay(conn, M2(0.80), STATS, Config(),
+                                   fill_mode="candles", taker_fallback=True)
+    assert r.trades == 1 and r.wins == 0 and r.taker_trades == 1
+    # loss = -(100*48 + 175) = -4975
+    assert r.pnl_cents == -4975
+
+def test_taker_fallback_respects_min_ev(tmp_path):
+    import dataclasses as dc
+    cfg = dc.replace(Config(), min_ev_cents=50.0)   # EV 30c < 50c -> no taker
+    conn = _seed(tmp_path, result="yes", low2=46)
+    r = replay_v2.run_maker_replay(conn, M2(0.80), STATS, cfg,
+                                   fill_mode="candles", taker_fallback=True)
+    assert r.taker_trades == 0
+    assert r.orders_placed >= 1                      # falls through to maker
+
+def test_taker_fallback_off_by_default(tmp_path):
+    conn = _seed(tmp_path, result="yes", low2=49, high2=51)
+    r = replay_v2.run_maker_replay(conn, M2(0.80), STATS, Config(),
+                                   fill_mode="candles")
+    assert r.taker_trades == 0                       # arm exists but defaults off
+
+def test_taker_fire_cancels_resting_orders_no_counterfactual(tmp_path):
+    # minute 1: p̂=0.51 -> taker EV = 51-48-2 = 1c < min_ev 2c, so no taker;
+    # maker rests yes@48 (willing 49, improve 48; never fills: low 49).
+    # minute 2: p̂=0.80 -> taker fires; the resting order is cancelled (live
+    # would cancel it), so it must NOT count toward unfilled counterfactual.
+    conn = _seed(tmp_path, result="yes", low2=49, high2=51)
+    p_by_minute = {1: 0.51}
+    def p_lookup(ticker, minute_ts, mid):
+        m = (minute_ts - MARK) // 60
+        return p_by_minute.get(m, 0.80)
+    r = replay_v2.run_maker_replay(conn, None, STATS, Config(),
+                                   fill_mode="candles", taker_fallback=True,
+                                   p_lookup=p_lookup)
+    assert r.taker_trades == 1 and r.orders_placed == 1
+    assert r.unfilled_counterfactual_cents == 0
+
+def test_p_lookup_matches_model_path(tmp_path):
+    conn = _seed(tmp_path, result="yes", low2=46)
+    via_model = replay_v2.run_maker_replay(conn, M2(0.55), STATS, Config(),
+                                           fill_mode="candles")
+    via_lookup = replay_v2.run_maker_replay(conn, None, STATS, Config(),
+                                            fill_mode="candles",
+                                            p_lookup=lambda t, ts, mid: 0.55)
+    assert via_lookup.trades == via_model.trades == 1
+    assert via_lookup.pnl_cents == via_model.pnl_cents == 1040
+    assert via_lookup.brier_traded_model == via_model.brier_traded_model
+    assert via_lookup.brier_model == via_model.brier_model

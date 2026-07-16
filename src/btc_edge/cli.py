@@ -541,7 +541,7 @@ def main(argv=None):
     elif args.cmd == "web":
         from . import webapp
         cfg = load_config()
-        app = webapp.create_app(cfg)
+        app = webapp.create_app(cfg, config_path="config.toml")
         app.run(host="127.0.0.1", port=args.port)
     elif args.cmd == "run":
         from . import scheduler

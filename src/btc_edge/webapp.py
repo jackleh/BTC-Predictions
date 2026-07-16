@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import os
 import time
@@ -105,15 +106,17 @@ def simulate(records, bankroll_cents, kelly, fraction, flat_cents, fees, max_con
     }
 
 
-def create_app(cfg, now_fn=time.time, config_path: str = "config.toml"):
+def create_app(cfg, now_fn=time.time, config_path: str | None = None):
     """Create and configure the Flask application.
 
     Args:
         cfg: Config object with db_path and other settings
         now_fn: zero-arg callable returning the current epoch seconds; overridable
             in tests so staleness/interval checks can be pinned to a fixed instant.
-        config_path: the TOML file the Settings page reads/writes (the file,
-            not this cfg snapshot, is the source of truth for /api/config).
+        config_path: the TOML file the Settings page reads/writes and
+            live_cfg() hot-refreshes the UI-editable knobs from. None (the
+            default, and what tests get) pins cfg exactly as passed; the
+            `btc-edge web` CLI passes the real path.
 
     Returns:
         Flask app instance
@@ -121,6 +124,32 @@ def create_app(cfg, now_fn=time.time, config_path: str = "config.toml"):
     app = flask.Flask(__name__, template_folder="../../templates")
     app.config["BTC_CFG"] = cfg
     app.config["BTC_CONFIG_PATH"] = config_path
+
+    _live = {"cfg": cfg, "mtime": None}
+
+    def live_cfg():
+        """cfg with the UI-editable knobs refreshed from config_path whenever
+        the file changes (mtime-cached), so pages show current sizing/risk
+        values the moment Settings saves -- no process restart. Identity
+        settings (db paths, env, mode) stay pinned from process start: a
+        dashboard silently switching databases mid-session would be a bug,
+        not a feature. config_path None (tests/embedding) = static cfg."""
+        if not config_path:
+            return cfg
+        try:
+            mt = os.path.getmtime(config_path)
+        except OSError:
+            return _live["cfg"]
+        if mt != _live["mtime"]:
+            try:
+                from .config import UI_EDITABLE, load_config
+                fresh = load_config(config_path)
+                _live["cfg"] = dataclasses.replace(
+                    cfg, **{k: getattr(fresh, k) for k in UI_EDITABLE})
+                _live["mtime"] = mt
+            except Exception:
+                pass  # unreadable/invalid file: keep serving the last good cfg
+        return _live["cfg"]
 
     @app.context_processor
     def _inject_cfg():
@@ -238,7 +267,8 @@ def create_app(cfg, now_fn=time.time, config_path: str = "config.toml"):
         apply the same per-trade cap the server-side simulate() enforces.
         """
         return flask.render_template(
-            "simulator.html", title="BTC-Edge Simulator", max_contracts=cfg.max_contracts)
+            "simulator.html", title="BTC-Edge Simulator",
+            max_contracts=live_cfg().max_contracts)
 
     @app.route("/results")
     def results():
@@ -249,7 +279,7 @@ def create_app(cfg, now_fn=time.time, config_path: str = "config.toml"):
     @app.route("/api/signal")
     def api_signal():
         """Live signal: newest quote-loop prediction + quote, Kelly-sized both ways."""
-        return flask.jsonify(_build_signal(_db(), cfg, now_fn()))
+        return flask.jsonify(_build_signal(_db(), live_cfg(), now_fn()))
 
     @app.route("/api/ledger")
     def api_ledger():
@@ -271,17 +301,18 @@ def create_app(cfg, now_fn=time.time, config_path: str = "config.toml"):
         with open(path) as f:
             records = json.load(f).get("records", [])
 
+        lc = live_cfg()
         bankroll_cents = round(float(flask.request.args.get(
-            "bankroll", cfg.bankroll_cents / 100)) * 100)
+            "bankroll", lc.bankroll_cents / 100)) * 100)
         kelly = flask.request.args.get("kelly", "1") not in ("0", "false", "False")
-        fraction = float(flask.request.args.get("fraction", cfg.kelly_fraction))
+        fraction = float(flask.request.args.get("fraction", lc.kelly_fraction))
         flat_cents = round(float(flask.request.args.get(
-            "flat", cfg.flat_contracts)) * 100)
-        fees_mode = flask.request.args.get("fees", cfg.execution)
+            "flat", lc.flat_contracts)) * 100)
+        fees_mode = flask.request.args.get("fees", lc.execution)
 
         return flask.jsonify(
             simulate(records, bankroll_cents, kelly, fraction, flat_cents, fees_mode,
-                     cfg.max_contracts))
+                     lc.max_contracts))
 
     @app.route("/api/records")
     def api_records():
@@ -298,7 +329,7 @@ def create_app(cfg, now_fn=time.time, config_path: str = "config.toml"):
             "calibration": report.paper_calibration(db),
             "minute_brier": report.minute_brier(db),  # None when no settled trades
             "gate": {"passed": cfg.gate_passed, "mode": cfg.mode, "env": cfg.env},
-            "risk": _risk_status(db, cfg, now_fn()),
+            "risk": _risk_status(db, live_cfg(), now_fn()),
             # Open live (real-money) orders across ALL envs, each row tagged with
             # its own "env" -- NOT filtered to cfg.env -- so the money page can
             # show a demo daemon's resting orders alongside a prod one if both

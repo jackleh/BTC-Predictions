@@ -27,6 +27,9 @@ def fit_deviation_map(d, resid, n_oof: int, pin_ts: int) -> dict:
 
 def apply_map(art: dict, p_hat: float, mid: float) -> float:
     dev = np.interp(p_hat - mid, art["x"], art["y"])  # flat outside range
+    # Optional deviation scale ("shrink strength"): artifacts without the key
+    # (all pre-2026-07-16 fits) behave exactly as before (scale=1).
+    dev *= art.get("scale", 1.0)
     return float(np.clip(mid + dev, 0.01, 0.99))
 
 def save_map(art: dict, models_dir: str) -> None:

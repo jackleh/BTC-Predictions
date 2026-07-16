@@ -138,6 +138,36 @@ def test_api_daemon_restart_signals_prod_pattern_only(tmp_path, monkeypatch):
     assert seen["cmd"][2].endswith("btc-edge run$")   # anchored: excludes demo
 
 
+def test_live_cfg_refreshes_editable_knobs_from_file(tmp_path):
+    # The webapp must serve CURRENT file values for UI-editable knobs without
+    # a process restart: file wins over the startup cfg snapshot, and a later
+    # file edit is picked up on the next request (mtime-cached).
+    db = str(tmp_path / "t.db")
+    store.connect(db).close()
+    cfg_path = _write(tmp_path)          # file says max_daily_loss_cents 5000
+    cfg = dataclasses.replace(Config(), db_path=db, max_daily_loss_cents=1234,
+                              demo_db_path=str(tmp_path / "none.db"))
+    app = webapp.create_app(cfg, config_path=cfg_path)
+    app.testing = True
+    c = app.test_client()
+    assert c.get("/api/records").get_json()["risk"]["max_daily_loss_cents"] == 5000
+    update_config_file(cfg_path, {"max_daily_loss_cents": 900})
+    assert c.get("/api/records").get_json()["risk"]["max_daily_loss_cents"] == 900
+
+
+def test_static_cfg_without_config_path(tmp_path):
+    # No config_path (tests/embedding): cfg is pinned exactly as passed, even
+    # when a config.toml exists somewhere.
+    db = str(tmp_path / "t.db")
+    store.connect(db).close()
+    cfg = dataclasses.replace(Config(), db_path=db, max_daily_loss_cents=1234,
+                              demo_db_path=str(tmp_path / "none.db"))
+    app = webapp.create_app(cfg)
+    app.testing = True
+    d = app.test_client().get("/api/records").get_json()
+    assert d["risk"]["max_daily_loss_cents"] == 1234
+
+
 def test_settings_page_renders(tmp_path):
     app, db, cfg_path = _app(tmp_path)
     r = app.test_client().get("/settings")

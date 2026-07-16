@@ -79,6 +79,22 @@ def main(argv=None):
     el = sub.add_parser("export-ledger")
     el.add_argument("--out", help="output path for the ledger JSON "
                     "(default: <cfg.models_dir>/ledger.json)")
+    swp = sub.add_parser("sweep")
+    swp.add_argument("--min-close-ts", type=int, default=None,
+                     help="window start (default: model train boundary)")
+    swp.add_argument("--max-close-ts", type=int, default=-1,
+                     help="window end inclusive (default: shrink pin_ts so the "
+                          "pinned holdout stays untouched; pass 0 for no bound)")
+    swp.add_argument("--scales", default=None,
+                     help="comma list overriding the shrink-scale grid, e.g. 0.5,1.0")
+    swp.add_argument("--margins", default=None,
+                     help="comma list overriding the maker-margin grid")
+    swp.add_argument("--min-evs", default=None,
+                     help="comma list overriding the taker min-EV grid; 'off' = no taker")
+    swp.add_argument("--price-source", default="binance",
+                     help="candles source for features (default: binance)")
+    swp.add_argument("--out", default=None,
+                     help="results JSON path (default: <cfg.models_v2_dir>/sweep-results.json)")
     run_p = sub.add_parser("run")
     run_p.add_argument("--config", help="path to a config.toml (default: config.toml in cwd)")
     sub.add_parser("health")
@@ -433,6 +449,55 @@ def main(argv=None):
         with open(out_path, "w") as f:
             json.dump(payload, f, indent=2)
         print(f"ledger written: {out_path} ({len(records)} records)")
+    elif args.cmd == "sweep":
+        import os
+        from . import model as model_mod, movestats, shrink as shrink_mod, store, sweep
+        cfg = load_config()
+        conn = store.connect_ro(cfg.db_path)
+        base = model_mod.load(cfg.models_v2_dir, apply_shrink=False)
+        art = shrink_mod.load_map(cfg.models_v2_dir)
+        stats = movestats.load_stats(f"{cfg.models_dir}/move_stats.json")
+        # Default window end = shrink pin_ts: the pinned holdout is never
+        # part of selection. --max-close-ts 0 removes the bound (holdout
+        # confirmation runs use --min-close-ts pin_ts with 0 here).
+        if args.max_close_ts == -1:
+            if art is None or "pin_ts" not in art:
+                print("no shrink artifact pin_ts; pass --max-close-ts explicitly")
+                sys.exit(2)
+            max_close = art["pin_ts"]
+        else:
+            max_close = args.max_close_ts or None
+        def _floats(s):
+            return tuple(None if v.strip().lower() == "off" else float(v)
+                         for v in s.split(","))
+        scales = _floats(args.scales) if args.scales else sweep.SCALES
+        margins = _floats(args.margins) if args.margins else sweep.MARGINS
+        min_evs = _floats(args.min_evs) if args.min_evs else sweep.MIN_EVS
+        results = sweep.run_sweep(
+            conn, cfg, base, art, stats,
+            min_close_ts=args.min_close_ts or 0, max_close_ts=max_close,
+            scales=scales, margins=margins, min_evs=min_evs,
+            price_source=args.price_source, progress=print)
+        print(sweep.render_table(results))
+        winner, floor = sweep.select_winner(results)
+        if winner is None:
+            print("\nselection rule: NO config passes (traded-Brier < entry-price "
+                  "Brier with >=10 trades/day). Do not deploy from this sweep.")
+        else:
+            print(f"\nselection rule winner (volume floor {floor}/day): "
+                  f"scale={winner['scale']} margin={winner['margin']} "
+                  f"min_ev={winner['min_ev']} pnl=${winner['pnl_cents']/100:.2f} "
+                  f"trades={winner['trades']} ({winner['trades_per_day']:.1f}/day)")
+        out_path = args.out or os.path.join(cfg.models_v2_dir, "sweep-results.json")
+        os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+        with open(out_path, "w") as f:
+            json.dump({"generated_ts": int(time.time()),
+                       "model_version": base.version,
+                       "window": {"min_close_ts": args.min_close_ts or 0,
+                                  "max_close_ts": max_close},
+                       "results": results,
+                       "winner": winner, "volume_floor": floor}, f, indent=2)
+        print(f"results written: {out_path}")
     elif args.cmd == "web":
         from . import webapp
         cfg = load_config()

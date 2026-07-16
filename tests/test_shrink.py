@@ -43,6 +43,32 @@ def test_flat_extrapolation_and_clip():
     # low side: dev = interp(-0.015) = -0.0075, raw = 0.015 - 0.0075 = 0.0075
     assert shrink.apply_map(art, 0.0, 0.015) == 0.01
 
+def test_scale_default_identity():
+    """An artifact without a scale key behaves exactly like scale=1.0."""
+    art = {"x": [-0.1, 0.0, 0.1], "y": [-0.05, 0.0, 0.05],
+           "n_oof": 3, "pin_ts": 1, "fitted_at": "t"}
+    scaled = dict(art, scale=1.0)
+    for p_hat, mid in ((0.55, 0.50), (0.30, 0.42), (0.95, 0.50)):
+        assert shrink.apply_map(art, p_hat, mid) == shrink.apply_map(scaled, p_hat, mid)
+
+def test_scale_zero_collapses_to_mid():
+    art = {"x": [-0.1, 0.0, 0.1], "y": [-0.05, 0.0, 0.05],
+           "n_oof": 3, "pin_ts": 1, "fitted_at": "t", "scale": 0.0}
+    for p_hat, mid in ((0.55, 0.50), (0.30, 0.42), (0.95, 0.60)):
+        assert shrink.apply_map(art, p_hat, mid) == pytest.approx(mid)
+
+def test_scale_half_halves_deviation():
+    art = {"x": [-0.1, 0.0, 0.1], "y": [-0.05, 0.0, 0.05],
+           "n_oof": 3, "pin_ts": 1, "fitted_at": "t", "scale": 0.5}
+    # dev = interp(0.05) = 0.025, scaled = 0.0125
+    assert shrink.apply_map(art, 0.55, 0.50) == pytest.approx(0.5125)
+
+def test_scale_respects_clip():
+    art = {"x": [-0.1, 0.0, 0.1], "y": [-0.05, 0.0, 0.05],
+           "n_oof": 3, "pin_ts": 1, "fitted_at": "t", "scale": 0.5}
+    # raw = 0.97 + 0.5*0.05 = 0.995 -> clipped to 0.99
+    assert shrink.apply_map(art, 1.5, 0.97) == 0.99
+
 def test_save_load_roundtrip(tmp_path):
     art = shrink.fit_deviation_map(np.array([-0.1, 0.0, 0.1]),
                                    np.array([-0.02, 0.0, 0.02]), 3, 99)

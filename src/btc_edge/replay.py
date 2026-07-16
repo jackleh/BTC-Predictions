@@ -25,6 +25,10 @@ class ReplayResult:
     brier_traded_model: float | None = None
     brier_traded_price: float | None = None
     n_traded: int = 0
+    # v2 taker-fallback arm: trades that crossed the spread (fee-paying)
+    # instead of resting. Counted in trades/wins/pnl above as well; this
+    # splits the mechanism. Always 0 when the arm is off (the default).
+    taker_trades: int = 0
 
 def run_replay(conn, model, cfg, price_source="binance") -> ReplayResult:
     r = ReplayResult()

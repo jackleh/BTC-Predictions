@@ -84,10 +84,14 @@ class Model:
             p = shrink_mod.apply_map(self._shrink, p, feats["market_mid"])
         return p
 
-def load(models_dir: str) -> Model:
+def load(models_dir: str, apply_shrink: bool = True) -> Model:
+    """apply_shrink=False loads the raw calibrated model with no deviation
+    shrinkage even when shrink.json is present -- the sweep harness needs
+    raw predictions so it can apply differently-scaled shrink maps itself."""
     clf = xgb.XGBClassifier()
     clf.load_model(os.path.join(models_dir, "model.json"))
     iso = joblib.load(os.path.join(models_dir, "calib.joblib"))
     with open(os.path.join(models_dir, "meta.json")) as f:
         meta = json.load(f)
-    return Model(clf, iso, meta, shrink_mod.load_map(models_dir))
+    return Model(clf, iso, meta,
+                 shrink_mod.load_map(models_dir) if apply_shrink else None)

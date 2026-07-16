@@ -37,16 +37,31 @@ class MarketSim:
     unfilled_cf_cents: int = 0
     fills: list = dataclasses.field(default_factory=list)
 
+def bucket_prints(market_prints, open_ts: int, close_ts: int) -> dict[int, list]:
+    """Pre-bucket a market's prints by walk minute, using the exact window
+    the walk's fill step uses: minute m's orders fill from prints in
+    (minute_ts, min(minute_ts+60, close_ts-120)]. Lets the sweep filter each
+    market's prints once instead of once per config per minute."""
+    buckets: dict[int, list] = {}
+    for m in range(1, 14):
+        minute_ts = open_ts + m * 60
+        window_end = min(minute_ts + 60, close_ts - 120)
+        buckets[m] = [p for p in market_prints if minute_ts < p["ts"] <= window_end]
+    return buckets
+
 def simulate_market(conn, mkt, cfg: Config, *, model=None, stats=None,
                     price_source="binance", needs_flow=False,
                     fill_mode="prints", market_prints=None,
                     taker_fallback=False, p_lookup=None,
+                    prints_by_minute=None, candles=None,
                     collect_rows=False) -> MarketSim:
     """Walk one settled market minute-by-minute exactly as run_maker_replay
     always has. Predictions come from `model` + sample_features unless
     `p_lookup(ticker, minute_ts, mid) -> p | None` is given (sweep caching);
     a None return means "no valid data this minute", same as sample_features
-    returning None.
+    returning None. prints_by_minute (from bucket_prints) and candles
+    ({ts: row}) are optional prefetches that skip the per-minute filtering/
+    queries; results are identical with or without them.
     """
     sim = MarketSim()
     open_ts = mkt["close_ts"] - cfg.horizon_minutes * 60
@@ -61,9 +76,9 @@ def simulate_market(conn, mkt, cfg: Config, *, model=None, stats=None,
     quote = None
     for m in range(1, 14):
         minute_ts = open_ts + m * 60
-        c = conn.execute(
+        c = (candles.get(minute_ts) if candles is not None else conn.execute(
             "SELECT * FROM kalshi_candles WHERE ticker=? AND ts=?",
-            (mkt["ticker"], minute_ts)).fetchone()
+            (mkt["ticker"], minute_ts)).fetchone())
         p_new = None
         if c is not None:
             if p_lookup is not None:
@@ -147,10 +162,13 @@ def simulate_market(conn, mkt, cfg: Config, *, model=None, stats=None,
 
                 if fill_mode == "prints":
                     # Filter prints for the window (minute_ts, min(next_minute_ts, close_ts-120)]
-                    next_minute_ts = fill_candle_ts
-                    window_end = min(next_minute_ts, mkt["close_ts"] - 120)
-                    window_prints = [p for p in (market_prints or [])
-                                     if minute_ts < p["ts"] <= window_end]
+                    if prints_by_minute is not None:
+                        window_prints = prints_by_minute.get(m, [])
+                    else:
+                        next_minute_ts = fill_candle_ts
+                        window_end = min(next_minute_ts, mkt["close_ts"] - 120)
+                        window_prints = [p for p in (market_prints or [])
+                                         if minute_ts < p["ts"] <= window_end]
                     # already_filled is intentionally a literal 0: replay does
                     # NOT accumulate partial fills across minute steps, because
                     # the live quoter cancels ALL resting orders at the first
@@ -162,9 +180,10 @@ def simulate_market(conn, mkt, cfg: Config, *, model=None, stats=None,
                     filled = print_fill(order, window_prints, 0,
                                        participation=cfg.replay_print_participation)
                 else:  # fill_mode == "candles"
-                    nxt = conn.execute(
+                    nxt = (candles.get(fill_candle_ts) if candles is not None
+                           else conn.execute(
                         "SELECT * FROM kalshi_candles WHERE ticker=? AND ts=?",
-                        (mkt["ticker"], fill_candle_ts)).fetchone()
+                        (mkt["ticker"], fill_candle_ts)).fetchone())
                     if nxt is None:
                         continue
                     filled = candle_fill(order, nxt["yes_low"], nxt["yes_high"],

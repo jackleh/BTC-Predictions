@@ -69,6 +69,11 @@ class KalshiClient:
         # api_health hourly buckets for the /health page. status None means
         # a transport-level failure. Same None-default/never-raise contract.
         self.health_hook = None
+        # Optional (ticker, ts, yes_levels, no_levels) callable: receives the
+        # FULL parsed order book (lists of [price_cents, qty]) on every
+        # get_quote, so the depth we already fetch gets stored instead of
+        # discarded (data-retention pass 2026-07-16). Same contract.
+        self.book_sink = None
 
     def _headers(self, method: str, path: str) -> dict:
         if self._key is None:
@@ -143,13 +148,22 @@ class KalshiClient:
         ob = self._get(f"/markets/{ticker}/orderbook")["orderbook_fp"]
         yes = ob.get("yes_dollars") or []
         no = ob.get("no_dollars") or []
+        now = int(time.time())
+        if self.book_sink is not None:
+            try:
+                self.book_sink(
+                    ticker, now,
+                    [[min(_dollars_to_cents(p), 99), _fp_to_int(c)] for p, c in yes],
+                    [[min(_dollars_to_cents(p), 99), _fp_to_int(c)] for p, c in no])
+            except Exception:
+                pass  # retention must never break the quote path
         # Clamp to 99: bids in [$0.995, $0.9999] would otherwise round to 100 under
         # ROUND_HALF_UP, yielding a bid of 100 and a complementary ask of 0 -- outside the
         # app-wide invariant that Kalshi prices are integer cents 1-99. With the clamp,
         # asks derived as 100 - bid stay in [1, 100]. (Empty side keeps bid 0 / ask 100.)
         yes_bid, yes_bid_qty = _best_level(yes)
         no_bid, no_bid_qty = _best_level(no)
-        return Quote(ticker, int(time.time()), yes_bid,
+        return Quote(ticker, now, yes_bid,
                      100 - no_bid if no_bid else 100,
                      no_bid, 100 - yes_bid if yes_bid else 100,
                      yes_bid_qty=yes_bid_qty, no_bid_qty=no_bid_qty)

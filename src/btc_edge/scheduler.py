@@ -61,6 +61,11 @@ def run_cycle(deps: Deps, mark_ts: int) -> None:
     if closes[-1][0] < mark_ts - 120:
         return _skip(deps, mark_ts, None, "stale_data")
     kts, kclose = deps.kraken_close()
+    if kclose > 0:
+        try:  # retention: the cross-check read was fetched-and-dropped before
+            store.insert_spot_price(deps.conn, "kraken", kts, kclose)
+        except Exception:
+            log.exception("kraken spot persist failed")
     from .prices import divergence_bps
     if kclose > 0 and divergence_bps(closes[-1][1], kclose) > cfg.divergence_bps:
         return _skip(deps, mark_ts, None, "source_divergence")
@@ -561,10 +566,19 @@ def _reconcile_tick(deps: Deps) -> None:
     """
     def result_of(ticker):
         try:
-            return deps.kc.get_market(ticker).get("result") or None
+            result = deps.kc.get_market(ticker).get("result") or None
         except Exception:
             log.exception("reconcile fetch %s", ticker)
             return None
+        # Persist the observed settlement (previously fetched for trade
+        # settling and dropped -- the live DB's kalshi_markets stayed
+        # result-less until a manual backfill-kalshi run).
+        if result in ("yes", "no"):
+            try:
+                store.set_market_result(deps.conn, ticker, result)
+            except Exception:
+                log.exception("persist result failed for %s", ticker)
+        return result
     try:
         for tid, pnl in deps.broker.reconcile(result_of):
             log.info("settled trade=%s pnl=%s¢", tid, pnl)
@@ -572,6 +586,16 @@ def _reconcile_tick(deps: Deps) -> None:
         log.exception("reconcile error")
 
     if deps.cfg.mode == "live" and deps.engine is not None:
+        # Hourly balance snapshot (retention: was read once at startup and
+        # never again). PK(env, hour) makes re-runs within the hour no-ops.
+        try:
+            hour = deps.now() // 3600 * 3600
+            if store.get_state(deps.conn, f"bal_snap:{hour}") is None:
+                store.insert_balance_snap(deps.conn, deps.cfg.env, hour,
+                                          deps.kc.get_balance())
+                store.set_state(deps.conn, f"bal_snap:{hour}", "1")
+        except Exception:
+            log.exception("balance snapshot failed")
         try:
             now = deps.now()
             tickers = {row["ticker"]
@@ -699,6 +723,10 @@ def run_daemon(cfg) -> None:
     # much for spotting API degradation as the demo/live daemon's.
     kc.health_hook = (lambda endpoint, status, ms:
                       store.record_api_call(conn, cfg.env, endpoint, status, ms))
+    # Data-retention pass (2026-07-16): persist the full order book we
+    # already fetch on every quote tick, instead of keeping only the top.
+    kc.book_sink = (lambda ticker, ts, yes, no: store.insert_orderbook_snap(
+        conn, ticker, ts, json.dumps(yes), json.dumps(no)))
     m = model_mod.load(cfg.models_dir)
     stats = movestats.load_stats(f"{cfg.models_dir}/move_stats.json")
     model_v2 = model_mod.load(cfg.models_v2_dir) if cfg.execution == "maker" else None

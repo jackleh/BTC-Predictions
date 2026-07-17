@@ -74,6 +74,22 @@ CREATE TABLE IF NOT EXISTS ops_events(
   kind TEXT NOT NULL,
   detail TEXT);
 CREATE INDEX IF NOT EXISTS idx_ops_events_ts ON ops_events(ts);
+-- Full order-book snapshots (data-retention pass 2026-07-16: we already
+-- fetch every level each quote tick; keep them). yes/no are JSON arrays of
+-- [price_cents, qty], unsorted as received.
+CREATE TABLE IF NOT EXISTS orderbook_snaps(
+  ticker TEXT NOT NULL, ts INTEGER NOT NULL,
+  yes TEXT NOT NULL, no TEXT NOT NULL,
+  PRIMARY KEY(ticker, ts));
+-- Cross-source spot checks (kraken divergence reads were fetched and
+-- dropped before this pass).
+CREATE TABLE IF NOT EXISTS spot_prices(
+  source TEXT NOT NULL, ts INTEGER NOT NULL, price REAL NOT NULL,
+  PRIMARY KEY(source, ts));
+-- Account balance over time (live/demo envs; was read once at startup).
+CREATE TABLE IF NOT EXISTS balance_snaps(
+  env TEXT NOT NULL, ts INTEGER NOT NULL, balance_cents INTEGER NOT NULL,
+  PRIMARY KEY(env, ts));
 -- Outbound Kalshi API health, aggregated into hourly per-endpoint buckets
 -- (health page 2026-07-16). Bounded growth: one row per (hour, env,
 -- endpoint) regardless of call volume.
@@ -206,6 +222,33 @@ def api_health_hourly(conn, env: str, since_ts: int) -> list[dict]:
         """SELECT hour_ts, SUM(calls) calls, SUM(errors) errors
            FROM api_health WHERE env=? AND hour_ts>=?
            GROUP BY hour_ts ORDER BY hour_ts""", (env, since_ts))]
+
+def insert_orderbook_snap(conn, ticker: str, ts: int, yes: str, no: str) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO orderbook_snaps(ticker, ts, yes, no) VALUES(?,?,?,?)",
+        (ticker, ts, yes, no))
+    conn.commit()
+
+def insert_spot_price(conn, source: str, ts: int, price: float) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO spot_prices(source, ts, price) VALUES(?,?,?)",
+        (source, ts, price))
+    conn.commit()
+
+def insert_balance_snap(conn, env: str, ts: int, balance_cents: int) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO balance_snaps(env, ts, balance_cents) VALUES(?,?,?)",
+        (env, ts, balance_cents))
+    conn.commit()
+
+def set_market_result(conn, ticker: str, result: str) -> None:
+    """Persist a settlement result observed by the reconcile loop. Only fills
+    a NULL -- backfill owns corrections, and an observed result never
+    overwrites one already recorded."""
+    conn.execute(
+        "UPDATE kalshi_markets SET result=? WHERE ticker=? AND result IS NULL",
+        (result, ticker))
+    conn.commit()
 
 def insert_quote(conn, q: Quote) -> None:
     conn.execute(

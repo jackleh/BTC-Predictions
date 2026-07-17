@@ -195,6 +195,27 @@ def test_api_records_carries_risk_status(tmp_path):
                             "off_book_trades_today": 0, "mode": "paper"}
 
 
+def test_paper_summary_since_ts_windows_the_evidence(tmp_path):
+    # Track B epoch: trades before since_ts stay in the DB but leave the
+    # money book / gate evidence entirely (settled counts, P&L, Brier, daily).
+    from btc_edge import report
+    app, db = _make_app(tmp_path)
+    conn = store.connect(db)
+    pid_old = _pred(conn, mark_ts=900, p_up=0.6)
+    _settled(conn, pid=pid_old, ts=1000, side="yes", price_cents=50,
+             result="no", pnl_cents=-5000)                  # old-era loss
+    pid_new = _pred(conn, mark_ts=90_900, p_up=0.6)
+    _settled(conn, pid=pid_new, ts=91_000, side="yes", price_cents=50,
+             result="yes", pnl_cents=47)                    # current era
+    full = report.paper_summary(conn)
+    windowed = report.paper_summary(conn, since_ts=90_000)
+    assert full["settled"] == 2 and full["pnl_cents"] == -4953
+    assert windowed["settled"] == 1 and windowed["pnl_cents"] == 47
+    assert len(windowed["daily"]) == 1
+    # raw data untouched
+    assert conn.execute("SELECT COUNT(*) c FROM trades").fetchone()["c"] == 2
+
+
 def test_api_records_reports_consecutive_loss_halt(tmp_path):
     # Regression for the 2026-07-14 incident: 6 straight on-book losses tripped
     # the daemon's consec-loss halt (scheduler.py) but the dashboard's risk

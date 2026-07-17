@@ -26,17 +26,23 @@ def _p_mkt_for_trade(conn, t) -> tuple[float, bool]:
     p_mkt = mid if t["side"] == "yes" else 1 - mid
     return p_mkt, False
 
-def paper_summary(conn) -> dict:
+def paper_summary(conn, since_ts: int = 0) -> dict:
     # Track B money record: ON-BOOK trades only. Off-book trades (taken while
     # the money book was halted) belong to the model-testing record -- a live
     # account would not have placed them; counted separately for visibility.
+    #
+    # since_ts (cfg.track_b_start_ts) is the evidence epoch: a strategy
+    # change resets the gate's record by moving the epoch forward, NOT by
+    # deleting rows -- every trade stays stored for version comparisons and
+    # risk-replay; the gate simply stops judging the new policy on the old
+    # policy's results. 0 = the full history (pre-epoch behavior).
     off_book_settled = conn.execute(
         "SELECT COUNT(*) c FROM trades WHERE status='settled' AND mode='paper' "
-        "AND on_book=0").fetchone()["c"]
+        "AND on_book=0 AND ts>=?", (since_ts,)).fetchone()["c"]
     rows = conn.execute(
         """SELECT t.*, p.p_up, p.decided FROM trades t JOIN predictions p ON p.id=t.prediction_id
            WHERE t.status='settled' AND t.mode='paper' AND t.on_book=1
-           ORDER BY t.ts""").fetchall()
+           AND t.ts>=? ORDER BY t.ts""", (since_ts,)).fetchall()
     if not rows:
         return {"days": 0.0, "settled": 0, "wins": 0, "pnl_cents": 0,
                 "brier_model": None, "brier_market": None,

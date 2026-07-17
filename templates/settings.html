@@ -41,7 +41,8 @@ const GROUPS = [
     ["SIZING", ["bankroll_cents", "kelly_sizing", "kelly_fraction",
                 "flat_contracts", "max_contracts", "max_bankroll_pct"]],
     ["RISK", ["max_daily_loss_cents", "max_consecutive_losses"]],
-    ["STRATEGY (gate clock restarts!)", ["maker_margin_cents", "min_ev_cents"]],
+    ["STRATEGY (gate clock restarts!)", ["maker_margin_cents", "min_ev_cents",
+                                         "track_b_start_ts"]],
 ];
 const HINTS = {
     bankroll_cents: "cents; Kelly base + cap denominator ($100 = 10000)",
@@ -54,6 +55,7 @@ const HINTS = {
     max_consecutive_losses: "streak halt; resets 00:00 UTC",
     maker_margin_cents: "edge required to rest a maker quote",
     min_ev_cents: "net-of-fee edge required for the taker fallback",
+    track_b_start_ts: "evidence epoch (epoch seconds); set to 'now' after a strategy change",
 };
 let current = {};
 

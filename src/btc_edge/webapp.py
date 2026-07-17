@@ -220,7 +220,7 @@ def create_app(cfg, now_fn=time.time, config_path: str | None = None):
         now = int(now_fn())
         lc = live_cfg()
         sig = _build_signal(db, lc, now)
-        paper = report.paper_summary(db)
+        paper = report.paper_summary(db, lc.track_b_start_ts)
         risk = sig.get("risk") or {}
         # Go-live (Track B fast path): >=7 days, >=150 settled, P&L positive,
         # model forecast accuracy better than the market's price.
@@ -403,7 +403,7 @@ def create_app(cfg, now_fn=time.time, config_path: str | None = None):
         ui-restructure-report.md deviations note."""
         db = _db()
         return flask.jsonify({
-            **report.paper_summary(db),  # money book: on-book settled only
+            **report.paper_summary(db, live_cfg().track_b_start_ts),  # money book: on-book settled only
             "model_record": report.model_record_summary(db),
             "fill_quality": report.fill_quality(db),
             "calibration": report.paper_calibration(db),

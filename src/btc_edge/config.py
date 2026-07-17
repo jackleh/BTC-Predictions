@@ -67,6 +67,12 @@ class Config:
     replay_print_participation: float = 0.5
     snapshot_seconds: int = 20
     models_v2_dir: str = "models/v2"
+    # Track B evidence epoch: the money book / go-live gate only count
+    # on-book trades placed at/after this epoch second. Move it forward when
+    # the strategy changes so each policy is judged on its own record; the
+    # older trades stay stored (analysis, version comparisons) -- this
+    # windows the evidence, it never deletes data. 0 = full history.
+    track_b_start_ts: int = 0
     # Where the demo canary daemon's DB lives (config-demo.toml's db_path).
     # The health page reads it (read-only) to show both daemons side by
     # side; missing file = demo section simply omitted.
@@ -87,6 +93,7 @@ UI_EDITABLE: dict[str, type] = {
     "max_consecutive_losses": int,
     "maker_margin_cents": float,
     "min_ev_cents": float,
+    "track_b_start_ts": int,
 }
 
 def _fmt_toml(v) -> str:

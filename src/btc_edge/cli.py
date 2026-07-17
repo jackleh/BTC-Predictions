@@ -330,7 +330,7 @@ def main(argv=None):
         from . import report, store
         cfg = load_config()
         conn = store.connect_ro(cfg.db_path)
-        summary = report.paper_summary(conn)
+        summary = report.paper_summary(conn, cfg.track_b_start_ts)
         if conn.execute("SELECT 1 FROM paper_orders LIMIT 1").fetchone():
             summary["fill_quality"] = report.fill_quality(conn)
             summary["minute_brier"] = report.minute_brier(conn)
@@ -340,7 +340,7 @@ def main(argv=None):
         from . import model as model_mod, report, replay, store
         cfg = load_config()
         conn = store.connect_ro(cfg.db_path)
-        paper = report.paper_summary(conn)
+        paper = report.paper_summary(conn, cfg.track_b_start_ts)
         if args.v2:
             from . import movestats, replay_v2
             # v2 Track A: maker replay (run_maker_replay) against the market-anchored

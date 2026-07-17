@@ -57,6 +57,12 @@ execution = "maker"
 # is the third leg of this config -- keep them in sync.
 maker_margin_cents = 10.0
 min_ev_cents = 10.0
+# Track B evidence epoch (2026-07-17 00:00 UTC): the go-live gate and money
+# book judge the CURRENT strategy only -- everything before this instant
+# (the v0-v2 configs' record, -$88 of it) stays stored for analysis but no
+# longer pollutes the evidence. Move forward on any future strategy change
+# (one click on the Settings page).
+track_b_start_ts = 1784246400
 # replay_print_participation: fraction (0, 1] of eligible printed volume a
 # replayed resting order may claim per fill check. Historical queue position is
 # unknowable; 1.0 (claim every eligible print) is optimistic. Replay-only --

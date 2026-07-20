@@ -345,3 +345,24 @@ def register_challengers(conn, challengers: list) -> None:
             (c.name, c.model_group, c.models_dir, json.dumps(c.knobs),
              1 if c.enabled else 0, now))
     conn.commit()
+
+
+def settle_challenger_trades(conn, get_result) -> list:
+    """Settle open challenger_trades using the shared per-ticker result lookup
+    (same win/PnL arithmetic as broker.reconcile). Returns (model_id, trade_id,
+    pnl_cents) for each newly settled trade."""
+    settled = []
+    rows = conn.execute("SELECT * FROM challenger_trades WHERE status='open'").fetchall()
+    for t in rows:
+        result = get_result(t["ticker"])
+        if result not in ("yes", "no"):
+            continue
+        cost = t["contracts"] * t["price_cents"] + t["fee_cents"]
+        won = (t["side"] == result)
+        pnl = t["contracts"] * 100 - cost if won else -cost
+        conn.execute(
+            "UPDATE challenger_trades SET status='settled', result=?, pnl_cents=? WHERE id=?",
+            (result, pnl, t["id"]))
+        settled.append((t["model_id"], t["id"], pnl))
+    conn.commit()
+    return settled

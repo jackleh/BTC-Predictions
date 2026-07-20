@@ -130,6 +130,10 @@ def main(argv=None):
     lb.add_argument("--all", action="store_true", help="list every challenger flat")
     lb.add_argument("--group", help="drill into one model_group")
     lb.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    pr = sub.add_parser("promote")
+    pr.add_argument("name")
+    pr.add_argument("--force", action="store_true",
+                    help="promote even if the challenger has not cleared the gate bar")
     wp = sub.add_parser("web")
     wp.add_argument("--port", type=int, default=8080, help="port to listen on (default: 8080)")
     args = ap.parse_args(argv)
@@ -659,3 +663,8 @@ def main(argv=None):
             print(json.dumps(data, default=str))
         else:
             print(leaderboard.render(data, show_all=args.all, group=args.group))
+    elif args.cmd == "promote":
+        from . import promote as promote_mod, store
+        cfg = load_config()
+        conn = store.connect(cfg.db_path)
+        print(promote_mod.promote(conn, args.name, force=args.force))

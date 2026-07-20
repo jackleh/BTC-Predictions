@@ -23,6 +23,7 @@ class _R:  # minimal ReplayResult stand-in
         self.pnl_cents = pnl; self.trades = n_traded; self.wins = n_traded // 2
         self.n_traded = n_traded; self.orders_placed = 20; self.orders_filled = n_traded
         self.brier_traded_model = btm; self.brier_traded_price = btp
+        self.first_close_ts = 0; self.last_close_ts = 0; self.fill_mode = "prints"
 
 def _setup(tmp_path, cand_names):
     root = tmp_path / "cands"
@@ -82,3 +83,37 @@ def test_incumbent_failure_aborts(tmp_path):
 def test_eval_without_batch_refuses(tmp_path):
     with pytest.raises(ValueError, match="candidates train"):
         CD.eval_stage(_FakeConn(), Config(), candidates_root=str(tmp_path / "empty"))
+
+class _IncModel:  # incumbent "model" carrying only train_end_ts
+    def __init__(self, train_end_ts):
+        self.train_end_ts = train_end_ts
+
+def test_eval_window_raised_when_incumbent_newer_than_cutoff(tmp_path):
+    # batch cutoff == 1000 (see _setup); incumbent retrained well after that,
+    # so its own boundary (train_end_ts + horizon) lands past cutoff+horizon
+    # and must become the window for EVERY replay (candidates included).
+    root = _setup(tmp_path, ["a"])
+    inc_train_end = 5000
+    def load_fn(d):
+        return _IncModel(inc_train_end) if d == "models/v2" else d
+    def replay_fn(m):
+        return _R(500) if isinstance(m, _IncModel) else _R(900)
+    results = CD.eval_stage(_FakeConn(), Config(), candidates_root=root,
+                            replay_fn=replay_fn, load_fn=load_fn)
+    horizon_s = Config().horizon_minutes * 60
+    assert results["window"]["min_close_ts"] == inc_train_end + horizon_s
+    assert results["window"]["raised_for_incumbent"] is True
+
+def test_eval_window_unchanged_when_incumbent_old(tmp_path):
+    # incumbent's train_end_ts is at/below the batch cutoff (the normal
+    # case) -- min_close stays cutoff+horizon and no raise is recorded.
+    root = _setup(tmp_path, ["a"])
+    def load_fn(d):
+        return _IncModel(0) if d == "models/v2" else d
+    def replay_fn(m):
+        return _R(500) if isinstance(m, _IncModel) else _R(900)
+    results = CD.eval_stage(_FakeConn(), Config(), candidates_root=root,
+                            replay_fn=replay_fn, load_fn=load_fn)
+    horizon_s = Config().horizon_minutes * 60
+    assert results["window"]["min_close_ts"] == 1000 + horizon_s
+    assert results["window"].get("raised_for_incumbent", False) is False

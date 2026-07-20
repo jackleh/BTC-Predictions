@@ -155,10 +155,17 @@ def train_stage(conn, settings: dict, cands: list, *, now_ts: int, stats=None,
     _refuse_holdout(candidates_root)
     cutoff = int(now_ts - settings["eval_days"] * 86400)
     os.makedirs(candidates_root, exist_ok=True)
-    with open(os.path.join(candidates_root, BATCH_FILE), "w") as f:
-        json.dump({"cutoff": cutoff, "eval_days": settings["eval_days"],
-                   "candidates": [c.name for c in cands],
-                   "created_ts": int(now_ts)}, f)
+    batch_path = os.path.join(candidates_root, BATCH_FILE)
+    fd, tmp = tempfile.mkstemp(suffix=".json", dir=candidates_root)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump({"cutoff": cutoff, "eval_days": settings["eval_days"],
+                       "candidates": [c.name for c in cands],
+                       "created_ts": int(now_ts)}, f)
+    except Exception:
+        os.unlink(tmp)
+        raise
+    os.replace(tmp, batch_path)
     X, y, ts, _meta = (dataset_fn or _default_dataset)(conn, stats, cutoff)
     train = train_fn or model_mod.train
     out = {"cutoff": cutoff, "trained": [], "skipped": [], "shrink_skipped": []}
@@ -168,7 +175,12 @@ def train_stage(conn, settings: dict, cands: list, *, now_ts: int, stats=None,
         if os.path.exists(os.path.join(out_dir, "model.json")) and not retrain:
             out["skipped"].append(c.name)
             continue
-        if retrain and not c.shrink:
+        if retrain:
+            # Unconditional on c.shrink: a shrink=true candidate retrained
+            # into a thin-OOF situation trains a NEW model but must not keep
+            # the OLD shrink.json (fit against the previous model) as a
+            # silent stale artifact. _fit_candidate_shrink re-creates it only
+            # when the fresh fit succeeds.
             leftover = os.path.join(out_dir, "shrink.json")
             if os.path.exists(leftover):
                 os.unlink(leftover)
@@ -200,7 +212,9 @@ def _replay_metrics(r) -> dict:
             "n_traded": r.n_traded, "orders_placed": r.orders_placed,
             "orders_filled": r.orders_filled,
             "brier_traded_model": r.brier_traded_model,
-            "brier_traded_price": r.brier_traded_price}
+            "brier_traded_price": r.brier_traded_price,
+            "first_close_ts": r.first_close_ts, "last_close_ts": r.last_close_ts,
+            "fill_mode": r.fill_mode}
 
 
 def eval_stage(conn, cfg, *, stats=None, candidates_root: str = "models/candidates",
@@ -208,7 +222,16 @@ def eval_stage(conn, cfg, *, stats=None, candidates_root: str = "models/candidat
     """Replay incumbent + every trained candidate on the identical window
     [cutoff+horizon, latest settled close], prints fills, incumbent knobs.
     The incumbent failing aborts (no baseline -> no bar); a candidate failing
-    is recorded loudly and skipped."""
+    is recorded loudly and skipped.
+
+    Candidates train to `cutoff`, so their replay boundary (inside
+    run_maker_replay: max(train_end_ts+horizon, min_close_ts)) equals
+    min_close exactly. But if the incumbent was retrained more recently than
+    `cutoff`, its own train_end_ts pushes its boundary PAST min_close, giving
+    it a strictly shorter (and different) window than every candidate --
+    pnl_cents is a sum over markets, so a shorter incumbent window is not a
+    fair head-to-head. When that happens, raise min_close to the incumbent's
+    boundary for every replay so the window is identical for all models."""
     batch_path = os.path.join(candidates_root, BATCH_FILE)
     if not os.path.exists(batch_path):
         raise ValueError("no batch.json -- run `btc-edge candidates train` first")
@@ -218,16 +241,24 @@ def eval_stage(conn, cfg, *, stats=None, candidates_root: str = "models/candidat
     max_close = conn.execute(
         "SELECT MAX(close_ts) m FROM kalshi_markets WHERE result IN ('yes','no')"
     ).fetchone()["m"]
+    load = load_fn or model_mod.load
+    inc_model = load(cfg.models_v2_dir)
+    inc_train_end = getattr(inc_model, "train_end_ts", 0)
+    raised_for_incumbent = False
+    inc_boundary = inc_train_end + cfg.horizon_minutes * 60
+    if inc_boundary > min_close:
+        min_close = inc_boundary
+        raised_for_incumbent = True
     if replay_fn is None:
         from . import replay_v2
         def replay_fn(m):
             return replay_v2.run_maker_replay(conn, m, stats, cfg,
                                               min_close_ts=min_close,
                                               max_close_ts=max_close)
-    load = load_fn or model_mod.load
-    incumbent = _replay_metrics(replay_fn(load(cfg.models_v2_dir)))
+    incumbent = _replay_metrics(replay_fn(inc_model))
     results = {"window": {"min_close_ts": min_close, "max_close_ts": max_close,
-                          "cutoff": int(batch["cutoff"])},
+                          "cutoff": int(batch["cutoff"]),
+                          "raised_for_incumbent": raised_for_incumbent},
                "incumbent": incumbent, "candidates": {}}
     for name in batch["candidates"]:
         cdir = os.path.join(candidates_root, name)

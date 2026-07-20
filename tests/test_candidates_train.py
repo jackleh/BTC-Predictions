@@ -104,6 +104,28 @@ def test_shrink_fits_when_oof_sufficient(tmp_path):
     import os
     assert os.path.exists(tmp_path / "c" / "a" / "shrink.json")
 
+def test_retrain_clears_stale_shrink_json_even_when_new_fit_is_thin(tmp_path):
+    # A shrink=true candidate that was previously trained (with a shrink.json
+    # fit against that OLD model) gets retrained into a thin-OOF situation --
+    # the fresh fit is skipped, but the leftover shrink.json (fit against the
+    # model that retrain just replaced) must not survive as a stale artifact.
+    import os
+    root = str(tmp_path / "c")
+    out_dir = os.path.join(root, "a")
+    os.makedirs(out_dir)
+    with open(os.path.join(out_dir, "model.json"), "w") as f:
+        f.write("{}")
+    with open(os.path.join(out_dir, "shrink.json"), "w") as f:
+        f.write('{"stale": true}')
+    ds, _, _ = _fake_dataset()
+    rec = []
+    out = CD.train_stage(None, SETTINGS, [_cand("a", shrink=True)], now_ts=NOW,
+                         candidates_root=root, dataset_fn=ds,
+                         train_fn=_spy_train(rec), retrain=True)
+    assert out["trained"] == ["a"]
+    assert out["shrink_skipped"] == ["a"]
+    assert not os.path.exists(os.path.join(out_dir, "shrink.json"))
+
 def test_refuses_holdout_root(tmp_path):
     with pytest.raises(ValueError, match="holdout"):
         CD.train_stage(None, SETTINGS, [], now_ts=NOW,

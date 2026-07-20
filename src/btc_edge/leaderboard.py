@@ -6,9 +6,22 @@ _REQ_DAYS, _REQ_TRADES = 14, 300
 
 
 def summarize(conn, *, pred_table, trade_table, order_table, model_id=None) -> dict:
+    """On-book money-book view: settled, on_book=1 trades only.
+
+    Mirrors report.paper_summary / evaluate_gate's Track B scope so that
+    gate_flag here agrees with the real promotion gate -- off-book trades
+    are halt-continuation trades a live account would not have placed
+    (kept only for the model record), and including them would inflate
+    P&L/wins/Brier and could flip gate_flag to YES when the money book
+    didn't actually clear the bar.
+
+    Note: unlike paper_summary, this does NOT apply the incumbent's
+    track_b_start_ts evidence epoch -- it's a full-history-of-current-data
+    view, not a since-epoch gate check.
+    """
     # mode='paper' scopes the incumbent row to its paper book (challenger trades
     # are always paper) so the competition compares like with like.
-    where = "t.status='settled' AND t.mode='paper'"
+    where = "t.status='settled' AND t.mode='paper' AND t.on_book=1"
     params: list = []
     if model_id is not None:
         where += " AND t.model_id=?"

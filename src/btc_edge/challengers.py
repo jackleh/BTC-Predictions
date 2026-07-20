@@ -1,7 +1,9 @@
 import dataclasses
 import itertools
+import json
 import os
 import re
+import time
 import tomllib
 
 from .config import Config
@@ -103,3 +105,97 @@ def load_challengers(path: str, base_cfg: Config) -> list[Challenger]:
             raise ValueError(f"challengers.toml: duplicate challenger name {c.name!r}")
         seen.add(c.name)
     return out
+
+
+class ChallengerBook:
+    """Table-bound paper book for one challenger (model_id). Every method writes
+    ONLY the challenger_* tables and NEVER commits -- the per-tick caller wraps a
+    whole book in one transaction (savepoint) and commits once."""
+
+    def __init__(self, conn, model_id: str):
+        self.conn = conn
+        self.model_id = model_id
+
+    def open_orders(self, ticker: str):
+        return self.conn.execute(
+            "SELECT * FROM challenger_orders WHERE status='open' AND model_id=? AND ticker=?",
+            (self.model_id, ticker)).fetchall()
+
+    def has_position(self, ticker: str) -> bool:
+        return self.conn.execute(
+            "SELECT 1 FROM challenger_trades WHERE model_id=? AND ticker=? LIMIT 1",
+            (self.model_id, ticker)).fetchone() is not None
+
+    def has_prediction_for_mark(self, mark_ts: int) -> bool:
+        return self.conn.execute(
+            "SELECT 1 FROM challenger_predictions WHERE model_id=? AND mark_ts=? LIMIT 1",
+            (self.model_id, mark_ts)).fetchone() is not None
+
+    def insert_prediction(self, *, mark_ts, ticker, p_up, baseline_p, strike,
+                          typical_move_bps, features_json, model_version,
+                          decided, reason) -> int:
+        cur = self.conn.execute(
+            """INSERT INTO challenger_predictions(model_id,mark_ts,ticker,p_up,baseline_p,
+               strike,typical_move_bps,features,model_version,decided,reason,created_ts)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (self.model_id, mark_ts, ticker, p_up, baseline_p, strike,
+             typical_move_bps, features_json, model_version, decided, reason,
+             int(time.time())))
+        return cur.lastrowid
+
+    def insert_order(self, *, prediction_id, ticker, side, price_cents,
+                     contracts, placed_ts, on_book) -> int:
+        cur = self.conn.execute(
+            """INSERT INTO challenger_orders(model_id,prediction_id,ticker,side,
+               price_cents,contracts,placed_ts,on_book)
+               VALUES(?,?,?,?,?,?,?,?)""",
+            (self.model_id, prediction_id, ticker, side, price_cents, contracts,
+             placed_ts, on_book))
+        return cur.lastrowid
+
+    def cancel_order(self, order_id: int, ts: int) -> None:
+        self.conn.execute(
+            "UPDATE challenger_orders SET status='cancelled', closed_ts=? "
+            "WHERE id=? AND status='open'", (ts, order_id))
+
+    def insert_trade(self, *, prediction_id, ticker, side, contracts,
+                     price_cents, fee_cents, ts, on_book) -> int:
+        cur = self.conn.execute(
+            """INSERT INTO challenger_trades(model_id,prediction_id,ticker,mode,side,
+               contracts,price_cents,fee_cents,ts,on_book)
+               VALUES(?,?,?,?,?,?,?,?,?,?)""",
+            (self.model_id, prediction_id, ticker, "paper", side, contracts,
+             price_cents, fee_cents, ts, on_book))
+        return cur.lastrowid
+
+    def record_fill(self, order_row, add_contracts: int, ts: int, on_book: int) -> int:
+        self.conn.execute(
+            "UPDATE challenger_orders SET filled_contracts = MIN(filled_contracts + ?, contracts) "
+            "WHERE id=? AND status='open'", (add_contracts, order_row["id"]))
+        self.conn.execute(
+            "UPDATE challenger_orders SET status='filled', closed_ts=? "
+            "WHERE id=? AND status='open' AND filled_contracts >= contracts",
+            (ts, order_row["id"]))
+        return self.insert_trade(
+            prediction_id=order_row["prediction_id"], ticker=order_row["ticker"],
+            side=order_row["side"], contracts=add_contracts,
+            price_cents=order_row["price_cents"], fee_cents=0, ts=ts, on_book=on_book)
+
+    def mark_off_book(self, ticker: str) -> None:
+        self.conn.execute(
+            "UPDATE challenger_orders SET on_book=0 WHERE model_id=? AND ticker=? AND status='open'",
+            (self.model_id, ticker))
+
+
+def register_challengers(conn, challengers: list) -> None:
+    now = int(time.time())
+    for c in challengers:
+        conn.execute(
+            """INSERT INTO challenger_models(model_id,model_group,models_dir,knobs_json,
+               enabled,created_ts) VALUES(?,?,?,?,?,?)
+               ON CONFLICT(model_id) DO UPDATE SET
+                 model_group=excluded.model_group, models_dir=excluded.models_dir,
+                 knobs_json=excluded.knobs_json, enabled=excluded.enabled""",
+            (c.name, c.model_group, c.models_dir, json.dumps(c.knobs),
+             1 if c.enabled else 0, now))
+    conn.commit()

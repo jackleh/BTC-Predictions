@@ -257,3 +257,50 @@ def render_eval(results: dict) -> str:
                     key=lambda kv: kv[1].get("pnl_cents", float("-inf")), reverse=True)
     lines += [row(n, m) for n, m in ranked]
     return "\n".join(lines)
+
+
+import tempfile
+
+
+def read_results(candidates_root: str = "models/candidates") -> dict:
+    path = os.path.join(candidates_root, RESULTS_FILE)
+    if not os.path.exists(path):
+        raise ValueError("no results.json -- run `btc-edge candidates eval` first")
+    with open(path) as f:
+        return json.load(f)
+
+
+def register_stage(results: dict, base_cfg, *,
+                   challengers_path: str = "challengers.toml",
+                   candidates_root: str = "models/candidates") -> list[str]:
+    """Append one knob-less [[challenger]] block per bar-passing candidate
+    (incumbent policy -- user decision 2026-07-20). Idempotent by name.
+    Atomic: the appended file is validated by load_challengers on a temp copy
+    BEFORE replacing the original, so register can never leave a
+    challengers.toml the daemon would refuse to load."""
+    from . import challengers as challengers_mod
+    survivors = sorted(n for n, m in results["candidates"].items()
+                       if m.get("passes_bar"))
+    existing = {c.name for c in
+                challengers_mod.load_challengers(challengers_path, base_cfg)}
+    to_add = [n for n in survivors if n not in existing]
+    if not to_add:
+        return []
+    text = ""
+    if os.path.exists(challengers_path):
+        with open(challengers_path) as f:
+            text = f.read()
+    for n in to_add:
+        text += (f'\n[[challenger]]\nname = "{n}"\nmodel_group = "{n}"\n'
+                 f'models_dir = "{candidates_root}/{n}"\n')
+    fd, tmp = tempfile.mkstemp(suffix=".toml",
+                               dir=os.path.dirname(challengers_path) or ".")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        challengers_mod.load_challengers(tmp, base_cfg)  # raises on invalid
+    except Exception:
+        os.unlink(tmp)
+        raise
+    os.replace(tmp, challengers_path)
+    return to_add

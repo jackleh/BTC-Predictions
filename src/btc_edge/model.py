@@ -30,15 +30,16 @@ def calibration_table(y, p, bins=10):
     return out
 
 def train(X, y, ts, out_dir: str, feature_names=None, train_days=540, val_days=30,
-          oof_out: dict | None = None) -> str:
+          oof_out: dict | None = None, params: dict | None = None) -> str:
     os.makedirs(out_dir, exist_ok=True)
+    xgb_params = _PARAMS | (params or {})
     feature_names = feature_names if feature_names is not None else F.FEATURE_NAMES
     fallback = [(np.arange(int(len(X) * 0.8)), np.arange(int(len(X) * 0.8), len(X)))]
     splits = (walk_forward_splits(ts, train_days=train_days, val_days=val_days)
               if train_days > 0 and val_days > 0 else []) or fallback
     oof_idx, oof_raw = [], []
     for tr, va in splits[:-1]:
-        clf = xgb.XGBClassifier(**_PARAMS).fit(X[tr], y[tr])
+        clf = xgb.XGBClassifier(**xgb_params).fit(X[tr], y[tr])
         p = clf.predict_proba(X[va])[:, 1]
         if oof_out is not None:
             oof_idx.append(va)
@@ -46,7 +47,7 @@ def train(X, y, ts, out_dir: str, feature_names=None, train_days=540, val_days=3
         print(f"fold val_end={dt.datetime.fromtimestamp(int(ts[va].max()), dt.UTC):%Y-%m}"
               f" brier={brier(y[va], p):.5f} base={brier(y[va], np.full(len(va), y[tr].mean())):.5f}")
     tr, va = splits[-1]
-    clf = xgb.XGBClassifier(**_PARAMS).fit(X[tr], y[tr])
+    clf = xgb.XGBClassifier(**xgb_params).fit(X[tr], y[tr])
     p_va = clf.predict_proba(X[va])[:, 1]
     iso = IsotonicRegression(out_of_bounds="clip", y_min=0.01, y_max=0.99).fit(p_va, y[va])
     if oof_out is not None:

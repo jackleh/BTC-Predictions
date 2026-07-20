@@ -106,6 +106,41 @@ CREATE TABLE IF NOT EXISTS api_health(
   last_ok_ts INTEGER,
   last_err_ts INTEGER,
   PRIMARY KEY(hour_ts, env, endpoint));
+CREATE TABLE IF NOT EXISTS challenger_models(
+  model_id TEXT PRIMARY KEY,
+  model_group TEXT NOT NULL,
+  models_dir TEXT NOT NULL,
+  knobs_json JSON NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_ts INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS challenger_predictions(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  model_id TEXT NOT NULL,
+  mark_ts INTEGER NOT NULL, ticker TEXT, p_up REAL, baseline_p REAL,
+  strike REAL, typical_move_bps REAL, features JSON, model_version TEXT,
+  decided TEXT, reason TEXT, created_ts INTEGER);
+CREATE TABLE IF NOT EXISTS challenger_orders(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  model_id TEXT NOT NULL,
+  prediction_id INTEGER, ticker TEXT NOT NULL, side TEXT NOT NULL,
+  price_cents INTEGER NOT NULL, contracts INTEGER NOT NULL,
+  filled_contracts INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'open',
+  placed_ts INTEGER NOT NULL, closed_ts INTEGER,
+  on_book INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS challenger_trades(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  model_id TEXT NOT NULL,
+  prediction_id INTEGER, ticker TEXT, mode TEXT, side TEXT,
+  contracts INTEGER, price_cents INTEGER, fee_cents INTEGER, ts INTEGER,
+  status TEXT NOT NULL DEFAULT 'open', result TEXT, pnl_cents INTEGER,
+  on_book INTEGER NOT NULL DEFAULT 1);
+CREATE INDEX IF NOT EXISTS idx_chal_orders_model_ticker
+  ON challenger_orders(model_id, ticker, status);
+CREATE INDEX IF NOT EXISTS idx_chal_trades_model_ticker
+  ON challenger_trades(model_id, ticker, status);
+CREATE INDEX IF NOT EXISTS idx_chal_preds_model_mark
+  ON challenger_predictions(model_id, mark_ts);
 """
 
 def _migrate(conn) -> None:

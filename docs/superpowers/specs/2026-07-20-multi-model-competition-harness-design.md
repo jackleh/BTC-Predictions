@@ -35,8 +35,13 @@ challenger writes land only in new `challenger_*` tables.
   Nothing swaps automatically. The winning bar is the existing gate's bar.
 - **Promote knobs:** `promote` auto-applies the whitelisted knobs to
   `config.toml` and prints the non-whitelisted ones for manual entry.
-- **Starter proof:** two challengers reusing `models/v2` under two different
-  knob sets is sufficient for this spec.
+- **Scale (user, 2026-07-20):** the real target is a few dozen challengers at
+  once — a grid of policy specs per model version, with multiple model versions
+  competing, each with its own family of challengers. Spec 1 builds the scale
+  primitives (grid expansion, predict-once-per-bundle, batched decision-change
+  writes, leaderboard rollup by model version) now rather than retrofitting.
+- **Starter proof:** one `[[grid]]` over `models/v2` (10 challengers, no
+  training) exercises the full harness at real scale for this spec.
 
 ## Non-destructiveness guarantees (the contract)
 
@@ -62,43 +67,63 @@ Every one of these is a testable invariant, not an aspiration:
 ## Challenger definition: `challengers.toml`
 
 Challengers live in a new top-level `challengers.toml`, loaded independently so
-`config.py`'s frozen `Config` and its `load_config` are untouched.
+`config.py`'s frozen `Config` and its `load_config` are untouched. Two ways to
+declare them — explicit `[[challenger]]` blocks for one-offs, and `[[grid]]`
+blocks that expand to a cartesian product of knob values (the intended way to
+stand up a few dozen at once).
 
 ```toml
-[[challenger]]
-name = "tight-edge"
-models_dir = "models/v2"                # reuse incumbent model for the proof
-enabled = true
-knobs = { maker_margin_cents = 4.0, kelly_sizing = false, flat_contracts = 5 }
-
+# --- explicit one-offs ---
 [[challenger]]
 name = "wide-band"
 models_dir = "models/v2"
 enabled = true
 knobs = { high_price_cents = 70, high_price_extra_margin_cents = 3.0 }
+
+# --- a grid: one model bundle, swept over knob axes ---
+[[grid]]
+model_group = "v2"                       # rollup key on the leaderboard
+models_dir = "models/v2"
+enabled = true
+axes = { maker_margin_cents = [1.0, 2.0, 3.0, 4.0, 5.0], kelly_sizing = [true, false] }
+# -> 10 challengers: v2-mm1.0-kT, v2-mm1.0-kF, v2-mm2.0-kT, ...
+
+# a second model VERSION competes with its own family of policies:
+[[grid]]
+model_group = "v3"
+models_dir = "models/v3"
+axes = { maker_margin_cents = [2.0, 3.0, 4.0] }
 ```
 
+- **`[[grid]]`** expands to one challenger per point in the product of `axes`.
+  Generated `name` = `"{model_group}-{axis-abbrevs}"`, deterministic and stable
+  across restarts (same toml → same names → same `model_id`s → continuous
+  history). All challengers from a grid share its `model_group`.
+- **`model_group`** is the leaderboard rollup key — it's how "different model
+  versions, each with their own challengers" is expressed and later grouped.
+  Explicit `[[challenger]]` blocks may set `model_group` too (defaults to the
+  challenger's own `name`).
 - `name` → a stable slug used as `model_id` throughout the `challenger_*`
-  tables and on the leaderboard.
-- `models_dir` → loaded via `model.load(models_dir)` (v2-style maker model).
-  Shrink-on/off/aggressive is expressed by pointing at dirs with/without a
-  `shrink.json`, not a knob.
-- `knobs` → a dict validated against `Config`'s field names and types (reuse
-  the same "unknown/mistyped key raises" discipline `load_config` and
-  `update_config_file` already enforce). A challenger's **effective config** is
-  `dataclasses.replace(incumbent_cfg, **knobs)`, so every existing
-  decision/quoter/fills code path runs unchanged under the challenger's knobs.
+  tables. `models_dir` → loaded via `model.load(models_dir)` (v2-style maker
+  model); shrink-on/off/aggressive is expressed by pointing at dirs with/without
+  a `shrink.json`, not a knob.
+- `knobs` (per-challenger) and `axes` (grid) values are validated against
+  `Config`'s field names and types — same "unknown/mistyped key raises"
+  discipline `load_config`/`update_config_file` already enforce. A challenger's
+  **effective config** is `dataclasses.replace(incumbent_cfg, **knobs)`, so
+  every existing decision/quoter/fills path runs unchanged under its knobs.
 - Loader lives in a new `challengers.py`: `load_challengers(path, base_cfg) ->
-  list[Challenger]`, where `Challenger` is a small frozen dataclass
-  `(name, models_dir, cfg, enabled)`. Missing file → empty list (harness simply
-  inactive; incumbent daemon behaves exactly as today).
+  list[Challenger]` (frozen `Challenger(name, model_group, models_dir, cfg,
+  enabled)`), expanding grids and explicit blocks into one flat list. Missing
+  file → empty list (harness inactive; daemon behaves exactly as today).
 
 Validation rules (fail loudly at daemon start, never mid-tick):
-- duplicate `name` → error.
-- `name` not a safe slug (`[a-z0-9-]+`) → error (it becomes a `model_id` and a
-  path component in backups).
+- duplicate generated/explicit `name` (across grids and one-offs) → error.
+- `name`/`model_group` not a safe slug (`[a-z0-9.-]+`) → error (each becomes a
+  `model_id` / a path component in backups).
 - `models_dir` missing its `model.json` → error.
-- knob key not a `Config` field, or wrong type → error.
+- knob/axis key not a `Config` field, or a value of the wrong type → error.
+- empty `axes` list on any axis → error (would expand to zero challengers).
 
 ## Data model (new tables only)
 
@@ -107,6 +132,7 @@ Validation rules (fail loudly at daemon start, never mid-tick):
 -- start from challengers.toml; the leaderboard/promote read it).
 CREATE TABLE IF NOT EXISTS challenger_models(
   model_id TEXT PRIMARY KEY,
+  model_group TEXT NOT NULL,      -- leaderboard rollup key (grid's model_group)
   models_dir TEXT NOT NULL,
   knobs_json JSON NOT NULL,
   enabled INTEGER NOT NULL DEFAULT 1,
@@ -179,11 +205,43 @@ New pieces:
      recording a `challenger_predictions` row per placement/heartbeat exactly as
      the incumbent records a `predictions` row.
 
-- **Features built once per tick.** The quote loop computes
-  `features.build_features(closes)` once and passes the result to the incumbent
-  path AND every book, so each extra challenger costs one model prediction, one
-  quoter diff, one fill simulation, and a few writes — negligible at the 2–3
-  challengers this starts with.
+### Cost at scale: features once, predict once per bundle
+
+Two dedup layers keep a few dozen books cheap:
+
+- **Features built once per tick.** `features.build_features(closes)` (and the
+  `movestats` baseline/typical) are computed once and passed to the incumbent
+  path AND every book.
+- **Predict once per distinct model bundle.** `p_up` is a pure function of the
+  model bundle (`models_dir` + its shrink artifact) and the shared features — it
+  does NOT depend on any policy knob (those act downstream in
+  `decide`/`desired_orders`). So the quote loop computes `p_up` once per distinct
+  `models_dir` among enabled challengers and shares it across all that bundle's
+  challengers. `run_maker_book` receives the precomputed `p_up`/`baseline`/
+  `typical` rather than re-predicting.
+
+Net: per tick, cost scales with the number of *distinct model bundles* (a
+handful) for the expensive prediction, and with the number of *challengers*
+(dozens) only for the cheap `quoter.desired_orders` diff plus writes. Forty
+books over three model versions = three predictions, not forty.
+
+### Write discipline (the WAL footgun)
+
+Forty books each emitting a per-tick prediction heartbeat is exactly the write
+pattern that has grown this DB's WAL into `database is locked` territory before.
+So challenger writes are deliberately sparse and batched:
+
+- **Batch per tick.** All challenger reads/writes for one quote tick run inside a
+  single transaction, committed once at the end — minimizing the lock window
+  against the collector/reconcile loops sharing the connection.
+- **No per-tick heartbeat.** Challengers do NOT record a "still resting / no
+  edge" prediction row every tick. A `challenger_predictions` row is written only
+  on a **decision event** (a place, a taker entry, a position-held transition)
+  plus **at most one calibration sample per interval per book** (the book's first
+  in-window evaluation of the mark), so the model-Brier sample is aligned to
+  settlement without per-tick spam. `challenger_orders`/`challenger_trades` are
+  written only when an order is actually placed/cancelled/filled. Write volume
+  therefore tracks trading activity, not `book_count × ticks`.
 
 **The incumbent is NOT rerouted through `run_maker_book`.** It keeps its own
 untouched `quote_iteration`. This intentionally mirrors ~40 lines of maker
@@ -203,6 +261,12 @@ open past window end exactly as the incumbent's would have:
   window-end cleanup for each book — one final fill-sim against the shared
   prints, then cancel every still-open `challenger_orders` row for the book —
   mirroring `_cleanup_window_end`'s paper branch.
+
+Before the per-book loop, `_quote_tick` computes the shared inputs once:
+`build_features` + `movestats` baseline/typical, then a `{models_dir: p_up}`
+map holding one prediction per distinct enabled bundle. Each `run_maker_book`
+call receives its bundle's precomputed `p_up` (see "Cost at scale"). The whole
+challenger loop for the tick runs in one transaction (see "Write discipline").
 
 Each challenger call is wrapped in its own try/except that logs and continues,
 so one challenger's failure never affects the incumbent or its siblings.
@@ -232,26 +296,35 @@ no v1 path).
 
 ## `btc-edge leaderboard`
 
-Reads the incumbent trio AND each challenger's tables and prints a ranked table.
-Reuse `report.py`'s aggregation, parameterized over a table set (incumbent →
+Reads the incumbent trio AND every challenger's tables and prints a ranking that
+**rolls up by `model_group`** — at a few dozen books a flat 40-row list is
+noise, so the default view groups challengers under their model version and
+shows the best policy in each group, with per-challenger detail available under
+it. Reuse `report.py`'s aggregation, parameterized over a table set (incumbent →
 `predictions`/`trades`; challenger → `challenger_*` filtered by `model_id`):
 
 ```
-btc-edge leaderboard
-  model_id     settled  wins   net P&L   brier_model  brier_mkt   fill%   gate
-  incumbent    52       20     -11.69    0.230        0.207       0.685   no
-  tight-edge   48       27     +42.10    0.198        0.207       0.640   YES*
-  wide-band    31       14     -3.20     0.221        0.207       0.712   no
+btc-edge leaderboard                       # grouped (default)
+  group / model_id     settled  wins   net P&L   brier_model  brier_mkt  fill%  gate
+  incumbent            52       20     -11.69    0.230        0.207      0.685  no
+  v2  (best: v2-mm4.0-kF)
+    v2-mm4.0-kF        48       27     +42.10    0.198        0.207      0.640  YES*
+    v2-mm3.0-kF        50       26     +31.40    0.201        0.207      0.655  no
+    ... (8 more, --all to show)
+  v3  (best: v3-mm3.0)
+    v3-mm3.0           44       25     +38.10    0.196        0.207      0.610  YES*
+    ...
 
-  * tight-edge cleared the gate bar (paper P&L positive, model Brier < market,
-    >= required days/trades). Promote with:  btc-edge promote tight-edge
+  * cleared the gate bar. Promote with:  btc-edge promote v2-mm4.0-kF
 ```
 
-The `gate` column is computed on the **same bar the real gate uses** (Track B
-style: paper P&L positive, model Brier beats market Brier, over the required
-days/trades window). That flag distinguishes an earned lead from a lucky day.
-`--json` emits the same data machine-readably for the web UI later (out of scope
-to render here).
+- Default shows the incumbent, then each `model_group` with its best-P&L (or
+  best-gate) member expanded; `--all` lists every challenger flat; `--group X`
+  drills into one group; `--json` emits the full data machine-readably (web UI
+  later, out of scope to render).
+- The `gate` column is computed on the **same bar the real gate uses** (Track B
+  style: paper P&L positive, model Brier beats market Brier, over the required
+  days/trades window). That flag distinguishes an earned lead from a lucky day.
 
 ## `btc-edge promote <name>` (deliberate, human-run)
 
@@ -274,11 +347,15 @@ Nothing swaps automatically anywhere; `promote` only runs when you run it.
 
 ## Files touched / added
 
-- **New:** `src/btc_edge/challengers.py` (loader + `Challenger` dataclass +
-  `ChallengerBook` + `run_maker_book` + `challenger_risk_state` +
-  `settle_challenger_trades`). Keeping it in one focused module keeps the
-  incumbent modules unedited where possible.
-- **New:** `challengers.toml` (starter: `tight-edge`, `wide-band`).
+- **New:** `src/btc_edge/challengers.py` (grid/one-off loader + `Challenger`
+  dataclass + `ChallengerBook` + `run_maker_book` + challenger window-end
+  cleanup + `challenger_risk_state` + `settle_challenger_trades`). One focused
+  module keeps the incumbent modules unedited where possible.
+- **New:** `challengers.toml` (starter proof: one `[[grid]]` over `models/v2`
+  sweeping `maker_margin_cents = [1..5] × kelly_sizing = [true,false]` → 10
+  challengers, exercising grid expansion, predict-once dedup, and grouped
+  rollup with a single model version; a second model version is added in Spec 2
+  once distinct models exist).
 - **New CLI subcommands:** `leaderboard`, `promote` in `cli.py` (additive
   `add_parser` blocks + handlers; no change to existing subcommands).
 - **Edited (additively):** `store.py` schema block gains the `CREATE TABLE IF
@@ -293,8 +370,18 @@ Nothing swaps automatically anywhere; `promote` only runs when you run it.
 
 - **Incumbent invariance (load-bearing).** Seed a DB; run one quote tick and one
   reconcile with challengers disabled, snapshot incumbent `predictions` /
-  `trades` / `paper_orders`; repeat with two challengers enabled; assert the
+  `trades` / `paper_orders`; repeat with a 10-book grid enabled; assert the
   incumbent rows are identical.
+- **Grid expansion.** A `[[grid]]` with axes `{a:[1,2,3], b:[T,F]}` yields 6
+  challengers with deterministic, stable names and the correct effective configs;
+  a duplicate generated name, an empty axis, and an unknown axis key each raise.
+- **Predict-once dedup.** With N challengers sharing one `models_dir`, the model
+  is predicted once per tick (assert via a call-counting fake model), and every
+  book in that bundle sees the identical `p_up`.
+- **Write discipline.** Over a multi-tick window where books mostly rest, the
+  `challenger_predictions` row count reflects decision events + one calibration
+  sample per interval per book — NOT `book_count × ticks`; all of a tick's
+  challenger writes land in a single transaction.
 - **Table isolation.** After a full challenger tick, incumbent tables' row
   counts are unchanged; all challenger writes are in `challenger_*`.
 - **Per-`model_id` isolation.** Position rule, sibling-cancel, and risk state
@@ -305,8 +392,10 @@ Nothing swaps automatically anywhere; `promote` only runs when you run it.
 - **Settlement.** `settle_challenger_trades` produces correct `pnl_cents` per
   `model_id` for yes/no results, and is idempotent (re-running settles nothing
   new).
-- **Leaderboard aggregation.** On a seeded multi-model DB, the numbers (settled,
-  wins, P&L, Brier, fill%) and the gate flag match hand-computed expectations.
+- **Leaderboard aggregation + rollup.** On a seeded multi-model DB, the numbers
+  (settled, wins, P&L, Brier, fill%) and the gate flag match hand-computed
+  expectations; the grouped view picks the correct best member per `model_group`
+  and `--all`/`--group` render the expected rows.
 - **Promote.** Backs up all three artifacts; copies the bundle; auto-applies
   whitelisted knobs and prints the rest; refuses below-bar without `--force`.
 - **`challengers.toml` validation.** Duplicate name, bad slug, missing

@@ -1,0 +1,15 @@
+# candidates.toml -- Spec 2 starter batch: 8 hyperparam/window variants of the
+# V2 feature set plus one prices-only feature-subset variant. Train them with
+# `btc-edge candidates train`, bar them with `candidates eval` (head-to-head
+# vs the incumbent on the identical OOS window), enter survivors into the live
+# competition with `candidates register`.
+[candidates]
+eval_days = 21
+
+[[grid]]
+name_prefix = "cand"
+axes = { max_depth = [3, 7], learning_rate = [0.03, 0.1], train_days = [180, 540] }
+
+[[candidate]]
+name = "cand-prices"
+features = "prices"

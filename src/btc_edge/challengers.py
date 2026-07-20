@@ -156,7 +156,7 @@ class ChallengerBook:
     def cancel_order(self, order_id: int, ts: int) -> None:
         self.conn.execute(
             "UPDATE challenger_orders SET status='cancelled', closed_ts=? "
-            "WHERE id=? AND status='open'", (ts, order_id))
+            "WHERE id=? AND status='open' AND model_id=?", (ts, order_id, self.model_id))
 
     def insert_trade(self, *, prediction_id, ticker, side, contracts,
                      price_cents, fee_cents, ts, on_book) -> int:
@@ -169,13 +169,19 @@ class ChallengerBook:
         return cur.lastrowid
 
     def record_fill(self, order_row, add_contracts: int, ts: int, on_book: int) -> int:
+        # Verify the order belongs to this model before recording the fill
+        order = self.conn.execute(
+            "SELECT 1 FROM challenger_orders WHERE id=? AND model_id=?",
+            (order_row["id"], self.model_id)).fetchone()
+        if order is None:
+            return None  # Cross-model fill attempt is a no-op
         self.conn.execute(
             "UPDATE challenger_orders SET filled_contracts = MIN(filled_contracts + ?, contracts) "
-            "WHERE id=? AND status='open'", (add_contracts, order_row["id"]))
+            "WHERE id=? AND status='open' AND model_id=?", (add_contracts, order_row["id"], self.model_id))
         self.conn.execute(
             "UPDATE challenger_orders SET status='filled', closed_ts=? "
-            "WHERE id=? AND status='open' AND filled_contracts >= contracts",
-            (ts, order_row["id"]))
+            "WHERE id=? AND status='open' AND filled_contracts >= contracts AND model_id=?",
+            (ts, order_row["id"], self.model_id))
         return self.insert_trade(
             prediction_id=order_row["prediction_id"], ticker=order_row["ticker"],
             side=order_row["side"], contracts=add_contracts,

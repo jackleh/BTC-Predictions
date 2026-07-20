@@ -73,3 +73,26 @@ def test_register_challengers_upserts_registry(tmp_path):
     assert row["model_group"] == "v2" and row["models_dir"] == "models/v2" and row["enabled"] == 1
     C.register_challengers(conn, cs)  # idempotent
     assert conn.execute("SELECT COUNT(*) c FROM challenger_models").fetchone()["c"] == 1
+
+def test_cancel_and_fill_are_noops_across_models(tmp_path):
+    conn = store.connect(str(tmp_path / "t.db"))
+    b1, b2 = C.ChallengerBook(conn, "m1"), C.ChallengerBook(conn, "m2")
+    p = b1.insert_prediction(mark_ts=1, ticker="T", p_up=0.6, baseline_p=0.5,
+        strike=1.0, typical_move_bps=1.0, features_json="{}", model_version="v",
+        decided="rest_yes", reason="")
+    o = b1.insert_order(prediction_id=p, ticker="T", side="yes", price_cents=48,
+        contracts=10, placed_ts=1, on_book=1)
+    conn.commit()
+    order_row = conn.execute("SELECT * FROM challenger_orders WHERE id=?", (o,)).fetchone()
+    # b2 must NOT be able to cancel or fill b1's order
+    b2.cancel_order(o, ts=2)
+    b2.record_fill(order_row, 10, ts=2, on_book=1)
+    conn.commit()
+    still = conn.execute("SELECT * FROM challenger_orders WHERE id=?", (o,)).fetchone()
+    assert still["status"] == "open" and still["filled_contracts"] == 0
+    # b2 also must not have created a trade from b1's order
+    assert conn.execute("SELECT COUNT(*) c FROM challenger_trades").fetchone()["c"] == 0
+    # b1 CAN still cancel its own order
+    b1.cancel_order(o, ts=3)
+    conn.commit()
+    assert conn.execute("SELECT status FROM challenger_orders WHERE id=?", (o,)).fetchone()["status"] == "cancelled"

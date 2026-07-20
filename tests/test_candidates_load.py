@@ -86,6 +86,43 @@ axes = { max_depth = [] }
     with pytest.raises(ValueError, match="empty"):
         CD.load_candidates(path)
 
+def test_nonpositive_eval_days_raises(tmp_path):
+    path = _write(tmp_path, '''
+[candidates]
+eval_days = 0
+''')
+    with pytest.raises(ValueError, match="eval_days"):
+        CD.load_candidates(path)
+
+def test_unsafe_slug_raises(tmp_path):
+    path = _write(tmp_path, '''
+[[candidate]]
+name = "bad name!"
+''')
+    with pytest.raises(ValueError, match="slug"):
+        CD.load_candidates(path)
+
+def test_cross_source_duplicate_raises(tmp_path):
+    # a grid-generated name colliding with an explicit one-off
+    path = _write(tmp_path, '''
+[[grid]]
+name_prefix = "cand"
+axes = { max_depth = [3] }
+
+[[candidate]]
+name = "cand-md3"
+''')
+    with pytest.raises(ValueError, match="duplicate"):
+        CD.load_candidates(path)
+
+def test_grid_without_axes_raises(tmp_path):
+    path = _write(tmp_path, '''
+[[grid]]
+name_prefix = "cand"
+''')
+    with pytest.raises(ValueError, match="axes"):
+        CD.load_candidates(path)
+
 def test_presets_are_v2_subsets():
     from btc_edge.dataset_v2 import V2_FEATURE_NAMES
     for name, cols in CD.FEATURE_PRESETS.items():

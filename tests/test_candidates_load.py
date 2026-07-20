@@ -1,0 +1,92 @@
+import pytest
+from btc_edge import candidates as CD
+
+def _write(tmp_path, text):
+    p = tmp_path / "candidates.toml"
+    p.write_text(text)
+    return str(p)
+
+def test_missing_file_is_empty(tmp_path):
+    settings, cands = CD.load_candidates(str(tmp_path / "nope.toml"))
+    assert settings["eval_days"] == 21 and cands == []
+
+def test_grid_expands_with_deterministic_names(tmp_path):
+    path = _write(tmp_path, '''
+[candidates]
+eval_days = 14
+
+[[grid]]
+name_prefix = "cand"
+axes = { max_depth = [3, 7], learning_rate = [0.03, 0.1], train_days = [180, 540] }
+''')
+    settings, cands = CD.load_candidates(path)
+    assert settings["eval_days"] == 14
+    assert len(cands) == 8
+    names = {c.name for c in cands}
+    assert "cand-md3-lr0.03-td180" in names and "cand-md7-lr0.1-td540" in names
+    c = next(c for c in cands if c.name == "cand-md7-lr0.1-td540")
+    assert c.params == {"max_depth": 7, "learning_rate": 0.1}
+    assert c.train_days == 540 and c.features == "v2" and c.shrink is False
+
+def test_oneoff_with_preset_and_defaults(tmp_path):
+    path = _write(tmp_path, '''
+[[candidate]]
+name = "cand-prices"
+features = "prices"
+''')
+    _, cands = CD.load_candidates(path)
+    assert len(cands) == 1
+    c = cands[0]
+    assert c.features == "prices" and c.params == {} and c.train_days == 540
+
+def test_unknown_hyperparam_raises(tmp_path):
+    path = _write(tmp_path, '''
+[[candidate]]
+name = "bad"
+gamma = 1.0
+''')
+    with pytest.raises(ValueError, match="gamma"):
+        CD.load_candidates(path)
+
+def test_unknown_preset_raises(tmp_path):
+    path = _write(tmp_path, '''
+[[candidate]]
+name = "bad"
+features = "quantum"
+''')
+    with pytest.raises(ValueError, match="quantum"):
+        CD.load_candidates(path)
+
+def test_prices_plus_shrink_raises(tmp_path):
+    path = _write(tmp_path, '''
+[[candidate]]
+name = "bad"
+features = "prices"
+shrink = true
+''')
+    with pytest.raises(ValueError, match="shrink"):
+        CD.load_candidates(path)
+
+def test_duplicate_name_raises(tmp_path):
+    path = _write(tmp_path, '''
+[[candidate]]
+name = "dup"
+[[candidate]]
+name = "dup"
+''')
+    with pytest.raises(ValueError, match="duplicate"):
+        CD.load_candidates(path)
+
+def test_empty_axis_raises(tmp_path):
+    path = _write(tmp_path, '''
+[[grid]]
+name_prefix = "cand"
+axes = { max_depth = [] }
+''')
+    with pytest.raises(ValueError, match="empty"):
+        CD.load_candidates(path)
+
+def test_presets_are_v2_subsets():
+    from btc_edge.dataset_v2 import V2_FEATURE_NAMES
+    for name, cols in CD.FEATURE_PRESETS.items():
+        assert set(cols) <= set(V2_FEATURE_NAMES), name

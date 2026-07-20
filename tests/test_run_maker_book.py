@@ -109,3 +109,88 @@ def test_risk_state_scoped_to_model(tmp_path):
     assert rs.daily_loss_cents == -600 and rs.consecutive_losses == 1
     rs2 = C.challenger_risk_state(conn, "m2", 0, "/nonexistent/KILLSWITCH")
     assert rs2.daily_loss_cents == 0 and rs2.consecutive_losses == 0
+
+def test_apply_book_fills_fills_yes_and_cancels_sibling_no(tmp_path):
+    # One book, both sides resting ("one position per market" setup): a print
+    # that crosses the yes order (aggressive NO-side taker selling YES down to
+    # 45 <= the yes order's 48c) must fill the yes order and, per the sibling-
+    # cancel rule, cancel the resting no order -- even though nothing in the
+    # prints touches the no side at all.
+    conn = store.connect(str(tmp_path / "t.db"))
+    b = _mk(conn)
+    yes_id = b.insert_order(prediction_id=None, ticker=TICKER, side="yes",
+        price_cents=48, contracts=10, placed_ts=MARK + 60, on_book=1)
+    no_id = b.insert_order(prediction_id=None, ticker=TICKER, side="no",
+        price_cents=40, contracts=10, placed_ts=MARK + 60, on_book=1)
+    conn.commit()
+    # taker_side="no" selling at yes_price=45 <= 48 fills the resting yes
+    # order per fills.print_fill's yes-side rule; ts must be > placed_ts.
+    prints = [{"ts": MARK + 70, "yes_price": 45, "count": 10, "taker_side": "no"}]
+    C._apply_book_fills(b, TICKER, prints, MARK + 90)
+    conn.commit()
+
+    yes_row = conn.execute("SELECT * FROM challenger_orders WHERE id=?", (yes_id,)).fetchone()
+    assert yes_row["status"] == "filled" and yes_row["filled_contracts"] == 10
+    no_row = conn.execute("SELECT * FROM challenger_orders WHERE id=?", (no_id,)).fetchone()
+    assert no_row["status"] == "cancelled"
+    trade = conn.execute("SELECT * FROM challenger_trades WHERE model_id='m1'").fetchone()
+    assert trade is not None
+    assert (trade["side"], trade["contracts"], trade["price_cents"], trade["fee_cents"]) \
+        == ("yes", 10, 48, 0)
+
+def test_taker_fallback_records_trade_and_prediction(tmp_path):
+    # p_up=0.55 against the shared _run quote (yes_ask=48): taker EV =
+    # 55-48-2 = 5c >= min_ev 2c -> decide() fires buy_yes immediately,
+    # mirroring test_iteration_taker_fallback_fires_on_big_edge in
+    # test_scheduler_v2.py. run_maker_book must record a challenger_trades
+    # row at the decision price with a real (non-zero) taker fee and a linked
+    # challenger_predictions row reasoned "taker_fallback", with no resting
+    # orders left open.
+    conn = store.connect(str(tmp_path / "t.db"))
+    _run(conn, Config(), 0.55, [], MARK + 90)
+
+    trade = conn.execute("SELECT * FROM challenger_trades").fetchone()
+    assert trade is not None
+    assert trade["side"] == "yes" and trade["price_cents"] == 48
+    assert trade["fee_cents"] > 0   # taker path pays the fee (unlike a maker fill)
+
+    pred = conn.execute("SELECT * FROM challenger_predictions WHERE id=?",
+        (trade["prediction_id"],)).fetchone()
+    assert pred is not None
+    assert pred["decided"] == "buy_yes" and pred["reason"] == "taker_fallback"
+
+    assert conn.execute(
+        "SELECT COUNT(*) c FROM challenger_orders WHERE status='open'").fetchone()["c"] == 0
+
+def test_money_halt_continues_off_book_evaluation(tmp_path):
+    # Seed 6 settled, on-book losses for model m1 (max_consecutive_losses
+    # default is 6) on a DIFFERENT ticker ("OTHER") so book.has_position(M1)
+    # stays clear -- only risk state (scoped by model_id, not ticker) should
+    # be affected. All six ts values sit well inside the same UTC day as
+    # now_ts=MARK+90 (MARK is 15:00:00 UTC, so MARK-3000..MARK-1000 is still
+    # 2026-07-12). Once money_halted trips, run_maker_book must still place
+    # the maker order for M1 (evaluation continues -- a prediction row is
+    # written) but mark it on_book=0, matching the incumbent's paper
+    # off-book-continuation semantics rather than hard-halting the tick.
+    conn = store.connect(str(tmp_path / "t.db"))
+    b = _mk(conn)
+    for i in range(6):
+        tid = b.insert_trade(prediction_id=None, ticker="OTHER", side="yes", contracts=10,
+            price_cents=60, fee_cents=0, ts=MARK - 3000 + i * 400, on_book=1)
+        conn.execute(
+            "UPDATE challenger_trades SET status='settled', result='no', pnl_cents=-600 WHERE id=?",
+            (tid,))
+    conn.commit()
+    # sanity: the seeded losses actually trip the halt condition run_maker_book
+    # will compute internally (same _utc_midnight(now_ts) scoping).
+    rs = C.challenger_risk_state(conn, "m1", C._utc_midnight(MARK + 90), "/nonexistent/KILLSWITCH")
+    assert rs.consecutive_losses == 6
+
+    _run(conn, Config(), 0.51, [], MARK + 90)   # normally rests yes@48x30, on_book=1
+
+    order = conn.execute("SELECT * FROM challenger_orders WHERE status='open'").fetchone()
+    assert order is not None and order["side"] == "yes" and order["price_cents"] == 48
+    assert order["on_book"] == 0   # off-book continuation, not a hard halt
+    pred = conn.execute(
+        "SELECT decided, reason FROM challenger_predictions ORDER BY id DESC LIMIT 1").fetchone()
+    assert pred["decided"] == "rest_yes"   # evaluation continued despite the halt

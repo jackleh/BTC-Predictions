@@ -100,7 +100,8 @@ def load_challengers(path: str, base_cfg: Config) -> list[Challenger]:
     for c in out:
         for slug in (c.name, c.model_group):
             if not _SLUG.match(slug):
-                raise ValueError(f"challengers.toml: {slug!r} is not a safe slug [a-z0-9.-]+")
+                raise ValueError(
+                    f"challengers.toml: {slug!r} is not a safe slug {_SLUG.pattern!r}")
         if c.name in seen:
             raise ValueError(f"challengers.toml: duplicate challenger name {c.name!r}")
         seen.add(c.name)

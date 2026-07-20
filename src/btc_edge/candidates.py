@@ -181,3 +181,79 @@ def train_stage(conn, settings: dict, cands: list, *, now_ts: int, stats=None,
             out["shrink_skipped"].append(c.name)
         out["trained"].append(c.name)
     return out
+
+
+def passes_bar(cand: dict, incumbent: dict) -> bool:
+    """Head-to-head bar (user decision 2026-07-20): beat the incumbent's replay
+    P&L on the identical window, be positive, and beat the market's Brier on
+    the traded subset. n_traded == 0 or missing Briers fail."""
+    return bool(cand.get("n_traded", 0) > 0
+                and cand.get("brier_traded_model") is not None
+                and cand.get("brier_traded_price") is not None
+                and cand["pnl_cents"] > incumbent["pnl_cents"]
+                and cand["pnl_cents"] > 0
+                and cand["brier_traded_model"] < cand["brier_traded_price"])
+
+
+def _replay_metrics(r) -> dict:
+    return {"pnl_cents": r.pnl_cents, "trades": r.trades, "wins": r.wins,
+            "n_traded": r.n_traded, "orders_placed": r.orders_placed,
+            "orders_filled": r.orders_filled,
+            "brier_traded_model": r.brier_traded_model,
+            "brier_traded_price": r.brier_traded_price}
+
+
+def eval_stage(conn, cfg, *, stats=None, candidates_root: str = "models/candidates",
+               replay_fn=None, load_fn=None) -> dict:
+    """Replay incumbent + every trained candidate on the identical window
+    [cutoff+horizon, latest settled close], prints fills, incumbent knobs.
+    The incumbent failing aborts (no baseline -> no bar); a candidate failing
+    is recorded loudly and skipped."""
+    batch_path = os.path.join(candidates_root, BATCH_FILE)
+    if not os.path.exists(batch_path):
+        raise ValueError("no batch.json -- run `btc-edge candidates train` first")
+    with open(batch_path) as f:
+        batch = json.load(f)
+    min_close = int(batch["cutoff"]) + cfg.horizon_minutes * 60
+    max_close = conn.execute(
+        "SELECT MAX(close_ts) m FROM kalshi_markets WHERE result IN ('yes','no')"
+    ).fetchone()["m"]
+    if replay_fn is None:
+        from . import replay_v2
+        def replay_fn(m):
+            return replay_v2.run_maker_replay(conn, m, stats, cfg,
+                                              min_close_ts=min_close,
+                                              max_close_ts=max_close)
+    load = load_fn or model_mod.load
+    incumbent = _replay_metrics(replay_fn(load(cfg.models_v2_dir)))
+    results = {"window": {"min_close_ts": min_close, "max_close_ts": max_close,
+                          "cutoff": int(batch["cutoff"])},
+               "incumbent": incumbent, "candidates": {}}
+    for name in batch["candidates"]:
+        cdir = os.path.join(candidates_root, name)
+        try:
+            met = _replay_metrics(replay_fn(load(cdir)))
+            met["passes_bar"] = passes_bar(met, incumbent)
+        except Exception as e:
+            met = {"error": f"{type(e).__name__}: {e}", "passes_bar": False}
+        results["candidates"][name] = met
+    with open(os.path.join(candidates_root, RESULTS_FILE), "w") as f:
+        json.dump(results, f, indent=2)
+    return results
+
+
+def render_eval(results: dict) -> str:
+    def row(name, m):
+        if "error" in m:
+            return f"  {name:<28} ERROR: {m['error']}"
+        def b(x):
+            return "-" if x is None else f"{x:.4f}"
+        bar = "PASS" if m.get("passes_bar") else ("base" if name == "incumbent" else "no")
+        return (f"  {name:<28} {m['pnl_cents'] / 100:>+9.2f} {m['n_traded']:>5} "
+                f"{b(m['brier_traded_model']):>8} {b(m['brier_traded_price']):>8} {bar:>5}")
+    lines = ["  model                          net P&L  traded  brier_m  brier_p   bar",
+             row("incumbent", results["incumbent"])]
+    ranked = sorted(results["candidates"].items(),
+                    key=lambda kv: kv[1].get("pnl_cents", float("-inf")), reverse=True)
+    lines += [row(n, m) for n, m in ranked]
+    return "\n".join(lines)

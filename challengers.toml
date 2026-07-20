@@ -1,0 +1,8 @@
+# challengers.toml -- Spec 1 starter proof: one model version (models/v2) swept
+# over edge threshold x sizing. Add a second [[grid]] with a new models_dir once
+# distinct model versions exist (Spec 2). Empty/absent file = harness inactive.
+[[grid]]
+model_group = "v2"
+models_dir = "models/v2"
+enabled = true
+axes = { maker_margin_cents = [1.0, 2.0, 3.0, 4.0, 5.0], kelly_sizing = [true, false] }

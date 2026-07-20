@@ -40,6 +40,8 @@ class Deps:
     broker: object; kraken_close: Callable; now: Callable[[], int]
     model_v2: object = None
     engine: object = None
+    challengers: list = dataclasses.field(default_factory=list)
+    challenger_models: dict = dataclasses.field(default_factory=dict)
 
 def _skip(deps, mark_ts, ticker, reason, p_up=None, baseline=None):
     store.insert_prediction(deps.conn, mark_ts=mark_ts, ticker=ticker or "",
@@ -245,6 +247,90 @@ def _cleanup_window_end(deps: Deps, market: dict, now_ts: int) -> None:
         store.cancel_paper_order(conn, o["id"], now_ts)
     if remaining:
         log.info("window end: %d orders cancelled", len(remaining))
+
+def _run_challengers(deps, market, now_ts, *, window_end: bool) -> None:
+    """Additive, hardened challenger step. Computes shared features + one
+    prediction per distinct enabled model bundle, then drives each book. Never
+    raises; a per-book failure is isolated by a SAVEPOINT so siblings and the
+    incumbent are unaffected. All writes for the tick commit once at the end."""
+    from . import challengers as C
+    active = [c for c in deps.challengers if c.enabled]
+    if not active:
+        return
+    conn = deps.conn
+    cfg = deps.cfg
+    try:
+        if window_end:
+            prints = store.prints_since(conn, market["ticker"],
+                                        to_epoch(market["close_time"]) - cfg.horizon_minutes * 60)
+            for c in active:
+                book = C.ChallengerBook(conn, c.name)
+                conn.execute("SAVEPOINT chal")
+                try:
+                    C.cleanup_book_window_end(book, market=market, prints=list(prints), now_ts=now_ts)
+                    conn.execute("RELEASE chal")
+                except Exception:
+                    conn.execute("ROLLBACK TO chal"); conn.execute("RELEASE chal")
+                    log.exception("challenger cleanup failed: %s", c.name)
+            conn.commit()
+            return
+        # in-window: shared inputs computed ONCE
+        t0 = now_ts // 60 * 60
+        closes = store.recent_closes(conn, "coinbase", t0, 61)
+        if len(closes) < 61 or closes[-1][0] != t0:
+            t0 -= 60
+            closes = store.recent_closes(conn, "coinbase", t0, 61)
+            if len(closes) < 61 or closes[-1][0] != t0:
+                return
+        # Use the SAME quote the incumbent just fetched + inserted this tick --
+        # read it from the quotes table rather than calling kc.get_quote again
+        # (a second API call would re-fire the client's book_sink / health_hook,
+        # double-writing orderbook_snaps + api_health -- shared incumbent tables).
+        qrow = conn.execute(
+            "SELECT * FROM quotes WHERE ticker=? ORDER BY ts DESC LIMIT 1",
+            (market["ticker"],)).fetchone()
+        if qrow is None:
+            return
+        quote = store.Quote(qrow["ticker"], qrow["ts"], qrow["yes_bid"], qrow["yes_ask"],
+                            qrow["no_bid"], qrow["no_ask"], qrow["yes_bid_qty"], qrow["no_bid_qty"])
+        built = _v2_features(deps, market, t0, closes, quote)
+        if built is None:
+            return
+        f2, strike, hour = built
+        baseline = movestats.baseline_prob(deps.stats, hour)
+        typical = movestats.typical_move_bps(deps.stats, hour)
+        mark_ts = to_epoch(market["close_time"]) - cfg.horizon_minutes * 60
+        prints = list(store.prints_since(conn, market["ticker"], mark_ts))
+        # predict once per distinct bundle; a bundle whose model raises is
+        # skipped (its books don't trade this tick) without taking down siblings.
+        p_by_dir, ver_by_dir = {}, {}
+        for c in active:
+            if c.models_dir in p_by_dir:
+                continue
+            try:
+                m = deps.challenger_models[c.models_dir]
+                p_by_dir[c.models_dir] = m.predict_p_up(f2)
+                ver_by_dir[c.models_dir] = m.version
+            except Exception:
+                log.exception("challenger predict failed for bundle %s", c.models_dir)
+        for c in active:
+            if c.models_dir not in p_by_dir:
+                continue  # this bundle's prediction failed; skip its books
+            book = C.ChallengerBook(conn, c.name)
+            conn.execute("SAVEPOINT chal")
+            try:
+                C.run_maker_book(book, p_up=p_by_dir[c.models_dir], feats=f2,
+                    strike=strike, baseline=baseline, typical=typical,
+                    model_version=ver_by_dir[c.models_dir], cfg=c.cfg, market=market,
+                    mark_ts=mark_ts, t0=t0, quote=quote, prints=prints, now_ts=now_ts,
+                    killswitch_path=cfg.killswitch_path)
+                conn.execute("RELEASE chal")
+            except Exception:
+                conn.execute("ROLLBACK TO chal"); conn.execute("RELEASE chal")
+                log.exception("challenger tick failed: %s", c.name)
+        conn.commit()
+    except Exception:
+        log.exception("challenger step failed for %s", market.get("ticker"))
 
 def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
     """One maker-loop body: poll fills, apply risk halts, then (if still
@@ -564,11 +650,23 @@ def _reconcile_tick(deps: Deps) -> None:
     a bad pass here -- broker reconcile OR the live engine pass, or a single
     ticker within it -- never kills the 60s loop.
     """
+    # Memoized per ticker for this tick only -- settle_challenger_trades calls
+    # result_of once per OPEN challenger_trade row, so a ticker held by the
+    # incumbent plus N challengers previously fired a real /markets/{ticker}
+    # API call once for the incumbent's reconcile PLUS once per challenger
+    # trade on that ticker (double-counting api_health, adding live API load
+    # that scales with challenger count). The cache is local to this tick, so
+    # the next tick re-fetches -- correct, since settlement state changes
+    # over time.
+    _result_cache: dict = {}
     def result_of(ticker):
+        if ticker in _result_cache:
+            return _result_cache[ticker]
         try:
             result = deps.kc.get_market(ticker).get("result") or None
         except Exception:
             log.exception("reconcile fetch %s", ticker)
+            _result_cache[ticker] = None
             return None
         # Persist the observed settlement (previously fetched for trade
         # settling and dropped -- the live DB's kalshi_markets stayed
@@ -578,12 +676,20 @@ def _reconcile_tick(deps: Deps) -> None:
                 store.set_market_result(deps.conn, ticker, result)
             except Exception:
                 log.exception("persist result failed for %s", ticker)
+        _result_cache[ticker] = result
         return result
     try:
         for tid, pnl in deps.broker.reconcile(result_of):
             log.info("settled trade=%s pnl=%s¢", tid, pnl)
     except Exception:
         log.exception("reconcile error")
+
+    try:
+        from . import challengers as C
+        for model_id, tid, pnl in C.settle_challenger_trades(deps.conn, result_of):
+            log.info("settled challenger %s trade=%s pnl=%s¢", model_id, tid, pnl)
+    except Exception:
+        log.exception("challenger settlement failed")
 
     if deps.cfg.mode == "live" and deps.engine is not None:
         # Hourly balance snapshot (retention: was read once at startup and
@@ -645,11 +751,13 @@ def _quote_tick(deps: Deps, state: _QuoteLoopState, now_ts: int) -> None:
     if mark + cfg.quote_window_start_s <= now_ts <= mark + cfg.quote_window_end_s:
         if have_current_market:
             quote_iteration(deps, state.cached_market, now_ts)
+            _run_challengers(deps, state.cached_market, now_ts, window_end=False)
     elif now_ts > mark + cfg.quote_window_end_s and state.cached_market is not None:
         # FIX 3: minutes 13-15 (past quote_window_end_s, before the next
         # interval's mark) previously had no polling at all -- resting
         # orders from this interval were orphaned until daemon restart.
         _cleanup_window_end(deps, state.cached_market, now_ts)
+        _run_challengers(deps, state.cached_market, now_ts, window_end=True)
 
 async def _quote_loop(deps: Deps):
     cfg = deps.cfg
@@ -730,6 +838,16 @@ def run_daemon(cfg) -> None:
     m = model_mod.load(cfg.models_dir)
     stats = movestats.load_stats(f"{cfg.models_dir}/move_stats.json")
     model_v2 = model_mod.load(cfg.models_v2_dir) if cfg.execution == "maker" else None
+    from . import challengers as C
+    challenger_list = C.load_challengers("challengers.toml", cfg)
+    challenger_models: dict = {}
+    for c in challenger_list:
+        if c.models_dir not in challenger_models:
+            challenger_models[c.models_dir] = model_mod.load(c.models_dir)
+    if challenger_list:
+        C.register_challengers(conn, challenger_list)
+        log.info("challengers loaded: %d across %d model bundle(s)",
+                 len(challenger_list), len(challenger_models))
     engine = None
     if cfg.mode == "live":
         if not _live_gate_ok(cfg):  # survives python -O, unlike assert
@@ -766,7 +884,8 @@ def run_daemon(cfg) -> None:
     conn.commit()
     deps = Deps(conn=conn, cfg=cfg, kc=kc, model=m, stats=stats, broker=br,
                 kraken_close=lambda: prices.fetch_kraken_last_close(kraken_client),
-                now=lambda: int(time.time()), model_v2=model_v2, engine=engine)
+                now=lambda: int(time.time()), model_v2=model_v2, engine=engine,
+                challengers=challenger_list, challenger_models=challenger_models)
     log.info("btc-edge daemon starting: mode=%s model=%s", cfg.mode, m.version)
     # Snapshot the UI-editable knobs as loaded, so the Settings page can show
     # when the file has drifted from what the running daemon actually uses.

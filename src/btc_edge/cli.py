@@ -126,6 +126,18 @@ def main(argv=None):
     op.add_argument("--hours", type=int, default=168,
                     help="trailing window in hours (default: 168 = 7 days)")
     sub.add_parser("health")
+    lb = sub.add_parser("leaderboard")
+    lb.add_argument("--all", action="store_true", help="list every challenger flat")
+    lb.add_argument("--group", help="drill into one model_group")
+    lb.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    pr = sub.add_parser("promote")
+    pr.add_argument("name")
+    pr.add_argument("--force", action="store_true",
+                    help="promote even if the challenger has not cleared the gate bar")
+    cd = sub.add_parser("candidates")
+    cd.add_argument("stage", choices=["train", "eval", "register"])
+    cd.add_argument("--retrain", action="store_true",
+                    help="train stage: retrain candidates that already have artifacts")
     wp = sub.add_parser("web")
     wp.add_argument("--port", type=int, default=8080, help="port to listen on (default: 8080)")
     args = ap.parse_args(argv)
@@ -646,3 +658,52 @@ def main(argv=None):
                     print(f"today's {mode}-book P&L: error ({e})")
         finally:
             conn.close()
+    elif args.cmd == "leaderboard":
+        from . import leaderboard, store
+        cfg = load_config()
+        conn = store.connect(cfg.db_path)
+        data = leaderboard.build(conn)
+        if args.json:
+            print(json.dumps(data, default=str))
+        else:
+            print(leaderboard.render(data, show_all=args.all, group=args.group))
+    elif args.cmd == "promote":
+        from . import promote as promote_mod, store
+        cfg = load_config()
+        conn = store.connect(cfg.db_path)
+        print(promote_mod.promote(conn, args.name, force=args.force))
+    elif args.cmd == "candidates":
+        import time as time_mod
+        from . import candidates as cand_mod, movestats, store
+        cfg = load_config()
+        settings, cands = cand_mod.load_candidates("candidates.toml")
+        if args.stage == "train":
+            if not cands:
+                sys.exit("candidates.toml has no candidates")
+            conn = store.connect(cfg.db_path)
+            stats = movestats.load_stats("models/move_stats.json")
+            out = cand_mod.train_stage(conn, settings, cands,
+                                       now_ts=int(time_mod.time()), stats=stats,
+                                       retrain=args.retrain)
+            print(f"cutoff: {out['cutoff']}")
+            print(f"trained: {len(out['trained'])}  skipped: {len(out['skipped'])}")
+            for n in out["shrink_skipped"]:
+                print(f"  SHRINK SKIPPED (OOF too thin): {n}")
+        elif args.stage == "eval":
+            conn = store.connect(cfg.db_path)
+            stats = movestats.load_stats("models/move_stats.json")
+            results = cand_mod.eval_stage(conn, cfg, stats=stats)
+            print(cand_mod.render_eval(results))
+            n_pass = sum(1 for m in results["candidates"].values()
+                         if m.get("passes_bar"))
+            print(f"\n{n_pass} candidate(s) clear the bar. "
+                  f"Register with:  btc-edge candidates register")
+        else:  # register
+            results = cand_mod.read_results()
+            added = cand_mod.register_stage(results, cfg)
+            if not added:
+                print("no new survivors to register")
+            else:
+                for n in added:
+                    print(f"registered: {n}")
+                print("-> restart the daemon to start their books")

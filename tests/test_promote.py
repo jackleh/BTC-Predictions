@@ -1,13 +1,14 @@
 import dataclasses
 import os
+from pathlib import Path
 import pytest
 from btc_edge import store, promote
 from btc_edge import challengers as C
 from btc_edge.config import Config
 
-def _register(conn, name, knobs):
+def _register(conn, name, knobs, models_dir):
     cfg = dataclasses.replace(Config(), **knobs)
-    C.register_challengers(conn, [C.Challenger(name, "v2", "models/v2", cfg, True, knobs)])
+    C.register_challengers(conn, [C.Challenger(name, "v2", models_dir, cfg, True, knobs)])
 
 def _win(conn, name):  # make `name` clear the gate bar: many winning settled trades
     b = C.ChallengerBook(conn, name)
@@ -29,14 +30,16 @@ def _setup_fs(tmp_path):
 
 def test_refuses_below_bar(tmp_path):
     conn = store.connect(str(tmp_path / "t.db"))
-    _register(conn, "v2-weak", {"maker_margin_cents": 4.0})
+    _register(conn, "v2-weak", {"maker_margin_cents": 4.0}, str(tmp_path / "unused-src"))
     models_root, cfgp = _setup_fs(tmp_path)
     with pytest.raises(ValueError, match="bar"):
         promote.promote(conn, "v2-weak", config_path=cfgp, models_root=models_root)
 
 def test_promote_backs_up_copies_and_applies_whitelisted(tmp_path):
     conn = store.connect(str(tmp_path / "t.db"))
-    _register(conn, "v2-strong", {"maker_margin_cents": 4.0})
+    src = tmp_path / "win-src"; src.mkdir()
+    (src / "model.json").write_text('{"marker":"winner-bundle"}')
+    _register(conn, "v2-strong", {"maker_margin_cents": 4.0}, str(src))
     _win(conn, "v2-strong")
     models_root, cfgp = _setup_fs(tmp_path)
     report = promote.promote(conn, "v2-strong", config_path=cfgp, models_root=models_root,
@@ -46,6 +49,21 @@ def test_promote_backs_up_copies_and_applies_whitelisted(tmp_path):
     # whitelisted knob applied to config
     assert "maker_margin_cents = 4" in open(cfgp).read()
     assert "v2-strong" in report
+    # the winner's OWN bundle landed in the incumbent slot (not stale/real data)
+    assert '"marker":"winner-bundle"' in (Path(models_root) / "v2" / "model.json").read_text()
+
+def test_force_promotes_below_bar(tmp_path):
+    conn = store.connect(str(tmp_path / "t.db"))
+    src = tmp_path / "force-src"; src.mkdir()
+    (src / "model.json").write_text('{"marker":"force-bundle"}')
+    _register(conn, "v2-weak-force", {"maker_margin_cents": 4.0}, str(src))
+    models_root, cfgp = _setup_fs(tmp_path)
+    backups_root = str(tmp_path / "backups")
+    report = promote.promote(conn, "v2-weak-force", force=True, config_path=cfgp,
+                              models_root=models_root, backups_root=backups_root, now_ts=456)
+    assert report
+    assert os.path.isdir(os.path.join(backups_root, "promote-456"))
+    assert '"marker":"force-bundle"' in (Path(models_root) / "v2" / "model.json").read_text()
 
 def test_unknown_name_raises(tmp_path):
     conn = store.connect(str(tmp_path / "t.db"))

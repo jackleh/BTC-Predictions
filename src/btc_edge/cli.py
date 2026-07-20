@@ -126,6 +126,10 @@ def main(argv=None):
     op.add_argument("--hours", type=int, default=168,
                     help="trailing window in hours (default: 168 = 7 days)")
     sub.add_parser("health")
+    lb = sub.add_parser("leaderboard")
+    lb.add_argument("--all", action="store_true", help="list every challenger flat")
+    lb.add_argument("--group", help="drill into one model_group")
+    lb.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     wp = sub.add_parser("web")
     wp.add_argument("--port", type=int, default=8080, help="port to listen on (default: 8080)")
     args = ap.parse_args(argv)
@@ -646,3 +650,12 @@ def main(argv=None):
                     print(f"today's {mode}-book P&L: error ({e})")
         finally:
             conn.close()
+    elif args.cmd == "leaderboard":
+        from . import leaderboard, store
+        cfg = load_config()
+        conn = store.connect(cfg.db_path)
+        data = leaderboard.build(conn)
+        if args.json:
+            print(json.dumps(data, default=str))
+        else:
+            print(leaderboard.render(data, show_all=args.all, group=args.group))

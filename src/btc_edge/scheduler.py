@@ -301,14 +301,21 @@ def _run_challengers(deps, market, now_ts, *, window_end: bool) -> None:
         typical = movestats.typical_move_bps(deps.stats, hour)
         mark_ts = to_epoch(market["close_time"]) - cfg.horizon_minutes * 60
         prints = list(store.prints_since(conn, market["ticker"], mark_ts))
-        # predict once per distinct bundle
+        # predict once per distinct bundle; a bundle whose model raises is
+        # skipped (its books don't trade this tick) without taking down siblings.
         p_by_dir, ver_by_dir = {}, {}
         for c in active:
-            if c.models_dir not in p_by_dir:
+            if c.models_dir in p_by_dir:
+                continue
+            try:
                 m = deps.challenger_models[c.models_dir]
                 p_by_dir[c.models_dir] = m.predict_p_up(f2)
                 ver_by_dir[c.models_dir] = m.version
+            except Exception:
+                log.exception("challenger predict failed for bundle %s", c.models_dir)
         for c in active:
+            if c.models_dir not in p_by_dir:
+                continue  # this bundle's prediction failed; skip its books
             book = C.ChallengerBook(conn, c.name)
             conn.execute("SAVEPOINT chal")
             try:
@@ -643,11 +650,23 @@ def _reconcile_tick(deps: Deps) -> None:
     a bad pass here -- broker reconcile OR the live engine pass, or a single
     ticker within it -- never kills the 60s loop.
     """
+    # Memoized per ticker for this tick only -- settle_challenger_trades calls
+    # result_of once per OPEN challenger_trade row, so a ticker held by the
+    # incumbent plus N challengers previously fired a real /markets/{ticker}
+    # API call once for the incumbent's reconcile PLUS once per challenger
+    # trade on that ticker (double-counting api_health, adding live API load
+    # that scales with challenger count). The cache is local to this tick, so
+    # the next tick re-fetches -- correct, since settlement state changes
+    # over time.
+    _result_cache: dict = {}
     def result_of(ticker):
+        if ticker in _result_cache:
+            return _result_cache[ticker]
         try:
             result = deps.kc.get_market(ticker).get("result") or None
         except Exception:
             log.exception("reconcile fetch %s", ticker)
+            _result_cache[ticker] = None
             return None
         # Persist the observed settlement (previously fetched for trade
         # settling and dropped -- the live DB's kalshi_markets stayed
@@ -657,6 +676,7 @@ def _reconcile_tick(deps: Deps) -> None:
                 store.set_market_result(deps.conn, ticker, result)
             except Exception:
                 log.exception("persist result failed for %s", ticker)
+        _result_cache[ticker] = result
         return result
     try:
         for tid, pnl in deps.broker.reconcile(result_of):

@@ -193,6 +193,146 @@ class ChallengerBook:
             (self.model_id, ticker))
 
 
+import datetime as dt
+
+from . import fills, movestats, quoter, store
+from .decision import RiskState, decide
+from .fees import taker_fee_cents
+
+
+def challenger_risk_state(conn, model_id: str, day_start_ts: int,
+                          killswitch_path: str) -> RiskState:
+    """Money-book risk state for one challenger, scoped to challenger_trades by
+    model_id. Mirrors broker.risk_state_from_db (on-book, settled, >= day start)."""
+    row = conn.execute(
+        "SELECT COALESCE(SUM(pnl_cents),0) s FROM challenger_trades "
+        "WHERE model_id=? AND status='settled' AND on_book=1 AND ts>=?",
+        (model_id, day_start_ts)).fetchone()
+    daily = min(0, row["s"])
+    consec = 0
+    for t in conn.execute(
+            "SELECT pnl_cents FROM challenger_trades WHERE model_id=? AND status='settled' "
+            "AND on_book=1 AND ts>=? ORDER BY id DESC LIMIT 20", (model_id, day_start_ts)):
+        if t["pnl_cents"] < 0:
+            consec += 1
+        else:
+            break
+    return RiskState(daily_loss_cents=daily, consecutive_losses=consec,
+                     killswitch=os.path.exists(killswitch_path))
+
+
+def _utc_midnight(ts: int) -> int:
+    d = dt.datetime.fromtimestamp(ts, dt.UTC)
+    return int(dt.datetime(d.year, d.month, d.day, tzinfo=dt.UTC).timestamp())
+
+
+def _apply_book_fills(book: ChallengerBook, ticker: str, prints: list, now_ts: int) -> None:
+    open_orders = book.open_orders(ticker)
+    skip = set()
+    for order in open_orders:
+        if order["id"] in skip:
+            continue
+        resting = quoter.RestingOrder(order["id"], order["ticker"], order["side"],
+                                      order["price_cents"], order["contracts"])
+        newly = fills.print_fill(resting, [p for p in prints if p["ts"] > order["placed_ts"]],
+                                 order["filled_contracts"])
+        if newly > 0:
+            book.record_fill(order, newly, now_ts, on_book=order["on_book"])
+            for sib in open_orders:
+                if sib["side"] != order["side"] and sib["id"] not in skip:
+                    book.cancel_order(sib["id"], now_ts)
+                    skip.add(sib["id"])
+
+
+def run_maker_book(book: ChallengerBook, *, p_up, feats, strike, baseline, typical,
+                   model_version, cfg, market, mark_ts, t0, quote, prints, now_ts,
+                   killswitch_path) -> None:
+    """One challenger maker tick. Mirrors quote_iteration's PAPER branch against
+    this book's challenger_* tables. Records a prediction row only on a decision
+    event or the first evaluation of the mark (no per-tick heartbeat)."""
+    ticker = market["ticker"]
+    features_json = json.dumps(feats)
+
+    def record_view(reason: str, decided: str = "skip") -> int:
+        return book.insert_prediction(mark_ts=t0, ticker=ticker, p_up=p_up,
+            baseline_p=baseline, strike=strike, typical_move_bps=typical,
+            features_json=features_json, model_version=model_version,
+            decided=decided, reason=reason)
+
+    # 1. fills from shared prints
+    _apply_book_fills(book, ticker, prints, now_ts)
+
+    # 2. risk / halts
+    risk = challenger_risk_state(book.conn, book.model_id, _utc_midnight(now_ts),
+                                 killswitch_path)
+    money_halted = (risk.daily_loss_cents <= -cfg.max_daily_loss_cents
+                    or risk.consecutive_losses >= cfg.max_consecutive_losses)
+    if risk.killswitch:
+        for o in book.open_orders(ticker):
+            book.cancel_order(o["id"], now_ts)
+        return
+    if money_halted:
+        book.mark_off_book(ticker)
+    on_book = 0 if money_halted else 1
+
+    # 3. one calibration sample per interval per book (before any early return)
+    first_eval = not book.has_prediction_for_mark(t0)
+
+    # 4. position gate
+    if book.has_position(ticker):
+        for o in book.open_orders(ticker):
+            book.cancel_order(o["id"], now_ts)
+        record_view("position_held")
+        return
+
+    # 5. quote-start gate
+    if (t0 - mark_ts) // 60 < cfg.quote_start_minute:
+        if first_eval:
+            record_view("pre_quote_start")
+        return
+
+    # 6. taker fallback (paper parity): a taker-worthy edge takes at the quote
+    d = decide(p_up, quote, cfg, RiskState() if money_halted else risk)
+    if d.action != "skip":
+        pid = record_view("taker_fallback", decided=d.action)
+        side = "yes" if d.action == "buy_yes" else "no"
+        fee = taker_fee_cents(d.contracts, d.price_cents)
+        book.insert_trade(prediction_id=pid, ticker=ticker, side=side,
+            contracts=d.contracts, price_cents=d.price_cents, fee_cents=fee,
+            ts=now_ts, on_book=on_book)
+        for o in book.open_orders(ticker):
+            book.cancel_order(o["id"], now_ts)
+        return
+
+    # 7. maker: diff desired resting orders against this book's open orders
+    open_orders = [quoter.RestingOrder(o["id"], o["ticker"], o["side"],
+                                       o["price_cents"], o["contracts"])
+                   for o in book.open_orders(ticker)]
+    acts = quoter.desired_orders(p_up, quote, open_orders, False, cfg)
+    placed = False
+    for act in acts:
+        if act.op == "cancel":
+            book.cancel_order(act.order_id, now_ts)
+        elif act.op == "place":
+            placed = True
+            pid = record_view("", decided=f"rest_{act.side}")
+            book.insert_order(prediction_id=pid, ticker=ticker, side=act.side,
+                price_cents=act.price_cents, contracts=act.contracts,
+                placed_ts=now_ts, on_book=on_book)
+    if not placed and first_eval:
+        record_view("eval")
+
+
+def cleanup_book_window_end(book: ChallengerBook, *, market, prints, now_ts) -> None:
+    """End-of-window: one last fill-sim, then cancel every still-open order."""
+    ticker = market["ticker"]
+    if not book.open_orders(ticker):
+        return
+    _apply_book_fills(book, ticker, prints, now_ts)
+    for o in book.open_orders(ticker):
+        book.cancel_order(o["id"], now_ts)
+
+
 def register_challengers(conn, challengers: list) -> None:
     now = int(time.time())
     for c in challengers:

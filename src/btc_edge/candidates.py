@@ -109,3 +109,75 @@ def load_candidates(path: str) -> tuple[dict, list[Candidate]]:
             raise ValueError(f"candidates.toml: duplicate candidate name {c.name!r}")
         seen.add(c.name)
     return settings, out
+
+
+from . import model as model_mod
+from . import shrink as shrink_mod
+
+BATCH_FILE = "batch.json"
+RESULTS_FILE = "results.json"
+
+
+def _refuse_holdout(path: str) -> None:
+    holdout = os.path.abspath("models/holdout")
+    p = os.path.abspath(path)
+    if p == holdout or p.startswith(holdout + os.sep):
+        raise ValueError(
+            "refusing to write into models/holdout (pinned evaluation artifacts)")
+
+
+def _default_dataset(conn, stats, cutoff):
+    return dataset_v2.build_v2(conn, stats, max_close_ts=int(cutoff))
+
+
+def _fit_candidate_shrink(X_full, y, oof: dict, cutoff: int, out_dir: str) -> bool:
+    """Fit deviation shrinkage from the candidate's own OOF predictions
+    (train-shrunk recipe). Returns False (fit skipped) when OOF is too thin --
+    the model itself remains valid, just unshrunk."""
+    idx = oof.get("idx")
+    if idx is None or len(idx) < 1000:
+        return False
+    mid_col = dataset_v2.V2_FEATURE_NAMES.index("market_mid")
+    mid = X_full[idx, mid_col]
+    d = oof["p_cal"] - mid
+    resid = y[idx] - mid
+    art = shrink_mod.fit_deviation_map(d, resid, n_oof=len(d), pin_ts=int(cutoff))
+    shrink_mod.save_map(art, out_dir)
+    return True
+
+
+def train_stage(conn, settings: dict, cands: list, *, now_ts: int, stats=None,
+                candidates_root: str = "models/candidates",
+                dataset_fn=None, train_fn=None, retrain: bool = False) -> dict:
+    """Train every candidate to the SHARED cutoff = now - eval_days. The full
+    V2 dataset is built once and column-subset per candidate; batch.json
+    records the cutoff so eval replays the exact same window later."""
+    _refuse_holdout(candidates_root)
+    cutoff = int(now_ts - settings["eval_days"] * 86400)
+    os.makedirs(candidates_root, exist_ok=True)
+    with open(os.path.join(candidates_root, BATCH_FILE), "w") as f:
+        json.dump({"cutoff": cutoff, "eval_days": settings["eval_days"],
+                   "candidates": [c.name for c in cands],
+                   "created_ts": int(now_ts)}, f)
+    X, y, ts, _meta = (dataset_fn or _default_dataset)(conn, stats, cutoff)
+    train = train_fn or model_mod.train
+    out = {"cutoff": cutoff, "trained": [], "skipped": [], "shrink_skipped": []}
+    for c in cands:
+        out_dir = os.path.join(candidates_root, c.name)
+        _refuse_holdout(out_dir)
+        if os.path.exists(os.path.join(out_dir, "model.json")) and not retrain:
+            out["skipped"].append(c.name)
+            continue
+        if retrain and not c.shrink:
+            leftover = os.path.join(out_dir, "shrink.json")
+            if os.path.exists(leftover):
+                os.unlink(leftover)
+        names = FEATURE_PRESETS[c.features]
+        idx = [dataset_v2.V2_FEATURE_NAMES.index(n) for n in names]
+        oof: dict | None = {} if c.shrink else None
+        train(X[:, idx], y, ts, out_dir, feature_names=names,
+              train_days=c.train_days, oof_out=oof, params=c.params)
+        if c.shrink and not _fit_candidate_shrink(X, y, oof, cutoff, out_dir):
+            out["shrink_skipped"].append(c.name)
+        out["trained"].append(c.name)
+    return out

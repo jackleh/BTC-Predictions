@@ -1,15 +1,12 @@
-# candidates.toml -- Spec 2 starter batch: 8 hyperparam/window variants of the
-# V2 feature set plus one prices-only feature-subset variant. Train them with
-# `btc-edge candidates train`, bar them with `candidates eval` (head-to-head
-# vs the incumbent on the identical OOS window), enter survivors into the live
-# competition with `candidates register`.
+# candidates.toml -- batch 2 (2026-07-21): test whether tuned base models PLUS
+# the incumbent's own deviation-shrinkage can beat it. Batch 1 (no shrink)
+# lost head-to-head across the board while trading ~2x as often -- the
+# shrinkage filter looks like the incumbent's real edge. Short train windows +
+# 7d validation folds so shrink gets >=2 OOF folds on this series' ~8-week
+# history (td=45+ yields too few folds; val_days=30 yields none).
 [candidates]
 eval_days = 21
 
 [[grid]]
 name_prefix = "cand"
-axes = { max_depth = [3, 7], learning_rate = [0.03, 0.1], train_days = [180, 540] }
-
-[[candidate]]
-name = "cand-prices"
-features = "prices"
+axes = { max_depth = [3, 7], learning_rate = [0.03, 0.1], train_days = [21, 30], val_days = [7], shrink = [true] }

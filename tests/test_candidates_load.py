@@ -127,3 +127,29 @@ def test_presets_are_v2_subsets():
     from btc_edge.dataset_v2 import V2_FEATURE_NAMES
     for name, cols in CD.FEATURE_PRESETS.items():
         assert set(cols) <= set(V2_FEATURE_NAMES), name
+
+def test_val_days_axis_and_default(tmp_path):
+    path = _write(tmp_path, '''
+[[grid]]
+name_prefix = "cand"
+axes = { max_depth = [3], val_days = [7, 14] }
+
+[[candidate]]
+name = "cand-plain"
+''')
+    _, cands = CD.load_candidates(path)
+    names = {c.name for c in cands}
+    assert "cand-md3-vd7" in names and "cand-md3-vd14" in names
+    c7 = next(c for c in cands if c.name == "cand-md3-vd7")
+    assert c7.val_days == 7
+    plain = next(c for c in cands if c.name == "cand-plain")
+    assert plain.val_days == 30          # default matches model.train's
+
+def test_nonpositive_val_days_raises(tmp_path):
+    path = _write(tmp_path, '''
+[[candidate]]
+name = "bad"
+val_days = 0
+''')
+    with pytest.raises(ValueError, match="val_days"):
+        CD.load_candidates(path)

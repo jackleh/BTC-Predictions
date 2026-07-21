@@ -17,10 +17,11 @@ from . import features as features_mod
 _SLUG = re.compile(r"^[a-zA-Z0-9.-]+$")
 HYPERPARAM_KEYS = {"n_estimators", "max_depth", "learning_rate",
                    "subsample", "colsample_bytree"}
-_NON_PARAM_KEYS = {"name", "name_prefix", "axes", "train_days", "features", "shrink"}
+_NON_PARAM_KEYS = {"name", "name_prefix", "axes", "train_days", "val_days",
+                   "features", "shrink"}
 _ABBREV = {"max_depth": "md", "learning_rate": "lr", "n_estimators": "ne",
            "subsample": "ss", "colsample_bytree": "cb", "train_days": "td",
-           "features": "f", "shrink": "sh"}
+           "val_days": "vd", "features": "f", "shrink": "sh"}
 FEATURE_PRESETS = {
     "v2": list(dataset_v2.V2_FEATURE_NAMES),
     "prices": list(features_mod.FEATURE_NAMES),
@@ -34,6 +35,11 @@ class Candidate:
     train_days: int
     features: str
     shrink: bool
+    # Walk-forward validation-window length passed to model.train. Exposed
+    # because shrink fitting needs >=2 folds' OOF rows: on this series' short
+    # history the default 30d window can't produce them (train-shrunk's recipe
+    # uses 7d for the same reason).
+    val_days: int = 30
 
 
 def _fmt(v) -> str:
@@ -44,9 +50,9 @@ def _fmt(v) -> str:
     return str(v)
 
 
-def _split_keys(flat: dict) -> tuple[dict, int, str, bool]:
-    """Split a flat candidate key set into (hyperparams, train_days, features,
-    shrink), validating every key and value."""
+def _split_keys(flat: dict) -> tuple[dict, int, int, str, bool]:
+    """Split a flat candidate key set into (hyperparams, train_days, val_days,
+    features, shrink), validating every key and value."""
     params = {}
     for k, v in flat.items():
         if k in _NON_PARAM_KEYS:
@@ -63,7 +69,10 @@ def _split_keys(flat: dict) -> tuple[dict, int, str, bool]:
     if shrink and "market_mid" not in FEATURE_PRESETS[features]:
         raise ValueError(f"candidates.toml: shrink=true requires a preset with "
                          f"market_mid (preset {features!r} lacks it)")
-    return params, int(flat.get("train_days", 540)), features, shrink
+    val_days = int(flat.get("val_days", 30))
+    if val_days <= 0:
+        raise ValueError("candidates.toml: val_days must be positive")
+    return params, int(flat.get("train_days", 540)), val_days, features, shrink
 
 
 def _expand_grid(block: dict) -> list[Candidate]:
@@ -79,9 +88,10 @@ def _expand_grid(block: dict) -> list[Candidate]:
     for combo in itertools.product(*(axes[k] for k in keys)):
         flat = dict(zip(keys, combo))
         suffix = "-".join(f"{_ABBREV.get(k, k)}{_fmt(v)}" for k, v in flat.items())
-        params, train_days, features, shrink = _split_keys(flat)
+        params, train_days, val_days, features, shrink = _split_keys(flat)
         out.append(Candidate(name=f"{prefix}-{suffix}", params=params,
-                             train_days=train_days, features=features, shrink=shrink))
+                             train_days=train_days, val_days=val_days,
+                             features=features, shrink=shrink))
     return out
 
 
@@ -97,9 +107,10 @@ def load_candidates(path: str) -> tuple[dict, list[Candidate]]:
     for block in raw.get("grid", []):
         out.extend(_expand_grid(block))
     for block in raw.get("candidate", []):
-        params, train_days, features, shrink = _split_keys(block)
+        params, train_days, val_days, features, shrink = _split_keys(block)
         out.append(Candidate(name=block["name"], params=params,
-                             train_days=train_days, features=features, shrink=shrink))
+                             train_days=train_days, val_days=val_days,
+                             features=features, shrink=shrink))
     seen = set()
     for c in out:
         if not _SLUG.match(c.name):
@@ -188,7 +199,8 @@ def train_stage(conn, settings: dict, cands: list, *, now_ts: int, stats=None,
         idx = [dataset_v2.V2_FEATURE_NAMES.index(n) for n in names]
         oof: dict | None = {} if c.shrink else None
         train(X[:, idx], y, ts, out_dir, feature_names=names,
-              train_days=c.train_days, oof_out=oof, params=c.params)
+              train_days=c.train_days, val_days=c.val_days,
+              oof_out=oof, params=c.params)
         if c.shrink and not _fit_candidate_shrink(X, y, oof, cutoff, out_dir):
             out["shrink_skipped"].append(c.name)
         out["trained"].append(c.name)

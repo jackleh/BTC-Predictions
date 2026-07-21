@@ -26,8 +26,8 @@ def _spy_train(record):
         with open(os.path.join(out_dir, "model.json"), "w") as f:
             f.write("{}")
         record.append({"out_dir": out_dir, "feature_names": list(feature_names),
-                       "train_days": train_days, "params": dict(params or {}),
-                       "n_cols": X.shape[1]})
+                       "train_days": train_days, "val_days": val_days,
+                       "params": dict(params or {}), "n_cols": X.shape[1]})
         if oof_out is not None:
             oof_out["idx"] = np.array([], dtype=int)
             oof_out["p_cal"] = np.array([])
@@ -144,3 +144,11 @@ def test_real_train_integration(tmp_path):
     assert m.feature_names == V2_FEATURE_NAMES
     p = m.predict_p_up({k: 0.0 for k in V2_FEATURE_NAMES})
     assert 0.0 < p < 1.0
+
+def test_val_days_reaches_train(tmp_path):
+    ds, _, _ = _fake_dataset()
+    rec = []
+    CD.train_stage(None, SETTINGS, [_cand("a", val_days=7)], now_ts=NOW,
+                   candidates_root=str(tmp_path / "c"),
+                   dataset_fn=ds, train_fn=_spy_train(rec))
+    assert rec[0]["val_days"] == 7

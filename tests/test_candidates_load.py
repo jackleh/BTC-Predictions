@@ -153,3 +153,43 @@ val_days = 0
 ''')
     with pytest.raises(ValueError, match="val_days"):
         CD.load_candidates(path)
+
+def test_shrink_scale_axis(tmp_path):
+    path = _write(tmp_path, '''
+[[grid]]
+name_prefix = "cand"
+axes = { max_depth = [3], shrink = [true], shrink_scale = [0.5, 0.75] }
+''')
+    _, cands = CD.load_candidates(path)
+    names = {c.name for c in cands}
+    assert "cand-md3-shT-sc0.5" in names and "cand-md3-shT-sc0.75" in names
+    c = next(c for c in cands if c.name == "cand-md3-shT-sc0.75")
+    assert c.shrink_scale == 0.75 and c.shrink is True
+
+def test_shrink_scale_default_is_one(tmp_path):
+    path = _write(tmp_path, '''
+[[candidate]]
+name = "plain"
+shrink = true
+''')
+    _, cands = CD.load_candidates(path)
+    assert cands[0].shrink_scale == 1.0
+
+def test_shrink_scale_without_shrink_raises(tmp_path):
+    path = _write(tmp_path, '''
+[[candidate]]
+name = "bad"
+shrink_scale = 0.75
+''')
+    with pytest.raises(ValueError, match="shrink_scale"):
+        CD.load_candidates(path)
+
+def test_nonpositive_shrink_scale_raises(tmp_path):
+    path = _write(tmp_path, '''
+[[candidate]]
+name = "bad"
+shrink = true
+shrink_scale = 0.0
+''')
+    with pytest.raises(ValueError, match="shrink_scale"):
+        CD.load_candidates(path)

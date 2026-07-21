@@ -152,3 +152,32 @@ def test_val_days_reaches_train(tmp_path):
                    candidates_root=str(tmp_path / "c"),
                    dataset_fn=ds, train_fn=_spy_train(rec))
     assert rec[0]["val_days"] == 7
+
+def test_shrink_scale_written_into_artifact(tmp_path):
+    # Same sufficient-OOF setup as test_shrink_fits_when_oof_sufficient, but
+    # with a 0.75 scale -- the saved shrink.json must carry it so apply_map
+    # (and thus replay + the live harness) applies the scaled deviation.
+    import json as json_mod
+    import os
+    n = 1500
+    rng = np.random.default_rng(3)
+    X = rng.uniform(0.2, 0.8, size=(n, len(V2_FEATURE_NAMES)))
+    y = rng.integers(0, 2, size=n)
+    ts = np.arange(n) * 3600
+    def ds(conn, stats, cutoff):
+        return X, y, ts, []
+    def train_fn(Xc, yc, tsc, out_dir, feature_names=None, train_days=540,
+                 val_days=30, oof_out=None, params=None):
+        os.makedirs(out_dir, exist_ok=True)
+        with open(os.path.join(out_dir, "model.json"), "w") as f:
+            f.write("{}")
+        oof_out["idx"] = np.arange(n)
+        oof_out["p_cal"] = np.clip(rng.uniform(0.2, 0.8, size=n), 0.01, 0.99)
+        return "vtest"
+    out = CD.train_stage(None, SETTINGS,
+                         [_cand("a", shrink=True, shrink_scale=0.75)], now_ts=NOW,
+                         candidates_root=str(tmp_path / "c"),
+                         dataset_fn=ds, train_fn=train_fn)
+    assert out["shrink_skipped"] == []
+    art = json_mod.load(open(tmp_path / "c" / "a" / "shrink.json"))
+    assert art["scale"] == 0.75

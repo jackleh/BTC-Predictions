@@ -18,10 +18,11 @@ _SLUG = re.compile(r"^[a-zA-Z0-9.-]+$")
 HYPERPARAM_KEYS = {"n_estimators", "max_depth", "learning_rate",
                    "subsample", "colsample_bytree"}
 _NON_PARAM_KEYS = {"name", "name_prefix", "axes", "train_days", "val_days",
-                   "features", "shrink"}
+                   "features", "shrink", "shrink_scale"}
 _ABBREV = {"max_depth": "md", "learning_rate": "lr", "n_estimators": "ne",
            "subsample": "ss", "colsample_bytree": "cb", "train_days": "td",
-           "val_days": "vd", "features": "f", "shrink": "sh"}
+           "val_days": "vd", "features": "f", "shrink": "sh",
+           "shrink_scale": "sc"}
 FEATURE_PRESETS = {
     "v2": list(dataset_v2.V2_FEATURE_NAMES),
     "prices": list(features_mod.FEATURE_NAMES),
@@ -40,6 +41,11 @@ class Candidate:
     # history the default 30d window can't produce them (train-shrunk's recipe
     # uses 7d for the same reason).
     val_days: int = 30
+    # Deviation-scale ("shrink strength") stored in the fitted map's `scale`
+    # key -- apply_map multiplies the deviation by it everywhere (replay AND
+    # the live harness). The incumbent's own 0.75 came from the edge-lab
+    # sweep of exactly this dial. 1.0 = the raw fit.
+    shrink_scale: float = 1.0
 
 
 def _fmt(v) -> str:
@@ -72,7 +78,13 @@ def _split_keys(flat: dict) -> tuple[dict, int, int, str, bool]:
     val_days = int(flat.get("val_days", 30))
     if val_days <= 0:
         raise ValueError("candidates.toml: val_days must be positive")
-    return params, int(flat.get("train_days", 540)), val_days, features, shrink
+    shrink_scale = float(flat.get("shrink_scale", 1.0))
+    if shrink_scale <= 0:
+        raise ValueError("candidates.toml: shrink_scale must be positive")
+    if shrink_scale != 1.0 and not shrink:
+        raise ValueError("candidates.toml: shrink_scale requires shrink = true")
+    return (params, int(flat.get("train_days", 540)), val_days, features,
+            shrink, shrink_scale)
 
 
 def _expand_grid(block: dict) -> list[Candidate]:
@@ -88,10 +100,11 @@ def _expand_grid(block: dict) -> list[Candidate]:
     for combo in itertools.product(*(axes[k] for k in keys)):
         flat = dict(zip(keys, combo))
         suffix = "-".join(f"{_ABBREV.get(k, k)}{_fmt(v)}" for k, v in flat.items())
-        params, train_days, val_days, features, shrink = _split_keys(flat)
+        params, train_days, val_days, features, shrink, shrink_scale = _split_keys(flat)
         out.append(Candidate(name=f"{prefix}-{suffix}", params=params,
                              train_days=train_days, val_days=val_days,
-                             features=features, shrink=shrink))
+                             features=features, shrink=shrink,
+                             shrink_scale=shrink_scale))
     return out
 
 
@@ -107,10 +120,11 @@ def load_candidates(path: str) -> tuple[dict, list[Candidate]]:
     for block in raw.get("grid", []):
         out.extend(_expand_grid(block))
     for block in raw.get("candidate", []):
-        params, train_days, val_days, features, shrink = _split_keys(block)
+        params, train_days, val_days, features, shrink, shrink_scale = _split_keys(block)
         out.append(Candidate(name=block["name"], params=params,
                              train_days=train_days, val_days=val_days,
-                             features=features, shrink=shrink))
+                             features=features, shrink=shrink,
+                             shrink_scale=shrink_scale))
     seen = set()
     for c in out:
         if not _SLUG.match(c.name):
@@ -141,9 +155,12 @@ def _default_dataset(conn, stats, cutoff):
     return dataset_v2.build_v2(conn, stats, max_close_ts=int(cutoff))
 
 
-def _fit_candidate_shrink(X_full, y, oof: dict, cutoff: int, out_dir: str) -> bool:
+def _fit_candidate_shrink(X_full, y, oof: dict, cutoff: int, out_dir: str,
+                          scale: float = 1.0) -> bool:
     """Fit deviation shrinkage from the candidate's own OOF predictions
-    (train-shrunk recipe). Returns False (fit skipped) when OOF is too thin --
+    (train-shrunk recipe). `scale` is stored in the artifact's `scale` key,
+    which apply_map multiplies into the deviation everywhere (replay and the
+    live harness alike). Returns False (fit skipped) when OOF is too thin --
     the model itself remains valid, just unshrunk."""
     idx = oof.get("idx")
     if idx is None or len(idx) < 1000:
@@ -153,6 +170,7 @@ def _fit_candidate_shrink(X_full, y, oof: dict, cutoff: int, out_dir: str) -> bo
     d = oof["p_cal"] - mid
     resid = y[idx] - mid
     art = shrink_mod.fit_deviation_map(d, resid, n_oof=len(d), pin_ts=int(cutoff))
+    art["scale"] = float(scale)
     shrink_mod.save_map(art, out_dir)
     return True
 
@@ -201,7 +219,8 @@ def train_stage(conn, settings: dict, cands: list, *, now_ts: int, stats=None,
         train(X[:, idx], y, ts, out_dir, feature_names=names,
               train_days=c.train_days, val_days=c.val_days,
               oof_out=oof, params=c.params)
-        if c.shrink and not _fit_candidate_shrink(X, y, oof, cutoff, out_dir):
+        if c.shrink and not _fit_candidate_shrink(X, y, oof, cutoff, out_dir,
+                                                  scale=c.shrink_scale):
             out["shrink_skipped"].append(c.name)
         out["trained"].append(c.name)
     return out

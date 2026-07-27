@@ -1,12 +1,19 @@
-# candidates.toml -- batch 3 (2026-07-21): shrink-SCALE sweep over the
-# strongest batch-2 base configs. Batch 2 (raw scale-1.0 shrink) narrowed the
-# gap to the incumbent (-$542, best cand-md3-lr0.03-td21 +$2621 vs +$3164) but
-# 0/8 passed. The incumbent's own deviation scale is 0.75 (edge-lab sweep,
-# 2026-07-16) -- the one axis batch 2 couldn't express. Scale 1.0 controls =
-# batch 2's results (same seeds; no need to retrain them).
+# candidates.toml -- batch 4 (2026-07-27): recency-only isolation. Batches 1-3
+# swept hyperparameters (max_depth, learning_rate, train_days, shrink_scale)
+# together with a fresher cutoff every time, so no run ever isolated "same
+# recipe, just newer data" as its own variable. This batch holds the
+# incumbent's exact known recipe fixed -- train_days=30, val_days=7, shrink,
+# shrink_scale=0.75, default XGBoost hyperparams (max_depth=5, lr=0.05,
+# n_estimators=300, subsample/colsample=0.8, per model.py's _PARAMS) -- and
+# changes only the training cutoff, which train_stage always sets to
+# now - eval_days. The question: does moving train_end forward alone (no
+# other changes) close any of the Brier gap, or is recency not the driver?
 [candidates]
 eval_days = 21
 
-[[grid]]
-name_prefix = "cand"
-axes = { max_depth = [3, 7], learning_rate = [0.03], train_days = [21, 30], val_days = [7], shrink = [true], shrink_scale = [0.5, 0.75] }
+[[candidate]]
+name = "cand-recency-only"
+train_days = 30
+val_days = 7
+shrink = true
+shrink_scale = 0.75

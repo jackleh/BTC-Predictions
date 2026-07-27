@@ -9,7 +9,7 @@ from typing import Callable
 from . import broker as broker_mod
 from . import config as config_mod
 from . import decision as decision_mod
-from . import features, fills, kalshi, movestats, notify, ops, quoter, store
+from . import features, fills, kalshi, movestats, notify, ops, quoter, store, toxicity
 from . import flow as flow_mod
 from .backfill import to_epoch
 from .live_engine import LiveOrderEngine
@@ -313,6 +313,14 @@ def _run_challengers(deps, market, now_ts, *, window_end: bool) -> None:
                 ver_by_dir[c.models_dir] = m.version
             except Exception:
                 log.exception("challenger predict failed for bundle %s", c.models_dir)
+        # Toxicity signal: one shared lookup per market tick, computed only
+        # when some active book has a pull knob enabled (default-off books
+        # cost nothing; toxic_sides() is a no-op for them regardless).
+        tox_raw = None
+        if any(c.cfg.toxicity_pull_drift > 0 or c.cfg.toxicity_pull_mom_bps > 0
+               for c in active):
+            tox_raw = toxicity.raw_signals(conn, market["ticker"], now_ts,
+                                           f2["market_mid"], f2["ret_1m"])
         for c in active:
             if c.models_dir not in p_by_dir:
                 continue  # this bundle's prediction failed; skip its books
@@ -323,7 +331,7 @@ def _run_challengers(deps, market, now_ts, *, window_end: bool) -> None:
                     strike=strike, baseline=baseline, typical=typical,
                     model_version=ver_by_dir[c.models_dir], cfg=c.cfg, market=market,
                     mark_ts=mark_ts, t0=t0, quote=quote, prints=prints, now_ts=now_ts,
-                    killswitch_path=cfg.killswitch_path)
+                    killswitch_path=cfg.killswitch_path, tox_raw=tox_raw)
                 conn.execute("RELEASE chal")
             except Exception:
                 conn.execute("ROLLBACK TO chal"); conn.execute("RELEASE chal")

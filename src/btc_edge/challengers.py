@@ -196,7 +196,7 @@ class ChallengerBook:
 
 import datetime as dt
 
-from . import fills, movestats, quoter, store
+from . import fills, movestats, quoter, store, toxicity
 from .decision import RiskState, decide
 from .fees import taker_fee_cents
 
@@ -247,7 +247,7 @@ def _apply_book_fills(book: ChallengerBook, ticker: str, prints: list, now_ts: i
 
 def run_maker_book(book: ChallengerBook, *, p_up, feats, strike, baseline, typical,
                    model_version, cfg, market, mark_ts, t0, quote, prints, now_ts,
-                   killswitch_path) -> None:
+                   killswitch_path, tox_raw=None) -> None:
     """One challenger maker tick. Mirrors quote_iteration's PAPER branch against
     this book's challenger_* tables. Records a prediction row only on a decision
     event or the first evaluation of the mark (no per-tick heartbeat)."""
@@ -310,6 +310,8 @@ def run_maker_book(book: ChallengerBook, *, p_up, feats, strike, baseline, typic
                                        o["price_cents"], o["contracts"])
                    for o in book.open_orders(ticker)]
     acts = quoter.desired_orders(p_up, quote, open_orders, False, cfg)
+    acts, tox_suppressed, tox_cancelled = toxicity.filter_acts(
+        acts, open_orders, toxicity.toxic_sides(tox_raw, cfg))
     placed = False
     for act in acts:
         if act.op == "cancel":
@@ -320,8 +322,11 @@ def run_maker_book(book: ChallengerBook, *, p_up, feats, strike, baseline, typic
             book.insert_order(prediction_id=pid, ticker=ticker, side=act.side,
                 price_cents=act.price_cents, contracts=act.contracts,
                 placed_ts=now_ts, on_book=on_book)
-    if not placed and first_eval:
-        record_view("eval")
+    if not placed:
+        if tox_cancelled or (tox_suppressed and first_eval):
+            record_view("toxicity_pull")  # decision event, not a heartbeat
+        elif first_eval:
+            record_view("eval")
 
 
 def cleanup_book_window_end(book: ChallengerBook, *, market, prints, now_ts) -> None:

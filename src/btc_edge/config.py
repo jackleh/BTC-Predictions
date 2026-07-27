@@ -12,6 +12,11 @@ class Config:
     min_ev_cents: float = 2.0
     kelly_sizing: bool = True
     kelly_fraction: float = 0.25
+    # Toxicity pull (spec 2026-07-27): cancel/suppress a resting maker side
+    # when its signed pre-fill signal is worse than -threshold. 0 = disabled
+    # (byte-identical quoting). Signals defined in toxicity.py.
+    toxicity_pull_drift: float = 0.0
+    toxicity_pull_mom_bps: float = 0.0
     flat_contracts: int = 10
     max_contracts: int = 100
     max_bankroll_pct: float = 0.05
@@ -93,6 +98,8 @@ UI_EDITABLE: dict[str, type] = {
     "max_consecutive_losses": int,
     "maker_margin_cents": float,
     "min_ev_cents": float,
+    "toxicity_pull_drift": float,
+    "toxicity_pull_mom_bps": float,
     "track_b_start_ts": int,
 }
 

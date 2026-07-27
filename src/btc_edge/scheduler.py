@@ -568,6 +568,13 @@ def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
         use_cap = use_engine and cfg.maker_depth_cap_fraction > 0
         acts = quoter.desired_orders(p_hat, quote, open_orders, False, cfg,
                                      size_cap_fn=_depth_cap if use_cap else None)
+        # Toxicity pull (default-off knobs -> tox_raw stays None -> no-op).
+        inc_tox_raw = None
+        if cfg.toxicity_pull_drift > 0 or cfg.toxicity_pull_mom_bps > 0:
+            inc_tox_raw = toxicity.raw_signals(conn, ticker, now_ts,
+                                               f2["market_mid"], f2["ret_1m"])
+        acts, tox_suppressed, tox_cancelled = toxicity.filter_acts(
+            acts, open_orders, toxicity.toxic_sides(inc_tox_raw, cfg))
 
         if use_engine:
             placed = any(a.op == "place" for a in acts)
@@ -584,7 +591,9 @@ def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
                                  for a in acts if a.op == "place")
                 notify.notify(f"[{cfg.env}/live] order placed", f"{ticker}: {desc}")
             else:
-                record_view("resting" if deps.engine.open_as_resting(ticker) else "no_edge")
+                record_view("toxicity_pull" if (tox_cancelled or tox_suppressed)
+                            else ("resting" if deps.engine.open_as_resting(ticker)
+                                  else "no_edge"))
         else:
             placed = False
             for act in acts:
@@ -602,8 +611,10 @@ def quote_iteration(deps: Deps, market: dict, now_ts: int) -> None:
             if not placed:
                 # Heartbeat: no order churn this tick, but the view is recorded --
                 # "resting" when orders are working, "no_edge" when nothing is.
-                record_view("resting" if store.open_paper_orders(conn, ticker)
-                            else "no_edge")
+                # A toxicity pull is a decision event and takes precedence.
+                record_view("toxicity_pull" if (tox_cancelled or tox_suppressed)
+                            else ("resting" if store.open_paper_orders(conn, ticker)
+                                  else "no_edge"))
     except Exception:
         log.exception("quote_iteration error for %s", market.get("ticker"))
 

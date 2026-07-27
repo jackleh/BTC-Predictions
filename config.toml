@@ -35,6 +35,14 @@ series_ticker = "KXBTC15M"
 bankroll_cents = 10000
 max_daily_loss_cents = 2000
 flat_contracts = 1
+# kelly_sizing off (2026-07-27): matched-condition evidence from the
+# challengers.toml grid (kT vs kF twins, ~equal Brier) showed kelly sizing
+# amplifying the model's own miscalibration on every path -- maker ~4.6x
+# worse/trade, taker ~$1.6 vs ~$0.005/trade -- and the deployed incumbent
+# (kelly_sizing defaulting True, unset here previously) matched the kT
+# taker loss rate almost exactly. Flat sizing is the evidenced choice
+# until calibration improves (see commit 28577b2 for the grid change).
+kelly_sizing = false
 # Kalshi lists each interval's market ~40s AFTER the nominal mark (observed live,
 # 2026-07-13: three consecutive marks all skipped no_market at +5s). 75s waits out
 # that listing latency with margin. NOTE: this knob is SHARED with the replay/gate
@@ -57,12 +65,12 @@ execution = "maker"
 # is the third leg of this config -- keep them in sync.
 maker_margin_cents = 10.0
 min_ev_cents = 10.0
-# Track B evidence epoch (2026-07-17 00:00 UTC): the go-live gate and money
-# book judge the CURRENT strategy only -- everything before this instant
-# (the v0-v2 configs' record, -$88 of it) stays stored for analysis but no
-# longer pollutes the evidence. Move forward on any future strategy change
-# (one click on the Settings page).
-track_b_start_ts = 1784246400
+# Track B evidence epoch, moved 2026-07-27 21:52 UTC for the kelly_sizing=false
+# change above (previous epoch was 2026-07-17 00:00 UTC): the go-live gate and
+# money book judge the CURRENT strategy only -- everything before this instant
+# stays stored for analysis but no longer pollutes the evidence. Move forward
+# on any future strategy change (one click on the Settings page).
+track_b_start_ts = 1785189134
 # replay_print_participation: fraction (0, 1] of eligible printed volume a
 # replayed resting order may claim per fill check. Historical queue position is
 # unknowable; 1.0 (claim every eligible print) is optimistic. Replay-only --

@@ -14,3 +14,20 @@ model_group = "v2"
 models_dir = "models/v2"
 enabled = true
 axes = { maker_margin_cents = [1.0, 2.0, 3.0, 4.0, 5.0], kelly_sizing = [false] }
+
+# v2tox (2026-07-27): toxicity-pull out-of-sample test. Thresholds FROZEN
+# from analysis/fills/diagnose.py (drift 0.02 prob-units, momentum 2 bps) --
+# the grid validates, it does not tune. The kF books above are the
+# margin-matched controls. Success bar: beat the matched kF control on net
+# P&L with consistent sign across margins after >=300 settled each.
+[[grid]]
+model_group = "v2tox"
+models_dir = "models/v2"
+enabled = true
+axes = { maker_margin_cents = [1.0, 2.0, 3.0, 4.0, 5.0], kelly_sizing = [false], toxicity_pull_drift = [0.02], toxicity_pull_mom_bps = [0.0, 2.0] }
+
+[[grid]]
+model_group = "v2tox"
+models_dir = "models/v2"
+enabled = true
+axes = { maker_margin_cents = [1.0, 2.0, 3.0, 4.0, 5.0], kelly_sizing = [false], toxicity_pull_drift = [0.0], toxicity_pull_mom_bps = [2.0] }

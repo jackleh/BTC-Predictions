@@ -1,8 +1,16 @@
 # challengers.toml -- Spec 1 starter proof: one model version (models/v2) swept
 # over edge threshold x sizing. Add a second [[grid]] with a new models_dir once
 # distinct model versions exist (Spec 2). Empty/absent file = harness inactive.
+#
+# kelly_sizing=true dropped 2026-07-27: every kT book was strictly dominated by
+# its kF twin at ~matched Brier (e.g. mm5.0-kF -$11.44 vs mm5.0-kT -$66.91) --
+# Kelly sizing amplifies the model's own miscalibration (stakes scale with
+# the model's confidence, and right now confidence doesn't track correctness).
+# Not worth a grid slot until calibration improves. Existing kT rows in
+# challenger_models stay enabled (frozen historical record); they just stop
+# receiving new predictions/trades after this config takes effect.
 [[grid]]
 model_group = "v2"
 models_dir = "models/v2"
 enabled = true
-axes = { maker_margin_cents = [1.0, 2.0, 3.0, 4.0, 5.0], kelly_sizing = [true, false] }
+axes = { maker_margin_cents = [1.0, 2.0, 3.0, 4.0, 5.0], kelly_sizing = [false] }

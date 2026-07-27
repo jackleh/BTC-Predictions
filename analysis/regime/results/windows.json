@@ -1,0 +1,67 @@
+{
+  "as_of_ts": 1785189134,
+  "model_train_end_ts": 1781826300,
+  "kelly_sizing": false,
+  "windows": [
+    {
+      "start": 1781827200,
+      "end": 1782432000,
+      "start_date": "06-19",
+      "n_traded": 417,
+      "pnl_cents": 8953,
+      "brier_traded_model": 0.22255770015927923,
+      "brier_traded_price": 0.26585827338129486,
+      "realized_vol_bps": 6.332415137713669
+    },
+    {
+      "start": 1782432000,
+      "end": 1783036800,
+      "start_date": "06-26",
+      "n_traded": 468,
+      "pnl_cents": 6480,
+      "brier_traded_model": 0.22580934664781296,
+      "brier_traded_price": 0.24728461538461538,
+      "realized_vol_bps": 6.727349128869026
+    },
+    {
+      "start": 1783036800,
+      "end": 1783641600,
+      "start_date": "07-03",
+      "n_traded": 386,
+      "pnl_cents": 7106,
+      "brier_traded_model": 0.2345845621205879,
+      "brier_traded_price": 0.26952176165803116,
+      "realized_vol_bps": 5.353450134085051
+    },
+    {
+      "start": 1783641600,
+      "end": 1784246400,
+      "start_date": "07-10",
+      "n_traded": 293,
+      "pnl_cents": 6078,
+      "brier_traded_model": 0.21803671057038126,
+      "brier_traded_price": 0.2595037542662118,
+      "realized_vol_bps": 4.563228041316139
+    },
+    {
+      "start": 1784246400,
+      "end": 1784851200,
+      "start_date": "07-17",
+      "n_traded": 125,
+      "pnl_cents": 2479,
+      "brier_traded_model": 0.22126711182164413,
+      "brier_traded_price": 0.2619176,
+      "realized_vol_bps": 4.040290561415021
+    },
+    {
+      "start": 1784851200,
+      "end": 1785189134,
+      "start_date": "07-24",
+      "n_traded": 0,
+      "pnl_cents": 0,
+      "brier_traded_model": null,
+      "brier_traded_price": null,
+      "realized_vol_bps": null
+    }
+  ]
+}

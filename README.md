@@ -1,5 +1,9 @@
 # BTC-Edge
 
+> **Status: concluded as research on 2026-12-15. Not profitable, never traded real money.**
+> Both daemons are stopped and disabled. Start with the [Post-mortem](#post-mortem-2026-12-15);
+> everything after it is kept as the historical record and describes the system as it ran.
+
 BTC-Edge is a fully-automated trading bot for Kalshi's 15-minute Bitcoin
 up/down markets (`KXBTC15M`). Every 15-minute mark it pulls a minute of
 recent BTC price history from Coinbase (cross-checked against Kraken), builds
@@ -17,6 +21,86 @@ A second strategy, **V2 (market-anchored maker)**, runs alongside/in place
 of the above depending on `config.toml`'s `execution` setting — see
 [V2: market-anchored maker strategy](#v2-market-anchored-maker-strategy)
 below.
+
+## Post-mortem (2026-12-15)
+
+**Question:** can an automated trader make money on Kalshi's 15-minute Bitcoin up/down
+market (`KXBTC15M`)? **Answer: not with anything tried here.** The market price was a better
+forecast than the model, and resting orders were mostly filled when the price was moving
+against them.
+
+### Result
+
+Paper trading, 2026-07-27 to 2026-12-15, after the last strategy change. One contract per trade.
+
+| | Trades | P&L |
+|---|---|---|
+| Main model | 2,560 | -$19.69 |
+| 20 challenger books combined | 162,057 | -$4,233 (all 20 lost; about -2.6c per trade) |
+
+The model's forecasts were significantly worse than the market's over 9,384 markets (Brier edge
+-0.0027, 95% CI [-0.0038, -0.0017]). The go-live gate never passed.
+
+### What was tried
+
+| Idea | Outcome |
+|---|---|
+| V1: predict direction, take the ask | Failed the replay gate |
+| V2: quote resting orders around a market-anchored model | Positive in replay, lost in live paper trading |
+| Order-flow features | Failed the pinned holdout |
+| Deviation shrinkage | Passed the holdout and was deployed; did not hold up live |
+| Kelly sizing | Amplified losses; turned off 2026-07-27 |
+| 26 retrained or re-tuned model variants | None beat the deployed model |
+| Trading only in favorable regimes | No qualifying regime (`analysis/regime/FINDINGS.md`) |
+| Pulling quotes when the price drifts against us | Lost less than matched controls at all 5 margins, still lost money |
+| Sniping the last 90 seconds | Stopped: 0 of 24 configs profitable (`analysis/snipe/FINDINGS.md`) |
+
+### Lessons
+
+1. **Replay profit was not evidence.** Replay was positive in every scoreable window while live
+   paper lost. It modeled only resting orders, filled more often than live did, and used
+   different sizing from what was deployed.
+2. **A one-tick peek can invent an edge.** The "pull the quote" rule looked like +$714 in
+   hindsight. Using only what the live rule could see, the same fills give -$389, which agrees
+   with the live books. A train/test split does not catch this
+   (`analysis/fills/lookahead_check.py`). The July diagnostic that motivated the rule has the
+   same flaw.
+3. **Check that the inputs are still arriving.** The gate's 90-day span could never have been
+   met by waiting: Kalshi candles stopped on 2026-07-21 and Binance candles on 2026-07-27,
+   because only manual backfills wrote them.
+4. **Add a positive control.** Leaking 3 seconds of future prices into the snipe simulator made
+   it clearly profitable, which is what makes its negative result believable.
+
+### Left unresolved
+
+- **Taker trades did not lose.** Since 2026-07-27 they made +1.3c (main model), +1.3c (controls)
+  and +2.8c (toxicity books) per trade, but every 95% CI includes zero, the groups overlap
+  heavily, and the split was made after the fact (`analysis/fills/path_split.py`). Live mode
+  refuses taker orders, so this was never a deployable path.
+- **Demo order placement has returned 404 since about 2026-08-01.** Not investigated. The live
+  path may use the same endpoint.
+
+### What is reusable
+
+- **Trade prints:** 63.9M prints for 6,301 markets, 2026-05-09 to 07-14, on the
+  `v2.1-prints-history` release. Kalshi serves only about 66 days, so they can't be re-fetched.
+- **Local only, not backed up:** `data/btc_edge.db` (21 GB; quotes, order books and paper trades
+  through 2026-12-15). Its prints after July are partial: at most 100 per 30-second poll, and
+  none in the final 2 minutes.
+- **Exact settlement values:** a market's settlement average equals the next market's strike
+  (16,433 of 16,433 checked).
+- The fill-realistic replay engine, the multi-book paper-trading harness, and the
+  pre-registered holdout workflow.
+
+### Restarting the daemons
+
+They are disabled, so the `launchctl load` commands below will not work until re-enabled:
+
+```bash
+launchctl enable gui/$UID/com.jackleh.btc-edge
+launchctl bootstrap gui/$UID ~/Library/LaunchAgents/com.jackleh.btc-edge.plist
+# demo: same two commands with com.jackleh.btc-edge-demo
+```
 
 ## Setup
 
@@ -757,6 +841,8 @@ control that's a true full stop with no continuation at all is
 **KILLSWITCH** — see [Killswitch](#killswitch) above.
 
 ## Current status
+
+*Historical, as of July 2026. See the [Post-mortem](#post-mortem-2026-12-15) for the outcome.*
 
 ### V1 (taker)
 

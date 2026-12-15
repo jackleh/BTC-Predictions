@@ -87,9 +87,9 @@ The model's forecasts were significantly worse than the market's over 9,384 mark
 - **Order books, quotes and the paper-trading record:** July to 2026-12-15, on the
   `v3.0-final-research` release (333 MB). Order books and quotes stop about 2 minutes before
   each market closes.
-- **Local only:** the original `data/btc_edge.db` (21 GB). All it adds to the two releases is the
-  prints after 2026-07-14, which are partial: at most 100 per 30-second poll, and none in the
-  final 2 minutes.
+- **Deleted 2026-12-15:** the original 21 GB `data/btc_edge.db`. All that was lost is the prints
+  after 2026-07-14, which were partial. The daemon and analysis scripts need a database restored
+  from the releases to that path before they will run.
 - **Exact settlement values:** a market's settlement average equals the next market's strike
   (16,433 of 16,433 checked).
 - The fill-realistic replay engine, the multi-book paper-trading harness, and the

@@ -9,7 +9,7 @@ DEV = 2026-05-09..07-13. 4,570 of 6,182 markets had a live price (1-99c) in the 
 | | result |
 |---|---|
 | Best config (k4, theta 8c, 30-90s left) | +$116, CI [-$123, +$347], t = 0.97, 1,131 trades, max 10 contracts |
-| Configs with CI above zero | 0 of 24 (17 negative, 7 positive totals) |
+| Configs with CI above zero | 0 of 24 (18 negative, 6 positive totals) |
 | Model's claimed win rate vs actual, best config | 50% vs 37% at a 34.5c average price |
 | Brier, model vs market, 60s / 30s / 10s left | 0.063 vs 0.059 / 0.053 vs 0.040 / 0.069 vs 0.021 |
 

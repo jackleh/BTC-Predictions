@@ -1,0 +1,17 @@
+{
+  "epoch_ts": 1785189134,
+  "calibration_post_epoch": {
+    "n": 9384,
+    "edge": -0.002727608409026607,
+    "lo": -0.0037555526519500015,
+    "hi": -0.0017020756948183124
+  },
+  "avoid_q1q4": {
+    "n_total": 34826,
+    "n_kept": 21783,
+    "n_excluded": 13043,
+    "baseline_total_usd": -1189.75,
+    "kept_total_usd": -782.16,
+    "swing_usd": 407.59000000000003
+  }
+}
